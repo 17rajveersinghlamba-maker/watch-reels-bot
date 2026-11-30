@@ -2,8 +2,8 @@
 # THE CHRONO ARCHIVE — automated watch-documentary Reel factory
 # Python 3.11 | GitHub Actions | Gemini API | Google News RSS | Wikimedia Commons | Edge TTS | FFmpeg
 
-import html
 import hashlib
+import html
 import json
 import logging
 import os
@@ -69,7 +69,7 @@ RETRY_FAILED_STORIES = True
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "TheChronoArchive/2.1 (automated documentary research; GitHub repository)"
+    "User-Agent": "TheChronoArchive/2.2 (automated documentary research; GitHub repository)"
 })
 
 logging.basicConfig(
@@ -602,14 +602,18 @@ def tts(text, output_file):
 
 
 def media_duration(path):
-    output = run([
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(path),
-    ], timeout=45).stdout.strip()
-    return float(output)
+    res = subprocess.run(
+        ["ffmpeg", "-i", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=45,
+    )
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
+    if not m:
+        raise RuntimeError(f"Could not determine duration for {path}:\n{res.stderr[-1000:]}")
+    hours, minutes, seconds = int(m.group(1)), int(m.group(2)), float(m.group(3))
+    return hours * 3600 + minutes * 60 + seconds
 
 
 # ============================== CAPTIONS =================================
@@ -667,7 +671,6 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 # ============================== VIDEO ===================================
 
 def render_shot(image_path, duration, output_path, seed):
-    # Smooth crop pan/zoom on a high-res vertical canvas avoids zoompan stall on 1080x1920
     cw, ch = 1260, 2240
     dx = 120 if seed % 2 == 0 else -120
     dy = -160 if seed % 2 == 0 else 160
@@ -913,7 +916,6 @@ def main():
 
     for program, args in [
         ("ffmpeg", ["-version"]),
-        ("ffprobe", ["-version"]),
         ("edge-tts", ["--help"]),
     ]:
         run([program, *args], timeout=30)
