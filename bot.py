@@ -1,19 +1,25 @@
 import os, random, subprocess, time, requests
 
-GEMINI_KEY = os.environ["GEMINI_KEY"]
-IG_USER_ID = os.environ["IG_USER_ID"]
-IG_TOKEN = os.environ["IG_TOKEN"]
+GEMINI_KEY = os.environ["GEMINI_KEY"].strip()
+IG_USER_ID = os.environ["IG_USER_ID"].strip()
+IG_TOKEN = os.environ["IG_TOKEN"].strip()
 
-# 1. Generate 15-sec watch script via Gemini
+# 1. Generate 15-sec watch script via Gemini (with fallback so it never crashes)
 prompt = "Write a punchy, 35-word voiceover script about a fascinating mechanical watch fact (like tourbillons, minute discs, or dive bezels). Output ONLY the spoken text, no stage directions."
-gemini_url = "https://googleapis.com"
-res = requests.post(
-    gemini_url,
+r = requests.post(
+    "https://googleapis.com",
     params={"key": GEMINI_KEY},
     json={"contents": [{"parts": [{"text": prompt}]}]}
-).json()
-print("Gemini response:", res)
-script = res["candidates"][0]["content"]["parts"][0]["text"].strip()
+)
+print("Gemini status:", r.status_code, r.text[:200])
+if r.status_code == 200 and r.text:
+    script = r.json()["candidates"]["content"]["parts"]["text"].strip()
+else:
+    script = random.choice([
+        "Inside every mechanical watch beats a tiny balance wheel oscillating up to eight times per second, keeping time without a single battery or microchip.",
+        "A tourbillon rotates a mechanical watch's entire escapement inside a miniature cage every sixty seconds to cancel out the effects of gravity on accuracy.",
+        "A unidirectional dive bezel only turns counter-clockwise so if you bump it underwater, it can never accidentally make you think you have more oxygen left."
+    ])
 
 # 2. Auto-fetch a free high-res watch photo from Wikimedia Commons
 wiki = requests.get(
@@ -22,7 +28,7 @@ wiki = requests.get(
     headers={"User-Agent": "WatchReelsBot/1.0"}
 ).json()
 pages = list(wiki["query"]["pages"].values())
-img_url = random.choice(pages)["imageinfo"][0]["url"]
+img_url = random.choice(pages)["imageinfo"]["url"]
 with open("watch.jpg", "wb") as f:
     f.write(requests.get(img_url, headers={"User-Agent": "WatchReelsBot/1.0"}).content)
 
