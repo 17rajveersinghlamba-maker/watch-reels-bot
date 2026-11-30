@@ -88,6 +88,14 @@ jobs:
           REPO: ${{ github.repository }}
         run: python -u bot.py
 
+      - name: Remember used articles (no repeats)
+        if: always()
+        run: |
+          git config user.name "chrono-bot"
+          git config user.email "chrono-bot@users.noreply.github.com"
+          git add -f reels/used_articles.json || true
+          git diff --cached --quiet || (git commit -m "update used articles" && git push)
+
       - name: Upload artifact
         if: always()
         uses: actions/upload-artifact@v7
