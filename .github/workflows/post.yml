@@ -1,4 +1,3 @@
-
 name: THE CHRONO ARCHIVE
 
 on:
@@ -16,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 180
 
     steps:
       - name: Checkout repository
@@ -32,54 +31,45 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Install Python packages
+      - name: Install generator dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests faster-whisper yt-dlp
+          pip install requests edge-tts
 
-      - name: Prepare directories and history
+      - name: Prepare folders and history
         run: |
           mkdir -p work reels
           if [ ! -f history.json ]; then
-            printf '{"videos":{},"clips":[]}\n' > history.json
+            printf '{"videos":{},"clips":[],"stories":{}}\n' > history.json
           fi
-          echo "History initialized."
-          cat history.json
 
-      - name: Run Chrono Archive
+      - name: Generate researched Reel
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GEMINI_MODEL: gemini-2.5-flash-lite
-          CREATOR_CHANNEL_IDS: ${{ vars.CREATOR_CHANNEL_IDS }}
-          MAX_VIDEOS_PER_CHANNEL: "2"
-          MAX_CLIPS_PER_VIDEO: "2"
-          MIN_CLIP_SECONDS: "22"
-          MAX_CLIP_SECONDS: "45"
-          WHISPER_MODEL: "base"
-          MAX_TRANSCRIPT_CHARS: "24000"
+          MAX_STORIES_PER_RUN: "1"
         run: python bot.py
 
-      - name: Upload Reels
+      - name: Upload finished Reels
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chrono-archive-reels
-          path: reels/*.mp4
+          path: |
+            reels/*.mp4
+            reels/*.json
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Save history
+      - name: Save story history
         if: always()
         run: |
           if [ ! -f history.json ]; then
-            printf '{"videos":{},"clips":[]}\n' > history.json
+            printf '{"videos":{},"clips":[],"stories":{}}\n' > history.json
           fi
-
           git config user.name "chrono-archive-bot"
           git config user.email "chrono-archive-bot@users.noreply.github.com"
-
           git add -f history.json
-
           if git diff --cached --quiet; then
             echo "History unchanged."
           else
