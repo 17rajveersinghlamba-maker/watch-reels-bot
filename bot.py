@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""THE CHRONO ARCHIVE — Watch-story Reel + Grid generator.
+"""THE CHRONO ARCHIVE — Multi-outlet watch Reel + Grid generator.
 
 REEL: Watch articles -> grounded 5-scene script -> AI vision image check
-      (with same-watch multi-angle expansion) -> neural TTS + subtle music bed
-      -> full-bleed editorial render + crossfades -> loudness-normalised mix
-      -> GitHub Release asset -> Instagram Reels publish.
-GRID: 3x2 numbered watch grid (1080x1350) -> watch photos -> Gemini vision check
-      -> JPG + JSON -> optional Instagram IMAGE publish.
+      -> neural TTS + subtle music bed -> full-bleed editorial render + crossfades
+      -> loudness-normalised mix -> GitHub Release asset -> Instagram Reels publish.
+GRID: 3x2 numbered watch grid (1080x1350) -> watch photos
+      -> Gemini vision check -> JPG + JSON -> optional Instagram IMAGE publish.
 """
 
 import base64
@@ -86,6 +85,9 @@ FEED_SOURCES = [
     ("https://monochrome-watches.com/feed/", "https://monochrome-watches.com/"),
     ("https://wornandwound.com/feed/", "https://wornandwound.com/"),
     ("https://www.ablogtowatch.com/feed/", "https://www.ablogtowatch.com/"),
+    ("https://timeandtidewatches.com/feed/", "https://timeandtidewatches.com/"),
+    ("https://revolutionwatch.com/feed/", "https://revolutionwatch.com/"),
+    ("https://watchesbysjx.com/feed/", "https://watchesbysjx.com/"),
 ]
 
 ARTICLE_DOMAINS = (
@@ -94,6 +96,9 @@ ARTICLE_DOMAINS = (
     "monochrome-watches.com",
     "wornandwound.com",
     "ablogtowatch.com",
+    "timeandtidewatches.com",
+    "revolutionwatch.com",
+    "watchesbysjx.com",
 )
 
 BAD_IMAGE_TERMS = (
@@ -459,7 +464,7 @@ def fetch_candidates():
     except Exception as exc:
         log.warning("Latest-page discovery failed: %s", exc)
 
-    return candidates[:80]
+    return candidates[:120]
 
 
 def scrape_article(candidate):
@@ -554,96 +559,8 @@ def choose_article(candidates, picked_urls, topic_query=""):
             len(c.get("summary", "")),
         ),
         reverse=True,
-    )[:20]
+    )[:24]
     return random.choice(pool)
-
-
-def extract_exact_watch_query(article_title="", photo_hint="", topic_query=""):
-    """Extract a tight watch/model/calibre query for multi-angle lookup."""
-    base = (topic_query or "").strip() if (topic_query and not topic_query.startswith("http")) else ""
-    source_str = base or article_title or photo_hint
-    cleaned = re.sub(r"[^A-Za-z0-9\s-]", " ", source_str)
-    drop = {
-        "hands", "on", "review", "introducing", "first", "look", "with", "the",
-        "and", "for", "from", "watch", "watches", "hodinkee", "fratello",
-        "monochrome", "worn", "wound", "ablogtowatch", "week", "wrist",
-    }
-    words = [w for w in cleaned.split() if len(w) > 1 and w.lower() not in drop]
-    if not words:
-        return ""
-    return " ".join(words[:4])[:60]
-
-
-def search_wikimedia_exact_watch(watch_query, limit=6):
-    """Search Wikimedia Commons for photos matching the exact watch/model/calibre name."""
-    q = clean_text(watch_query)
-    if not q:
-        return []
-    found = []
-    try:
-        r = SESSION.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrnamespace": "6",
-                "gsrsearch": q,
-                "gsrlimit": str(limit),
-                "prop": "imageinfo",
-                "iiprop": "url|extmetadata",
-                "format": "json",
-            },
-            headers={"User-Agent": "ChronoArchiveBot/1.0 (watch curation; +https://github.com/)"},
-            timeout=15,
-        )
-        if r.ok:
-            pages = (r.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                infos = page.get("imageinfo") or []
-                if not infos:
-                    continue
-                u = infos[0].get("url", "")
-                desc = clean_text(
-                    ((infos[0].get("extmetadata") or {}).get("ImageDescription") or {}).get("value", "")
-                )
-                meta = f"{page.get('title', '')} {desc}".lower()
-                if u and is_photo_url(u) and not any(t in meta for t in BAD_IMAGE_TERMS):
-                    found.append({"url": u, "meta": meta, "is_hero": False})
-    except Exception as exc:
-        log.warning("Wikimedia exact watch search failed (%s): %s", q, exc)
-    return found
-
-
-def expand_same_watch_images(article, candidates, topic_query=""):
-    """Collect extra candidate photos of the exact same watch across feeds & Wikimedia."""
-    base_images = list(article.get("images") or [])
-    seen = {im.get("url") for im in base_images if im.get("url")}
-    watch_q = extract_exact_watch_query(article.get("title", ""), topic_query=topic_query)
-    if not watch_q:
-        return base_images
-
-    q_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", watch_q.lower())]
-    if q_tokens:
-        for cand in candidates[:25]:
-            if cand.get("url") == article.get("url"):
-                continue
-            blob = f"{cand.get('title', '')} {cand.get('summary', '')}".lower()
-            if all(tok in blob for tok in q_tokens[:2]):
-                extra_art = scrape_article(cand)
-                for im in extra_art.get("images", []):
-                    u = im.get("url")
-                    if u and u not in seen:
-                        seen.add(u)
-                        base_images.append(im)
-
-    if len(base_images) < 8:
-        for im in search_wikimedia_exact_watch(watch_q, limit=6):
-            u = im.get("url")
-            if u and u not in seen:
-                seen.add(u)
-                base_images.append(im)
-
-    return base_images
 
 
 def fallback_script(article, topic_query=""):
@@ -693,7 +610,7 @@ GUIDELINES:
 - Ban: "timeless", "game changer", "testament to", "in the world of watches", "iconic", "elevate", "journey".
 - view must be one of: front, back, detail, wrist, people, workshop.
 - photo_hint: 3-6 words naming the exact watch part or moment the picture should show.
-- Caption: one punchy line + Hodinkee nod + 3-4 hashtags.
+- Caption: one punchy line + watch-story nod + 3-4 hashtags.
 - Return ONLY valid JSON:
 {{"title":"...", "caption":"...", "scenes":[{{"voice":"...", "view":"front", "photo_hint":"..."}}]}}
 
@@ -758,14 +675,13 @@ ARTICLE TEXT:
 def image_score(item, hint, title, view):
     meta = item.get("meta", "").lower()
     url = item.get("url", "").lower()
-    combined_meta = f"{meta} {url}"
     stop = {
         "the", "and", "for", "with", "from", "watch", "watches",
         "hodinkee", "look", "this", "that", "photo", "story", "news",
     }
     title_tokens = set(re.findall(r"[a-z0-9]{3,}", title.lower())) - stop
     hint_tokens = set(re.findall(r"[a-z0-9]{3,}", hint.lower())) - stop
-    meta_tokens = set(re.findall(r"[a-z0-9]{3,}", combined_meta))
+    meta_tokens = set(re.findall(r"[a-z0-9]{3,}", meta))
 
     score = 0
     if item.get("is_hero") or "hero" in url:
@@ -808,8 +724,8 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             )
         else:
             requirement = (
-                "Does this image show a watch, movement, watchmaker, or visual genuinely related "
-                "to the article topic rather than an obvious off-topic or unrelated watch?"
+                "Does this image show the ACTUAL watch/subject of the article (even from a different "
+                "angle/view than the narration) rather than an unrelated watch brand/model or random photo?"
             )
 
         prompt = (
@@ -961,7 +877,7 @@ def _open_bytes(raw):
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
                          verified_cache, seed, use_counts=None):
-    """Pick a vision-verified image of the exact watch/subject; prefer unused + matching hint.
+    """Pick a vision-verified article image; prefer unused + matching hint.
     Reused photos get a different crop so each scene feels like a new shot."""
     if use_counts is None:
         use_counts = {}
@@ -996,7 +912,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
                 used_urls.add(url)
                 use_counts[url] = use_counts.get(url, 0) + 1
                 log.info("Selected scene image (exact match): %s", url)
-                return True
+                return
 
             is_subj = (
                 verified_cache[url]
@@ -1018,15 +934,14 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         used_urls.add(url)
         use_counts[url] = use_counts.get(url, 0) + 1
         log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
-        return True
+        return
 
     log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
-    return False
 
 
 def tts_mp3(text, output):
-    """Neural voiceover via edge-tts with connection-drop retry and brief pacing."""
+    """Neural voiceover via edge-tts with retry on connection drops."""
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
 
@@ -1366,33 +1281,6 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
         except Exception as exc:
             log.warning("Grid image failed (%s): %s", url, exc)
 
-    if brand_q:
-        for im in search_wikimedia_exact_watch(brand_q, limit=4):
-            url = im.get("url", "")
-            if not url or url in used_urls or verified_cache.get(url) is False:
-                continue
-            try:
-                resp = SESSION.get(url, timeout=20)
-                if not resp.ok or len(resp.content) < 12000:
-                    continue
-                src = _open_bytes(resp.content)
-                if not is_usable_photo(src):
-                    continue
-                src.convert("RGB").save(tmp_path, "JPEG", quality=90)
-                if verify_image_with_gemini(
-                    tmp_path,
-                    brand_q,
-                    f"Slot {slot['slot']}: {brand_q}",
-                    f"{brand_q} watch",
-                    strict_hint=True,
-                ):
-                    verified_cache[url] = True
-                    used_urls.add(url)
-                    return _open_bytes(resp.content)
-                verified_cache[url] = False
-            except Exception:
-                continue
-
     return None
 
 
@@ -1593,27 +1481,12 @@ def publish_image_to_instagram(image_url, caption):
 def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
     article = scrape_article(chosen)
-    scene_images = expand_same_watch_images(article, candidates, topic_query=TOPIC_QUERY)
-    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
-
-    # If no explicit TOPIC_QUERY was forced and the first article has zero verified photos,
-    # try one alternative article that has images so we don't ship a 5-backdrop Reel.
-    if not TOPIC_QUERY and not scene_images and len(picked_urls) < 4:
-        if article.get("url"):
-            picked_urls.add(article["url"])
-        alt_chosen = choose_article(candidates, picked_urls, topic_query="")
-        alt_article = scrape_article(alt_chosen)
-        alt_images = expand_same_watch_images(alt_article, candidates, topic_query="")
-        if alt_images:
-            article = alt_article
-            scene_images = alt_images
-            script = generate_script(article, topic_query="", batch_idx=batch_idx)
-
     if article.get("url") or article.get("title") or TOPIC_QUERY:
         if article.get("url"):
             picked_urls.add(article["url"])
         save_used(article.get("url", ""), title=article.get("title", ""), topic_query=TOPIC_QUERY)
 
+    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
     music_track = pick_local_music_track()
 
     run_id = hashlib.sha256(
@@ -1627,7 +1500,6 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     use_counts = {}
     scene_mp4s = []
     scene_durs = []
-    verified_hits = 0
 
     for idx, sc in enumerate(script["scenes"][:5], 1):
         voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
@@ -1641,8 +1513,8 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
         tts_mp3(voice_text, mp3)
         dur = audio_duration(mp3)
-        got_photo = download_scene_image(
-            scene_images,
+        download_scene_image(
+            article.get("images", []),
             photo_hint,
             article.get("title") or "",
             view_pref,
@@ -1653,15 +1525,10 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             seed=idx + batch_idx,
             use_counts=use_counts,
         )
-        if got_photo:
-            verified_hits += 1
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
         scene_mp4s.append(out_mp4)
         scene_durs.append(dur)
-
-    if verified_hits == 0:
-        log.warning("Zero verified watch photos across all 5 scenes for %s", article.get("url"))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
@@ -1749,7 +1616,30 @@ def build_single_grid(candidates, scraped_pool, picked_urls, batch_idx, total_po
     log.info("DONE GRID (%d/%d): %s", batch_idx + 1, total_posts, final_jpg)
 
 
-def main():
+def check_instagram_token():
+    """Return False (and disable publishing) if Instagram rejects the token."""
+    global PUBLISH
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN):
+        return True
+    try:
+        r = SESSION.get(
+            f"{GRAPH_API_BASE}/{IG_USER_ID}",
+            params={"fields": "id", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        if r.ok:
+            return True
+        msg = r.text[:300]
+    except Exception as exc:
+        log.warning("Instagram token check skipped: %s", exc)
+        return True
+    log.error("Instagram token rejected: %s", msg)
+    print(f"::error title=Instagram token invalid::Replace the IG_TOKEN secret. {msg}", flush=True)
+    PUBLISH = False
+    return False
+
+
+def _run():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
 
@@ -1767,6 +1657,14 @@ def main():
 
         if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
             time.sleep(5)
+
+
+def main():
+    token_ok = check_instagram_token()
+    _run()
+    if not token_ok:
+        log.error("Rendered the post but did NOT publish: fix IG_TOKEN, then download the file from the run artifacts.")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
