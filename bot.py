@@ -4,7 +4,7 @@
 Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
-- Tight story-driven scripts + free Piper neural TTS (with free edge-tts backup) + warm music bed
+- Tight story-driven scripts + Kokoro-82M TTS (with Piper & edge-tts fallbacks) + warm music bed
 - Fast article-photo selection with editorial card framing + crossfades
 - GitHub Release + Instagram Reels publish
 """
@@ -39,8 +39,12 @@ MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-flash-latest"]
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1").strip() or "1")))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
-PIPER_MODEL = os.getenv("PIPER_MODEL", "/tmp/piper-voices/en_US-lessac-medium.onnx").strip()
-TTS_VOICE = os.getenv("TTS_VOICE", "en_US-lessac-medium").strip()
+KOKORO_MODEL = os.getenv("KOKORO_MODEL", "/tmp/kokoro/kokoro-v1.0.onnx").strip()
+KOKORO_VOICES = os.getenv("KOKORO_VOICES", "/tmp/kokoro/voices-v1.0.bin").strip()
+KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_heart").strip()
+
+PIPER_MODEL = os.getenv("PIPER_MODEL", "/tmp/piper-voices/en_US-lessac-high.onnx").strip()
+TTS_VOICE = os.getenv("TTS_VOICE", "en_US-lessac-high").strip()
 TTS_RATE = os.getenv("TTS_RATE", "+2%").strip()
 TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz").strip()
 MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.24").strip() or "0.24")
@@ -656,7 +660,6 @@ def download_scene_image(images, hint, title, view, output, used_urls, seed):
         reverse=True,
     )
 
-    # 1. Pick highest-scoring unused photo from the article
     for item in ranked:
         url = item.get("url", "")
         if url in used_urls:
@@ -666,7 +669,6 @@ def download_scene_image(images, hint, title, view, output, used_urls, seed):
             log.info("Selected article image: %s", url)
             return
 
-    # 2. Reuse a clean article photo if all distinct photos were already used
     for item in ranked:
         url = item.get("url", "")
         if _try_download_and_compose(url, output):
@@ -679,11 +681,42 @@ def download_scene_image(images, hint, title, view, output, used_urls, seed):
 
 
 def tts_mp3(text, output):
-    """Free neural voiceover: Piper first, then free edge-tts backup."""
+    """Free neural voiceover: Kokoro-82M first, then Piper, then edge-tts."""
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
     wav_tmp = output.with_suffix(".wav")
 
+    # 1. Kokoro-82M TTS
+    if KOKORO_MODEL and KOKORO_VOICES and Path(KOKORO_MODEL).exists() and Path(KOKORO_VOICES).exists():
+        k_voice = KOKORO_VOICE if "_" in KOKORO_VOICE and "-" not in KOKORO_VOICE else "af_heart"
+        try:
+            run(
+                [
+                    "kokoro-tts", "-", str(wav_tmp),
+                    "--model", KOKORO_MODEL,
+                    "--voices", KOKORO_VOICES,
+                    "--voice", k_voice,
+                    "--lang", "en-us",
+                    "--speed", "1.03",
+                ],
+                input_text=spoken,
+                timeout=120,
+            )
+            if wav_tmp.exists() and wav_tmp.stat().st_size > 1000:
+                run([
+                    "ffmpeg", "-y", "-i", str(wav_tmp),
+                    "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                    str(output),
+                ], timeout=45)
+                wav_tmp.unlink(missing_ok=True)
+                if output.exists() and output.stat().st_size > 1000:
+                    return
+        except Exception as exc:
+            log.warning("Kokoro TTS failed, falling back to Piper: %s", exc)
+        finally:
+            wav_tmp.unlink(missing_ok=True)
+
+    # 2. Piper TTS fallback
     if PIPER_MODEL and Path(PIPER_MODEL).exists():
         try:
             run(
@@ -705,6 +738,7 @@ def tts_mp3(text, output):
         finally:
             wav_tmp.unlink(missing_ok=True)
 
+    # 3. edge-tts fallback
     voices = []
     for voice in EDGE_VOICES:
         if voice and voice not in voices:
