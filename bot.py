@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """THE CHRONO ARCHIVE — Watch-story Reel generator.
 
-Hodinkee article -> grounded 5-scene script -> AI vision image check
+Hodinkee article -> grounded 5-scene script -> scene image match (or web fallback)
 -> neural TTS + subtle music bed -> editorial card render + crossfades
 -> GitHub Release asset -> Instagram Reels publish.
 """
@@ -531,8 +531,8 @@ def image_score(item, hint, title, view):
     return score
 
 
-def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, strict_hint=True):
-    """Return True if the image matches the article subject (and optionally the scene hint)."""
+def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
+    """Return True if the image fits what the scene narration & hint are talking about."""
     if not GEMINI_KEY:
         return True
 
@@ -545,24 +545,13 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             preview.convert("RGB").save(tmp_prev, "JPEG", quality=80)
 
         b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
-
-        if strict_hint:
-            requirement = (
-                "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
-                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
-            )
-        else:
-            requirement = (
-                "Does this image show the ACTUAL watch/subject of the article (even from a different "
-                "angle/view than the narration) rather than an unrelated watch brand/model or random photo?"
-            )
-
         prompt = (
-            "You are verifying visual correspondence for a watch Reel.\n"
-            f"Article title: {article_title}\n"
+            "You are checking if an image matches what a video scene is talking about.\n"
+            f"Article topic: {article_title}\n"
             f"Scene narration: {voice_text}\n"
-            f"Desired visual hint: {photo_hint}\n\n"
-            f"{requirement}\n"
+            f"Scene visual hint: {photo_hint}\n\n"
+            "Does this image show something that genuinely matches what the narration/hint is "
+            "talking about rather than a random unrelated watch or mismatched subject?\n"
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
@@ -591,10 +580,7 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             if start != -1 and end != -1:
                 verdict = json.loads(raw[start:end + 1])
                 matched = bool(verdict.get("match"))
-                log.info(
-                    "Vision check (%s, strict=%s): %s (%s)",
-                    model, strict_hint, matched, verdict.get("reason", ""),
-                )
+                log.info("Vision check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
                 return matched
     except Exception as exc:
         log.warning("Vision check skipped: %s", exc)
@@ -602,6 +588,60 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
         tmp_prev.unlink(missing_ok=True)
 
     return True
+
+
+def search_web_images(query, limit=6):
+    """Search Wikimedia Commons & Openverse for public images matching a scene topic."""
+    results = []
+    q = clean_text(query)[:100]
+    if not q:
+        return results
+
+    try:
+        r = SESSION.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": q,
+                "gsrlimit": str(limit),
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "format": "json",
+            },
+            timeout=15,
+        )
+        if r.ok:
+            pages = (r.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                infos = page.get("imageinfo") or []
+                if not infos:
+                    continue
+                u = infos[0].get("url", "")
+                desc = clean_text(
+                    ((infos[0].get("extmetadata") or {}).get("ImageDescription") or {}).get("value", "")
+                )
+                if u:
+                    results.append({"url": u, "meta": f"{page.get('title', '')} {desc}".lower()})
+    except Exception as exc:
+        log.warning("Wikimedia image search failed: %s", exc)
+
+    try:
+        r = SESSION.get(
+            "https://api.openverse.org/v1/images/",
+            params={"q": q, "page_size": str(limit)},
+            timeout=15,
+        )
+        if r.ok:
+            for item in (r.json().get("results") or []):
+                u = item.get("url", "")
+                if u:
+                    results.append({"url": u, "meta": clean_text(item.get("title", "")).lower()})
+    except Exception as exc:
+        log.warning("Openverse image search failed: %s", exc)
+
+    return results[: limit * 2]
 
 
 def is_usable_photo(image):
@@ -674,73 +714,60 @@ def compose_photo(source, output):
     background.save(output, "JPEG", quality=95)
 
 
-def download_scene_image(images, hint, title, view, voice_text, output, used_urls, verified_cache, seed):
-    """Pick a vision-verified image for the article subject; prefer unused + matching hint."""
+def _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+    if not url:
+        return False
+    try:
+        response = SESSION.get(url, timeout=25)
+        if not response.ok or len(response.content) < 12000:
+            return False
+        temp = output.with_suffix(".download")
+        temp.write_bytes(response.content)
+        try:
+            with Image.open(temp) as image:
+                if not is_usable_photo(image):
+                    return False
+                compose_photo(image, output)
+            if check_vision and not verify_image_with_gemini(output, title, voice_text, hint):
+                return False
+            return True
+        finally:
+            temp.unlink(missing_ok=True)
+    except Exception as exc:
+        log.warning("Image candidate failed (%s): %s", url, exc)
+        return False
+
+
+def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
+    # 1. Try article images matching the scene first
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
-    subject_verified_unused = None
-    subject_verified_any = None
-
-    for item in ranked[:7]:
+    for item in ranked[:6]:
         url = item.get("url", "")
-        if not url:
+        if url in used_urls:
             continue
-        try:
-            response = SESSION.get(url, timeout=25)
-            if not response.ok or len(response.content) < 12000:
-                continue
-            temp = output.with_suffix(".download")
-            temp.write_bytes(response.content)
-            try:
-                with Image.open(temp) as image:
-                    if not is_usable_photo(image):
-                        continue
-                    compose_photo(image, output)
-                    composed_bytes = output.read_bytes()
+        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+            used_urls.add(url)
+            log.info("Selected article image: %s", url)
+            return
 
-                    cached = verified_cache.get(url)
-                    if cached is False:
-                        continue
+    # 2. Nothing in the article matched what the scene is talking about -> search anywhere on the web
+    query = hint or f"{title} {voice_text[:80]}"
+    log.info("No matching article image for scene %s; searching web for: %s", seed, query)
+    for item in search_web_images(query, limit=6):
+        url = item.get("url", "")
+        if url in used_urls:
+            continue
+        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+            used_urls.add(url)
+            log.info("Selected web fallback image: %s", url)
+            return
 
-                    if url not in used_urls and verify_image_with_gemini(
-                        output, title, voice_text, hint, strict_hint=True
-                    ):
-                        verified_cache[url] = True
-                        used_urls.add(url)
-                        log.info("Selected scene image (exact match): %s", url)
-                        return
-
-                    is_subj = cached if cached is True else verify_image_with_gemini(
-                        output, title, voice_text, hint, strict_hint=False
-                    )
-                    verified_cache[url] = is_subj
-                    if is_subj:
-                        if url not in used_urls and subject_verified_unused is None:
-                            subject_verified_unused = (url, composed_bytes)
-                        if subject_verified_any is None:
-                            subject_verified_any = (url, composed_bytes)
-            finally:
-                temp.unlink(missing_ok=True)
-        except Exception as exc:
-            log.warning("Image candidate failed: %s", exc)
-
-    if subject_verified_unused is not None:
-        url, composed_bytes = subject_verified_unused
-        output.write_bytes(composed_bytes)
-        used_urls.add(url)
-        log.info("Selected verified article subject image (unused): %s", url)
-        return
-
-    if subject_verified_any is not None:
-        url, composed_bytes = subject_verified_any
-        output.write_bytes(composed_bytes)
-        log.info("Reusing verified article subject image: %s", url)
-        return
-
-    log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
+    # 3. Last resort: clean backdrop
+    log.warning("No matching image found for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -974,7 +1001,6 @@ def main():
     scene_dir.mkdir(parents=True, exist_ok=True)
 
     used_urls = set()
-    verified_cache = {}
     scene_mp4s = []
     scene_durs = []
 
@@ -998,7 +1024,6 @@ def main():
             voice_text,
             jpg,
             used_urls,
-            verified_cache,
             seed=idx,
         )
         write_ass(voice_text, dur, ass)
