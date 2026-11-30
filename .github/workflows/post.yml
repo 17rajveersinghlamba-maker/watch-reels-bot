@@ -31,7 +31,7 @@ jobs:
 
       - name: Install ffmpeg and Python dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
           pip install --upgrade pip
           pip install edge-tts requests pillow
 
@@ -39,11 +39,13 @@ jobs:
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
           VOICE_NAME: "en-US-AndrewNeural"
           OUTPUT_PATH: "output_reel.mp4"
+          ENABLE_SFX: "true"
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           COUNT="${{ inputs.run_count || '8' }}"
@@ -55,10 +57,13 @@ jobs:
             fi
           done
 
-      - name: Upload last rendered Reel artifact
+      - name: Upload last rendered Reel and preview artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: watch-reel-output
-          path: output_reel.mp4
+          path: |
+            output_reel.mp4
+            storyboard.json
+            storyboard_sheet.png
           if-no-files-found: ignore
