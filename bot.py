@@ -1,173 +1,1028 @@
 #!/usr/bin/env python3
-"""THE CHRONO ARCHIVE — research-first watch culture Reel generator.
-Uses Google News RSS for story leads, Gemini for sourced scripting, Wikimedia Commons
-for topic-specific freely licensed stills, Edge TTS for narration, and FFmpeg for
-vertical rendering. Verify rights/attribution for each Commons asset before reuse.
-"""
-import os, re, json, time, random, logging, subprocess, hashlib, textwrap, xml.etree.ElementTree as ET
+# THE CHRONO ARCHIVE — automated watch-documentary Reel factory
+# Python 3.11 | GitHub Actions | Gemini API | Google News RSS | Wikimedia Commons | Edge TTS | FFmpeg
+
+import os
+import re
+import json
+import time
+import random
+import logging
+import hashlib
+import subprocess
+import html
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+from html.parser import HTMLParser
+
 import requests
 
-ROOT=Path(__file__).resolve().parent
-WORK=ROOT/'work'; REELS=ROOT/'reels'; HISTORY=ROOT/'history.json'
-KEY=os.getenv('GEMINI_KEY','').strip(); MODEL=os.getenv('GEMINI_MODEL','gemini-2.5-flash-lite')
-NEWS_QUERIES=[
- 'luxury watches watch industry news', 'watches controversy collector watch market',
- 'Rolex watch news', 'watchmaking new release story', 'vintage watch auction record'
+# ============================== CONFIG ==================================
+
+ROOT = Path(__file__).resolve().parent
+WORK = ROOT / "work"
+REELS = ROOT / "reels"
+HISTORY_FILE = ROOT / "history.json"
+
+API_KEY = os.getenv("GEMINI_KEY", "").strip()
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+MAX_REELS = int(os.getenv("MAX_STORIES_PER_RUN", "1"))
+MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "24"))
+SCENES_MIN = 5
+SCENES_MAX = 7
+SHOTS_PER_SCENE = 3
+FPS = 30
+WIDTH = 1080
+HEIGHT = 1920
+VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
+MAX_ARTICLE_CHARS = 12000
+
+NEWS_QUERIES = [
+    "watchmaking horology watch industry news",
+    "luxury watch industry news",
+    "Rolex watch news",
+    "Omega watch news",
+    "independent watchmaker news",
+    "vintage watch auction news",
+    "watch movement innovation",
+    "watch controversy collectors",
+    "new mechanical watch release",
 ]
-MAX_STORIES=int(os.getenv('MAX_STORIES_PER_RUN','1'))
-WIDTH,HEIGHT=1080,1920
-S=requests.Session(); S.headers.update({'User-Agent':'ChronoArchiveBot/1.0 (story research; contact via repository)'})
-logging.basicConfig(level=logging.INFO,format='%(asctime)s [%(levelname)s] %(message)s'); log=logging.getLogger('chrono')
 
-def run(cmd,timeout=300):
-    log.info('RUN: %s',' '.join(str(x) for x in cmd))
-    p=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout)
-    if p.returncode: raise RuntimeError(p.stderr[-3500:] or p.stdout[-3500:])
-    return p
+# Commons fallback searches are still subject-specific first.
+VISUAL_FALLBACKS = [
+    "mechanical watch movement macro",
+    "watchmaker repairing mechanical watch",
+    "luxury wristwatch macro photography",
+    "watch dial close up",
+    "automatic watch rotor macro",
+    "watch gears escapement macro",
+    "vintage wristwatch detail",
+]
 
-def atomic_save(path,data):
-    tmp=path.with_suffix(path.suffix+'.tmp'); tmp.write_text(json.dumps(data,indent=2,ensure_ascii=False),encoding='utf-8'); tmp.replace(path)
+MIN_IMAGE_BYTES = 12000
+MAX_IMAGE_SEARCH_RESULTS = 25
+RETRY_FAILED_STORIES = True
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "TheChronoArchive/2.0 (automated documentary research; GitHub repository)"
+})
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+log = logging.getLogger("chrono")
+
+
+# ============================== UTILITIES ================================
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def slugify(text, limit=65):
+    text = re.sub(r"[^a-zA-Z0-9]+", "-", str(text)).strip("-").lower()
+    return text[:limit].strip("-") or "watch-story"
+
+
+def file_key(url):
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+
+
+def atomic_save(path, data):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    temp.replace(path)
+
+
+def run(cmd, timeout=300):
+    log.info("RUN: %s", " ".join(map(str, cmd)))
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"Command failed ({result.returncode}): {' '.join(map(str, cmd))}\n"
+            f"{result.stderr[-5000:] or result.stdout[-5000:]}"
+        )
+    return result
+
 
 def history_load():
-    try: data=json.loads(HISTORY.read_text(encoding='utf-8'))
-    except Exception: data={}
-    data.setdefault('videos',{}); data.setdefault('clips',[]); data.setdefault('stories',{})
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+
+    data.setdefault("stories", {})
+    data.setdefault("clips", [])
+    data.setdefault("videos", {})
     return data
 
-def get_rss_items(query):
-    url='https://news.google.com/rss/search?q='+quote(query+' when:14d')+'&hl=en-CA&gl=CA&ceid=CA:en'
-    r=S.get(url,timeout=35); r.raise_for_status()
-    root=ET.fromstring(r.content); items=[]
-    for e in root.findall('.//item'):
-        title=(e.findtext('title') or '').strip(); link=(e.findtext('link') or '').strip(); desc=re.sub('<[^>]+>',' ',e.findtext('description') or '').strip()
-        pub=(e.findtext('pubDate') or '').strip()
-        if title and link: items.append({'title':title,'url':link,'summary':desc[:900],'published':pub})
+
+def http_get(url, timeout=30, **kwargs):
+    response = SESSION.get(url, timeout=timeout, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+def clean_html(raw):
+    raw = html.unescape(str(raw or ""))
+    raw = re.sub(r"<script.*?</script>", " ", raw, flags=re.I | re.S)
+    raw = re.sub(r"<style.*?</style>", " ", raw, flags=re.I | re.S)
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    raw = re.sub(r"\s+", " ", raw)
+    return raw.strip()
+
+
+def tokenize(text):
+    return set(re.findall(r"[a-z0-9]{3,}", str(text).lower()))
+
+
+# ============================== NEWS ====================================
+
+def google_news_rss(query):
+    url = (
+        "https://news.google.com/rss/search?q="
+        + quote(query + " when:21d")
+        + "&hl=en-US&gl=US&ceid=US:en"
+    )
+
+    response = http_get(url, timeout=35)
+    root = ET.fromstring(response.content)
+    items = []
+
+    for entry in root.findall(".//item"):
+        title = (entry.findtext("title") or "").strip()
+        link = (entry.findtext("link") or "").strip()
+        description = clean_html(entry.findtext("description") or "")
+        published = (entry.findtext("pubDate") or "").strip()
+        source = clean_html(entry.findtext("source") or "")
+
+        if not title or not link:
+            continue
+
+        items.append({
+            "title": title,
+            "url": link,
+            "summary": description[:1200],
+            "published": published,
+            "publisher": source,
+        })
+
     return items
 
+
+def is_watch_related(item):
+    text = (item.get("title", "") + " " + item.get("summary", "")).lower()
+
+    strong_terms = [
+        "watch", "watches", "watchmaking", "horology", "horological",
+        "wristwatch", "timepiece", "timepieces", "rolex", "omega",
+        "patek", "vacheron", "cartier", "tudor", "seiko", "grand seiko",
+        "audemars", "breguet", "iwc", "zenith", "longines", "tag heuer",
+        "breitling", "richard mille", "f.p. journe", "jaeger-lecoultre",
+        "hublot", "panerai", "sinn", "nomos", "orient", "citizen",
+        "g-shock", "swatch", "watches"
+    ]
+
+    if not any(term in text for term in strong_terms):
+        return False
+
+    junk = [
+        "hot wheels", "tractor", "golf watch party", "smartwatch fitness",
+        "apple watch fitness", "watch what happens live"
+    ]
+
+    if any(term in text for term in junk):
+        return False
+
+    return True
+
+
 def collect_candidates(history):
-    gathered=[]
-    for q in NEWS_QUERIES:
+    gathered = []
+
+    for query in NEWS_QUERIES:
         try:
-            rows=get_rss_items(q); log.info('News search %r: %d results',q,len(rows)); gathered.extend(rows)
-        except Exception as e: log.warning('RSS query failed: %s',e)
-    seen=set(); unique=[]
+            rows = google_news_rss(query)
+            log.info("RSS %s -> %d", query, len(rows))
+            gathered.extend(rows)
+        except Exception as exc:
+            log.warning("RSS failed for %r: %s", query, exc)
+
+    unique = {}
     for item in gathered:
-        key=hashlib.sha256(item['url'].encode()).hexdigest()[:18]
-        if key in seen or history.get('stories',{}).get(key,{}).get('status') == 'rendered': continue
-        seen.add(key); item['key']=key; unique.append(item)
-    unique.sort(key=lambda x:x.get('published',''),reverse=True)
-    return unique[:18]
+        if not is_watch_related(item):
+            continue
 
-def gemini(prompt,temperature=0.8):
-    url=f'https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent'
-    payload={'contents':[{'parts':[{'text':prompt}]}], 'generationConfig':{'temperature':temperature,'responseMimeType':'application/json'}}
-    r=S.post(url,params={'key':KEY},json=payload,timeout=100)
-    if not r.ok: raise RuntimeError(f'Gemini {r.status_code}: {r.text[:1000]}')
-    data=r.json(); text=''.join(p.get('text','') for p in data.get('candidates',[{}])[0].get('content',{}).get('parts',[])).strip()
-    text=re.sub(r'^```(?:json)?\s*','',text,flags=re.I); text=re.sub(r'\s*```$','',text)
-    return json.loads(text)
+        key = file_key(item["url"])
+        previous = history.get("stories", {}).get(key, {})
 
-STORY_PROMPT='''You are a clever, well-researched watch culture documentary writer for THE CHRONO ARCHIVE. Using ONLY the supplied article titles, descriptions, and URLs, choose one story that is specific, interesting, and recent. Don't invent facts, dates, prices, quotes, motives, or context. If the supplied evidence is too thin to support a story, return {"skip":true,"reason":"..."}. Make a vertical reel script around 45-65 seconds, lively and conversational with dry humor, sharp analogies, an occasional joke, but not fake quotes or mean personal attacks. Avoid generic openings like "In the world of watches". Start with a strong hook. Include 5-7 scenes, each with 1-2 short spoken sentences and an image search query that concretely represents that scene (named model/brand/person/event/object where possible). End with a real viewer question, not a follow request. Provide title and a compact social caption. Return JSON only:
-{"skip":false,"title":"...","caption":"...","scenes":[{"voice":"...","visual_query":"..."}],"sources":[{"title":"...","url":"..."}]}
-Each scene voice should be brief enough to fit on screen captions. The total script should target 45-65 seconds. The sources must be selected from the supplied list, and URLs must match exactly.
-'''
+        if previous.get("status") == "rendered":
+            continue
 
-def create_script(candidates):
-    prompt=STORY_PROMPT+'\nARTICLE LEADS (treat descriptions as unverified snippets; cite only what they support):\n'+json.dumps(candidates,ensure_ascii=False,indent=2)
-    return gemini(prompt,0.85)
+        if not RETRY_FAILED_STORIES and previous.get("status") == "failed":
+            continue
 
-def commons_image(query,outpath):
-    api='https://commons.wikimedia.org/w/api.php'
-    params={'action':'query','format':'json','generator':'search','gsrsearch':'filetype:bitmap '+query,'gsrnamespace':6,'gsrlimit':12,'prop':'imageinfo','iiprop':'url|extmetadata','iiurlwidth':1200}
-    r=S.get(api,params=params,timeout=35); r.raise_for_status(); pages=r.json().get('query',{}).get('pages',{})
-    choices=[]
-    for p in pages.values():
-        info=(p.get('imageinfo') or [{}])[0]; thumb=info.get('thumburl') or info.get('url'); meta=info.get('extmetadata') or {}
-        lic=(meta.get('LicenseShortName',{}).get('value') or '').strip(); artist=(meta.get('Artist',{}).get('value') or '').strip(); title=p.get('title','')
-        if thumb and lic: choices.append({'url':thumb,'title':title,'license':lic,'artist':re.sub('<[^>]+>',' ',artist)[:250]})
-    if not choices: raise RuntimeError('No Wikimedia Commons image results with license metadata for query: '+query)
-    choice=random.choice(choices[:min(7,len(choices))]); img=S.get(choice['url'],timeout=40); img.raise_for_status()
-    if len(img.content)<15000: raise RuntimeError('Image file too small')
-    outpath.write_bytes(img.content); return choice
+        item["key"] = key
+        unique[key] = item
 
-def tts(text,outfile):
-    # Edge TTS's public endpoint is free to use but may change; this is not an official SLA.
-    run(['edge-tts','--voice','en-US-AndrewNeural','--text',text,'--write-media',str(outfile)],timeout=100)
+    candidates = list(unique.values())
 
-def duration(path):
-    return float(run(['ffprobe','-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',str(path)],60).stdout.strip())
+    # Favor recency but keep enough variety for alternate story attempts.
+    candidates.sort(key=lambda x: x.get("published", ""), reverse=True)
+    return candidates[:MAX_CANDIDATES]
 
-def ass_time(s):
-    s=max(0,float(s)); h=int(s//3600); m=int((s%3600)//60); sec=int(s%60); cs=int((s-int(s))*100)
-    return f'{h}:{m:02}:{sec:02}.{cs:02}'
 
-def write_ass(text,secs,path):
-    # Captions are centered near lower-middle, large and readable for phone viewing.
-    header='''[Script Info]
+# ============================== ARTICLE RESEARCH ==========================
+
+class ArticleTextParser(HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer", "header"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in self.SKIP_TAGS:
+            self.skip_depth += 1
+        elif tag.lower() in ("p", "h1", "h2", "h3", "article", "br"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag.lower() in self.SKIP_TAGS and self.skip_depth:
+            self.skip_depth -= 1
+        elif tag.lower() in ("p", "h1", "h2", "h3", "article"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip_depth:
+            text = data.strip()
+            if text:
+                self.parts.append(text)
+
+    def get_text(self):
+        text = " ".join(self.parts)
+        text = re.sub(r"\s+", " ", text)
+        return text.strip()
+
+
+def unwrap_news_url(url):
+    try:
+        response = SESSION.get(url, timeout=25, allow_redirects=True)
+        return response.url
+    except Exception:
+        return url
+
+
+def extract_article(item):
+    original_url = item["url"]
+    final_url = unwrap_news_url(original_url)
+
+    candidates = [final_url]
+    if final_url != original_url:
+        candidates.append(original_url)
+
+    for url in candidates:
+        try:
+            response = SESSION.get(url, timeout=25, allow_redirects=True)
+            response.raise_for_status()
+
+            content_type = response.headers.get("content-type", "").lower()
+            if "html" not in content_type:
+                continue
+
+            parser = ArticleTextParser()
+            parser.feed(response.text)
+            text = parser.get_text()
+
+            # Remove common cookie/navigation clutter.
+            text = re.sub(
+                r"(accept cookies|cookie policy|subscribe now|sign in|log in)",
+                " ",
+                text,
+                flags=re.I
+            )
+            text = re.sub(r"\s+", " ", text).strip()
+
+            if len(text) > 500:
+                return {
+                    "article_url": response.url,
+                    "article_text": text[:MAX_ARTICLE_CHARS],
+                    "article_extracted": True,
+                }
+
+        except Exception as exc:
+            log.warning("Article extraction failed: %s", exc)
+
+    return {
+        "article_url": final_url,
+        "article_text": item.get("summary", ""),
+        "article_extracted": False,
+    }
+
+
+def research_story(item):
+    article = extract_article(item)
+
+    research = {
+        "lead": item,
+        "article": article,
+    }
+
+    log.info(
+        "Research: %s | full article extracted=%s | chars=%d",
+        item["title"],
+        article["article_extracted"],
+        len(article["article_text"]),
+    )
+
+    return research
+
+
+# ============================== GEMINI ==================================
+
+def gemini(prompt, temperature=None, retries=3):
+    endpoint = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{MODEL}:generateContent"
+    )
+
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [{"text": prompt}]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 8192,
+        },
+    }
+
+    # Avoid deprecated sampling parameters on newer Flash-Lite endpoints.
+    if temperature is not None and MODEL not in (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite"
+    ):
+        payload["generationConfig"]["temperature"] = temperature
+
+    for attempt in range(retries):
+        try:
+            response = SESSION.post(
+                endpoint,
+                params={"key": API_KEY},
+                json=payload,
+                timeout=120,
+            )
+
+            if response.status_code in (429, 500, 502, 503, 504):
+                log.warning("Gemini temporary error %s: retry %d", response.status_code, attempt + 1)
+                time.sleep(3 * (attempt + 1))
+                continue
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Gemini {response.status_code}: {response.text[:1800]}"
+                )
+
+            data = response.json()
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            result_text = "".join(part.get("text", "") for part in parts).strip()
+
+            result_text = re.sub(r"^```(?:json)?\s*", "", result_text, flags=re.I)
+            result_text = re.sub(r"\s*```$", "", result_text)
+
+            return json.loads(result_text)
+
+        except Exception as exc:
+            if attempt == retries - 1:
+                raise
+            log.warning("Gemini attempt %d failed: %s", attempt + 1, exc)
+            time.sleep(3 * (attempt + 1))
+
+    raise RuntimeError("Gemini retries exhausted")
+
+
+SCRIPT_PROMPT = """
+You are the head writer, researcher and creative director of THE CHRONO ARCHIVE.
+
+You create genuinely entertaining, fast-moving watch documentaries for Instagram Reels.
+
+RULES:
+- Use the article evidence provided. Do not invent facts, prices, dates, quotes,
+  historical context, claims, motivations, specifications, or controversies.
+- If the source is thin, write carefully around the verified facts or return skip=true.
+- Never manufacture a quote.
+- No boring encyclopedia narration.
+- No "In the world of watches..."
+- No fake dramatic filler.
+- Make the script feel like a knowledgeable friend telling a wild story.
+- Include dry humor, clever comparisons, surprising observations and personality.
+- Humor must not undermine factual accuracy.
+- Avoid repetitive "luxury meets innovation" phrases.
+- Narration must be easy to say out loud.
+- Target 50–65 seconds total narration.
+- Build a strong opening hook in the first sentence.
+- Every scene must move the story forward.
+- Make the final line a clever or genuinely interesting question for viewers.
+- Use actual named subjects/models/events when supported by the article.
+
+VISUAL DIRECTOR:
+Every scene needs THREE distinct shot descriptions.
+Visuals must directly match what is being narrated.
+Prefer concrete image searches such as:
+- exact watch model on wrist
+- named movement caliber
+- watchmaker's workshop
+- relevant brand factory or building
+- specific dial, case, crown, rotor, escapement
+- actual auction/event subject
+- watch collection details
+- relevant historic imagery
+
+Do not use the same generic "luxury watch on black background" query repeatedly.
+Don't suggest abstract visuals or text-based graphics as image queries.
+
+OUTPUT JSON ONLY:
+{
+ "skip": false,
+ "reason": "",
+ "title": "short reel title",
+ "caption": "social caption",
+ "scenes": [
+   {
+     "voice": "short narration paragraph",
+     "visual_queries": [
+       "specific image query 1",
+       "specific image query 2",
+       "specific image query 3"
+     ]
+   }
+ ],
+ "sources": [
+   {"title":"source title","url":"exact supplied URL"}
+ ]
+}
+
+If the article cannot support a meaningful watch story:
+{"skip":true,"reason":"why"}
+"""
+
+
+def create_script(research):
+    prompt = (
+        SCRIPT_PROMPT
+        + "\n\nRESEARCH PACKAGE:\n"
+        + json.dumps(research, ensure_ascii=False, indent=2)
+    )
+    return gemini(prompt)
+
+
+# ============================== IMAGE SEARCH ==============================
+
+def commons_search(query):
+    endpoint = "https://commons.wikimedia.org/w/api.php"
+
+    params = {
+        "action": "query",
+        "format": "json",
+        "generator": "search",
+        "gsrsearch": "filetype:bitmap " + query,
+        "gsrnamespace": 6,
+        "gsrlimit": MAX_IMAGE_SEARCH_RESULTS,
+        "prop": "imageinfo",
+        "iiprop": "url|extmetadata",
+        "iiurlwidth": 1600,
+    }
+
+    response = SESSION.get(endpoint, params=params, timeout=40)
+    response.raise_for_status()
+
+    pages = response.json().get("query", {}).get("pages", {})
+    results = []
+
+    query_words = tokenize(query)
+
+    for page in pages.values():
+        info = (page.get("imageinfo") or [{}])[0]
+        metadata = info.get("extmetadata") or {}
+
+        url = info.get("thumburl") or info.get("url")
+        title = page.get("title", "")
+
+        license_name = (
+            metadata.get("LicenseShortName", {}).get("value", "")
+            or metadata.get("UsageTerms", {}).get("value", "")
+        ).strip()
+
+        artist = clean_html(metadata.get("Artist", {}).get("value", ""))
+        description = clean_html(metadata.get("ImageDescription", {}).get("value", ""))
+        credit = clean_html(metadata.get("Credit", {}).get("value", ""))
+
+        if not url or not license_name:
+            continue
+
+        title_words = tokenize(title)
+        desc_words = tokenize(description)
+        overlap = len(query_words & title_words) * 5 + len(query_words & desc_words)
+        results.append({
+            "url": url,
+            "title": title,
+            "license": license_name,
+            "artist": artist[:300],
+            "credit": credit[:300],
+            "description": description[:500],
+            "score": overlap,
+        })
+
+    results.sort(key=lambda x: x["score"], reverse=True)
+    return results
+
+
+def image_search_queries(query):
+    q = query.strip()
+    return [
+        q,
+        q + " close up",
+        q + " detail",
+    ]
+
+
+def download_image(query, outfile, used_urls):
+    """
+    Attempts relevant Commons results first, then alternative search phrasings.
+    Avoids reusing the same file during the same reel.
+    """
+
+    attempts = image_search_queries(query)
+
+    for attempt_query in attempts:
+        try:
+            choices = commons_search(attempt_query)
+            choices = [
+                c for c in choices
+                if c["url"] not in used_urls
+            ]
+
+            if not choices:
+                log.info("No unused Commons results: %s", attempt_query)
+                continue
+
+            # Weighted preference for relevant title/description matches.
+            top = choices[:min(8, len(choices))]
+            if any(c["score"] > 0 for c in top):
+                top = [c for c in top if c["score"] > 0] or top
+
+            choice = random.choice(top[:min(4, len(top))])
+
+            response = SESSION.get(choice["url"], timeout=45)
+            response.raise_for_status()
+
+            if len(response.content) < MIN_IMAGE_BYTES:
+                continue
+
+            outfile.write_bytes(response.content)
+            used_urls.add(choice["url"])
+
+            log.info(
+                "IMAGE: %s | %s | license=%s",
+                attempt_query,
+                choice["title"],
+                choice["license"],
+            )
+
+            return choice
+
+        except Exception as exc:
+            log.warning("Visual search failed (%s): %s", attempt_query, exc)
+
+    return None
+
+
+def download_visual_with_fallback(query, outfile, used_urls):
+    # Try the scene's specific visual first.
+    image = download_image(query, outfile, used_urls)
+    if image:
+        return image
+
+    # Then search watch-specific cinematic visuals.
+    for fallback in VISUAL_FALLBACKS:
+        image = download_image(fallback, outfile, used_urls)
+        if image:
+            image["fallback_for"] = query
+            return image
+
+    return None
+
+
+# ============================== VOICE ===================================
+
+def tts(text, output_file):
+    run([
+        "edge-tts",
+        "--voice", VOICE,
+        "--text", text,
+        "--write-media", str(output_file),
+    ], timeout=120)
+
+
+def media_duration(path):
+    output = run([
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ], timeout=45).stdout.strip()
+
+    return float(output)
+
+
+# ============================== CAPTIONS =================================
+
+def ass_timestamp(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    centiseconds = int((seconds - int(seconds)) * 100)
+    return f"{hours}:{minutes:02}:{secs:02}.{centiseconds:02}"
+
+
+def caption_chunks(text, max_words=5):
+    words = text.split()
+    chunks = []
+    for index in range(0, len(words), max_words):
+        chunks.append(" ".join(words[index:index + max_words]))
+    return chunks or [text]
+
+
+def write_ass(text, duration, output_file):
+    chunks = caption_chunks(text, 4)
+    words = text.split()
+    total_words = max(1, len(words))
+    header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
 WrapStyle: 2
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Caption,Arial,66,&H00FFFFFF,&H0000FFFF,&H00101010,&H88000000,1,0,0,0,100,100,0,0,1,5,2,2,70,70,320,1
+Style: Caption,Arial,68,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,80,80,330,1
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-'''
-    safe=text.replace('\\','\\\\').replace('{','\\{').replace('}','\\}').replace('\n','\\N')
-    path.write_text(header+f'Dialogue: 0,{ass_time(0)},{ass_time(secs)},Caption,,0,0,0,,{safe}\n',encoding='utf-8')
+"""
 
-def render_scene(image,audio,subtitle,outfile,secs):
-    # Crop image to portrait, with slow zoom to add motion; keep narration/caption timing aligned.
-    vf=f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.00035,1.06)':d=1:s=1080x1920:fps=30,subtitles={subtitle.as_posix()}"
-    run(['ffmpeg','-y','-loop','1','-i',str(image),'-i',str(audio),'-t',f'{secs:.3f}','-vf',vf,'-c:v','libx264','-preset','veryfast','-crf','22','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-shortest',str(outfile)],timeout=180)
+    # Estimate word timings from scene audio duration.
+    # Chunk durations are weighted by word count, so captions change throughout.
+    current_word = 0
+    lines = []
 
-def process_story(item,history):
-    log.info('Selected fresh story lead: %s',item['title'])
-    script=create_script([item])
-    if script.get('skip') or len(script.get('scenes',[]))<4: raise RuntimeError('AI skipped story or returned too few scenes: '+str(script.get('reason',''))) 
-    scenes=script['scenes'][:7]; storydir=WORK/item['key']; storydir.mkdir(parents=True,exist_ok=True)
-    segments=[]; credits=[]; total=0
-    for idx,scene in enumerate(scenes,1):
-        voice=str(scene.get('voice','')).strip(); query=str(scene.get('visual_query','watchmaking')).strip()
-        if not voice: continue
-        im=storydir/f'image_{idx}.jpg'; mp3=storydir/f'voice_{idx}.mp3'; ass=storydir/f'caption_{idx}.ass'; mp4=storydir/f'scene_{idx}.mp4'
-        credit=commons_image(query,im); credits.append({'query':query,**credit}); tts(voice,mp3); secs=duration(mp3)+0.25; write_ass(voice,secs,ass); render_scene(im,mp3,ass,mp4,secs); segments.append(mp4); total+=secs
-    if len(segments)<4: raise RuntimeError('Could not produce enough scene segments')
-    listfile=storydir/'concat.txt'; listfile.write_text(''.join("file '"+p.as_posix().replace("'","'\\''")+"'\n" for p in segments),encoding='utf-8')
-    slug=re.sub(r'[^a-zA-Z0-9-]+','-',script.get('title','watch-story')).strip('-').lower()[:55]
-    out=REELS/f'{datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")}-{slug}.mp4'
-    run(['ffmpeg','-y','-f','concat','-safe','0','-i',str(listfile),'-c','copy','-movflags','+faststart',str(out)],timeout=240)
-    caption=script.get('caption','')
-    # Save accompanying metadata for attribution and the research trail.
-    meta={'story_title':script.get('title'),'caption':caption,'article_lead':item,'sources':script.get('sources',[]),'visual_credits':credits,'created_utc':datetime.now(timezone.utc).isoformat(),'video_file':out.name}
-    out.with_suffix('.json').write_text(json.dumps(meta,indent=2,ensure_ascii=False),encoding='utf-8')
-    history['stories'][item['key']]={'title':item['title'],'status':'rendered','created_utc':meta['created_utc'],'output':out.name,'sources':meta['sources']}
-    history['clips'].append({'story_key':item['key'],'title':script.get('title'),'file':out.name,'created_utc':meta['created_utc']})
-    log.info('REEL CREATED: %s | %.1fs | scenes=%d',out,total,len(segments))
-    log.info('SOCIAL CAPTION: %s',caption)
-    return out
+    for chunk in chunks:
+        count = len(chunk.split())
+        start = duration * (current_word / total_words)
+        end = duration * ((current_word + count) / total_words)
+        current_word += count
+
+        safe = chunk.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        safe = safe.replace("\n", "\\N")
+
+        lines.append(
+            f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},"
+            f"Caption,,0,0,0,,{safe}"
+        )
+
+    output_file.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ============================== VIDEO ===================================
+
+def render_shot(image_path, duration, output_path, seed):
+    """
+    One moving cinematic image shot.
+    The still is animated with a slow zoom/pan; separate shots are concatenated
+    to create actual cuts within each narration scene.
+    """
+
+    frames = max(1, int(FPS * duration))
+    zoom_direction = seed % 2
+
+    if zoom_direction == 0:
+        zoom = "min(zoom+0.00055,1.12)"
+    else:
+        zoom = "max(zoom-0.00025,1.0)"
+
+    vf = (
+        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={WIDTH}:{HEIGHT},"
+        f"zoompan=z='{zoom}':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+        "setsar=1"
+    )
+
+    run([
+        "ffmpeg", "-y",
+        "-loop", "1",
+        "-i", str(image_path),
+        "-t", f"{duration:.3f}",
+        "-vf", vf,
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        str(output_path),
+    ], timeout=180)
+
+
+def concat_video_files(files, output, reencode=True):
+    list_file = output.with_suffix(".concat.txt")
+    list_file.write_text(
+        "".join(f"file '{str(p).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in files),
+        encoding="utf-8"
+    )
+
+    if reencode:
+        run([
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "22",
+            "-pix_fmt", "yuv420p",
+            "-an",
+            str(output),
+        ], timeout=300)
+    else:
+        run([
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-c", "copy",
+            str(output),
+        ], timeout=240)
+
+
+def render_scene(scene, index, story_dir, used_urls, credit_log):
+    voice_text = str(scene.get("voice", "")).strip()
+    if not voice_text:
+        raise RuntimeError(f"Scene {index} has no narration")
+
+    queries = scene.get("visual_queries") or scene.get("visual_query")
+    if isinstance(queries, str):
+        queries = [queries]
+    if not isinstance(queries, list):
+        queries = []
+
+    queries = [str(q).strip() for q in queries if str(q).strip()]
+    queries = queries[:SHOTS_PER_SCENE]
+
+    while len(queries) < SHOTS_PER_SCENE:
+        queries.append(
+            queries[-1] if queries else "mechanical wristwatch macro detail"
+        )
+
+    log.info("SCENE %d: %s", index, voice_text)
+
+    audio_file = story_dir / f"scene_{index}_voice.mp3"
+    tts(voice_text, audio_file)
+    audio_duration = media_duration(audio_file)
+
+    # Use three shots with varying duration, cut within the narration.
+    shot_total = min(3, max(2, len(queries)))
+    shot_durations = [audio_duration / shot_total] * shot_total
+    shots = []
+    scene_credits = []
+
+    for shot_index in range(shot_total):
+        query = queries[shot_index]
+        image_file = story_dir / f"scene_{index}_shot_{shot_index}.jpg"
+
+        credit = download_visual_with_fallback(query, image_file, used_urls)
+        if not credit:
+            raise RuntimeError(f"No usable licensed visual for query: {query}")
+
+        scene_credits.append({
+            "scene": index,
+            "shot": shot_index + 1,
+            "query": query,
+            **credit,
+        })
+
+        shot_file = story_dir / f"scene_{index}_shot_{shot_index}.mp4"
+        render_shot(image_file, shot_durations[shot_index], shot_file, index + shot_index)
+        shots.append(shot_file)
+
+    silent_scene = story_dir / f"scene_{index}_silent.mp4"
+    concat_video_files(shots, silent_scene, reencode=True)
+
+    caption_file = story_dir / f"scene_{index}.ass"
+    write_ass(voice_text, audio_duration, caption_file)
+
+    final_scene = story_dir / f"scene_{index}_final.mp4"
+
+    subtitle_filter = f"subtitles={caption_file.as_posix()}"
+    run([
+        "ffmpeg", "-y",
+        "-i", str(silent_scene),
+        "-i", str(audio_file),
+        "-vf", subtitle_filter,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-t", f"{audio_duration:.3f}",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-shortest",
+        str(final_scene),
+    ], timeout=240)
+
+    credit_log.extend(scene_credits)
+    return final_scene, audio_duration
+
+
+# ============================== STORY PROCESSING ==========================
+
+def process_story(item, history):
+    log.info("=" * 70)
+    log.info("STORY: %s", item["title"])
+
+    research = research_story(item)
+    script = create_script(research)
+
+    if script.get("skip"):
+        raise RuntimeError("AI skipped story: " + str(script.get("reason", "no reason")))
+
+    scenes = script.get("scenes") or []
+    if len(scenes) < SCENES_MIN:
+        raise RuntimeError(f"AI returned only {len(scenes)} scenes; minimum is {SCENES_MIN}")
+
+    scenes = scenes[:SCENES_MAX]
+
+    story_dir = WORK / item["key"]
+    story_dir.mkdir(parents=True, exist_ok=True)
+
+    used_urls = set()
+    credits = []
+    scene_files = []
+    total_duration = 0
+
+    for index, scene in enumerate(scenes, 1):
+        scene_file, scene_duration = render_scene(
+            scene,
+            index,
+            story_dir,
+            used_urls,
+            credits
+        )
+        scene_files.append(scene_file)
+        total_duration += scene_duration
+
+    if len(scene_files) < SCENES_MIN:
+        raise RuntimeError("Not enough rendered scenes")
+
+    title = str(script.get("title", item["title"]))
+    caption = str(script.get("caption", "")).strip()
+
+    output_name = (
+        now_utc().strftime("%Y%m%d-%H%M%S")
+        + "-"
+        + slugify(title)
+        + ".mp4"
+    )
+
+    final_video = REELS / output_name
+    concat_video_files(scene_files, final_video, reencode=True)
+
+    # Ensure output is a real playable MP4 with a positive duration.
+    if not final_video.exists() or final_video.stat().st_size < 100000:
+        raise RuntimeError("Output MP4 missing or suspiciously small")
+
+    final_duration = media_duration(final_video)
+    if final_duration < 30:
+        raise RuntimeError(f"Reel is too short: {final_duration:.1f} seconds")
+
+    metadata = {
+        "title": title,
+        "caption": caption,
+        "article_lead": item,
+        "research": research,
+        "sources": script.get("sources", []),
+        "visual_credits": credits,
+        "created_utc": now_utc().isoformat(),
+        "video_file": final_video.name,
+        "duration_seconds": round(final_duration, 2),
+        "scene_count": len(scene_files),
+    }
+
+    final_video.with_suffix(".json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+    history["stories"][item["key"]] = {
+        "title": item["title"],
+        "status": "rendered",
+        "created_utc": metadata["created_utc"],
+        "output": final_video.name,
+        "duration": final_duration,
+        "sources": metadata["sources"],
+    }
+
+    history["clips"].append({
+        "story_key": item["key"],
+        "title": title,
+        "file": final_video.name,
+        "created_utc": metadata["created_utc"],
+    })
+
+    log.info("=" * 70)
+    log.info("REEL CREATED: %s", final_video)
+    log.info("DURATION: %.1f seconds", final_duration)
+    log.info("SCENES: %d | SHOTS: %d", len(scene_files), len(credits))
+    log.info("CAPTION: %s", caption)
+    log.info("=" * 70)
+
+    return final_video
+
+
+# ============================== MAIN ====================================
 
 def main():
-    WORK.mkdir(exist_ok=True); REELS.mkdir(exist_ok=True)
-    if not KEY: raise SystemExit('Missing GEMINI_KEY GitHub secret.')
-    for program,args in [('ffmpeg',['-version']),('ffprobe',['-version']),('edge-tts',['--help'])]:
-        run([program,*args],timeout=30)
-    hist=history_load(); candidates=collect_candidates(hist)
-    if not candidates: log.warning('No new watch news leads found in the RSS feeds this run.'); atomic_save(HISTORY,hist); return
-    count=0
-    for item in candidates:
-        if count>=MAX_STORIES: break
-        try:
-            process_story(item,hist); count+=1; atomic_save(HISTORY,hist)
-        except Exception as e:
-            log.exception('Story failed: %s | %s',item['title'],e)
-            hist['stories'][item['key']]={'title':item['title'],'status':'failed','error':str(e)[:900],'checked_utc':datetime.now(timezone.utc).isoformat()}
-            # Avoid permanently blacklisting failures: failed keys are removed from history on next run.
-            atomic_save(HISTORY,hist)
-    log.info('Finished run: %d new reels made.',count)
+    WORK.mkdir(exist_ok=True)
+    REELS.mkdir(exist_ok=True)
 
-if __name__=='__main__': main()
+    if not API_KEY:
+        raise SystemExit("ERROR: GEMINI_KEY secret is missing")
+
+    for program, args in [
+        ("ffmpeg", ["-version"]),
+        ("ffprobe", ["-version"]),
+        ("edge-tts", ["--help"]),
+    ]:
+        run([program, *args], timeout=30)
+
+    history = history_load()
+    candidates = collect_candidates(history)
+
+    if not candidates:
+        log.error("No new relevant watch stories found.")
+        atomic_save(HISTORY_FILE, history)
+        raise SystemExit(1)
+
+    log.info("Found %d candidates to try", len(candidates))
+
+    successful = []
+    failures = []
+
+    for item in candidates:
+        if len(successful) >= MAX_REELS:
+            break
+
+        try:
+            video = process_story(item, history)
+            successful.append(video)
+            atomic_save(HISTORY_FILE, history)
+
+        except Exception as exc:
+            log.exception("STORY FAILED: %s | %s", item["title"], exc)
+            failures.append({
+                "title": item["title"],
+                "error": str(exc)[:1200],
+            })
+
+            history["stories"][item["key"]] = {
+                "title": item["title"],
+                "status": "failed",
+                "error": str(exc)[:1200],
+                "checked_utc": now_utc().isoformat(),
+            }
+
+            atomic_save(HISTORY_FILE, history)
+
+    log.info("RUN FINISHED: %d reels made | %d stories failed", len(successful), len(failures))
+
+    # Actions must turn red when nothing was produced.
+    if not successful:
+        log.error("ZERO MP4 FILES CREATED. Failing workflow intentionally.")
+        raise SystemExit(1)
+
+    log.info("SUCCESS: %d reel(s) created", len(successful))
+
+
+if __name__ == "__main__":
+    main()
