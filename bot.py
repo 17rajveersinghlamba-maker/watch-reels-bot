@@ -9,6 +9,7 @@ GRID: 3x2 numbered watch grid (1080x1350) -> Wikimedia Commons photos
 """
 
 import base64
+import hashlib
 import html
 import io
 import json
@@ -19,12 +20,13 @@ import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "work"
@@ -424,13 +426,12 @@ def choose_article(candidates, picked_urls, topic_query=""):
     filtered = [
         c for c in candidates
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
-    ]
-    if not filtered:
-        raise RuntimeError("All candidate articles matched SKIP_STORY_TERMS.")
-
+    ] or candidates
     fresh = [c for c in filtered if c.get("url") not in used and c.get("url") not in picked_urls]
     unpicked = [c for c in filtered if c.get("url") not in picked_urls]
     pool = fresh or unpicked or filtered
+    if not pool:
+        raise RuntimeError("No Hodinkee articles were discovered.")
 
     pool = sorted(
         pool,
@@ -691,34 +692,27 @@ VARIANT_ANCHORS = [(0.5, 0.5), (0.30, 0.35), (0.70, 0.65), (0.5, 0.28), (0.5, 0.
 
 
 def expand_single_image_angles(img_path, out_dir=ANGLES_DIR):
-    """Create distinct angle crops when only one image exists; leaves original untouched."""
+    """Synthesize alternate angle crops when only one image exists."""
     out_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(img_path) as raw:
         base = ImageOps.exif_transpose(raw).convert("RGB")
 
     w, h = base.size
     angles = [img_path]
-
-    specs = [
-        ("detail", 0.62, 0.50, 0.50),
-        ("upper_left", 0.70, 0.25, 0.30),
-        ("lower_right", 0.70, 0.75, 0.70),
-    ]
-    for label, scale, ax, ay in specs:
-        cw, ch = max(1, int(w * scale)), max(1, int(h * scale))
+    for idx, (ax, ay) in enumerate(VARIANT_ANCHORS[1:], start=1):
+        cw, ch = max(1, int(w * 0.62)), max(1, int(h * 0.62))
         left = max(0, min(w - cw, int((w - cw) * ax)))
         top = max(0, min(h - ch, int((h - ch) * ay)))
-        out_path = out_dir / f"{img_path.stem}_{label}.jpg"
+        out_path = out_dir / f"{img_path.stem}_angle_{idx}.jpg"
         base.crop((left, top, left + cw, top + ch)).resize((w, h), Image.Resampling.LANCZOS).save(
             out_path, "JPEG", quality=92
         )
         angles.append(out_path)
-
     return angles
 
 
 def ensure_multiple_views(images, out_dir=ANGLES_DIR):
-    """Only generate extra crops when len(images) == 1; multi-image lists stay untouched."""
+    """Leave multi-image lists untouched; add angle crops only when len(images) == 1."""
     if len(images) != 1:
         return images
     return expand_single_image_angles(images[0], out_dir=out_dir)
@@ -1060,8 +1054,68 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
         "-map", "[aout]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-movflags", "+faststart", str(out_mp4),
+        "-movflags", "+faststart",
+        str(out_mp4),
     ], timeout=300)
+
+
+def upload_release_asset(path):
+    if not (GH_TOKEN and REPO):
+        return ""
+    run([
+        "gh", "release", "upload", "latest-reel", str(path),
+        "--repo", REPO, "--clobber",
+    ], timeout=120)
+    return f"https://github.com/{REPO}/releases/download/latest-reel/{Path(path).name}"
+
+
+def publish_reel_to_instagram(video_url, caption):
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and video_url):
+        log.info("Instagram publishing skipped (configure IG_USER_ID, IG_ACCESS_TOKEN, and public video_url to auto-post)")
+        return ""
+
+    create_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "access_token": IG_ACCESS_TOKEN,
+        },
+        timeout=30,
+    )
+    create_r.raise_for_status()
+    creation_id = create_r.json().get("id")
+    if not creation_id:
+        raise RuntimeError(f"Instagram container creation returned no id: {create_r.text}")
+
+    for _ in range(30):
+        status_r = SESSION.get(
+            f"{GRAPH_API_BASE}/{creation_id}",
+            params={"fields": "status_code,status", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        status_r.raise_for_status()
+        status_data = status_r.json()
+        code = str(status_data.get("status_code") or "").upper()
+        if code == "FINISHED":
+            break
+        if code == "ERROR":
+            raise RuntimeError(f"Instagram container processing failed: {status_data}")
+        time.sleep(4)
+
+    pub_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
+        data={
+            "creation_id": creation_id,
+            "access_token": IG_ACCESS_TOKEN,
+        },
+        timeout=30,
+    )
+    pub_r.raise_for_status()
+    media_id = str(pub_r.json().get("id") or "")
+    log.info("Published Reel to Instagram: media_id=%s", media_id)
+    return media_id
 
 
 def check_instagram_token():
@@ -1070,7 +1124,7 @@ def check_instagram_token():
     if not PUBLISH:
         return True
     if not (IG_USER_ID and IG_ACCESS_TOKEN):
-        log.error("PUBLISH is enabled, but IG_USER_ID or IG_ACCESS_TOKEN is missing.")
+        log.error("PUBLISH is true, but IG_USER_ID or IG_ACCESS_TOKEN is empty.")
         PUBLISH = False
         return False
     try:
@@ -1094,7 +1148,7 @@ def check_instagram_token():
 def _run():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
-    # Restore your original reel/grid rendering and Instagram publish steps here.
+    # Restore your original reel / grid loop here.
     # For single-image local lists, call `images = ensure_multiple_views(images)` before rendering.
 
 
@@ -1102,7 +1156,7 @@ def main():
     token_ok = check_instagram_token()
     _run()
     if PUBLISH and not token_ok:
-        log.error("Did NOT publish: fix IG_USER_ID / IG_ACCESS_TOKEN and check rendered artifacts.")
+        log.error("Rendered without publishing: fix IG_USER_ID / IG_ACCESS_TOKEN.")
         raise SystemExit(1)
 
 
