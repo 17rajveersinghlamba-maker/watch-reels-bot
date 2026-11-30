@@ -60,6 +60,7 @@ jobs:
           TTS_PITCH: "-2Hz"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
+          GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
           PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
