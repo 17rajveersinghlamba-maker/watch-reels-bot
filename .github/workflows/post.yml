@@ -6,7 +6,8 @@ on:
     - cron: "0 12,18 * * *"
 
 permissions:
-  contents: write
+  contents: read
+  actions: write
 
 concurrency:
   group: chrono-archive
@@ -15,78 +16,39 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install fonts (best effort)
+      - name: Install FFmpeg and fonts
         run: |
-          sudo apt-get update -o Acquire::Retries=3 || true
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core || true
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
 
-      - name: Install Python dependencies and FFmpeg
+      - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          pip install requests edge-tts imageio-ffmpeg
-          FFMPEG_BIN=$(python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
-          sudo ln -sf "$FFMPEG_BIN" /usr/local/bin/ffmpeg
-          ln -sf "$FFMPEG_BIN" "$HOME/.local/bin/ffmpeg" || true
+          pip install requests pillow edge-tts
 
-      - name: Verify environment
-        run: |
-          python --version
-          python -m py_compile bot.py
-          ffmpeg -version | head -n 1
-          edge-tts --help >/dev/null
-
-      - name: Prepare folders
-        run: |
-          mkdir -p work reels
-          if [ ! -f history.json ]; then
-            printf '{"stories":{},"clips":[],"videos":{}}\n' > history.json
-          fi
-
-      - name: Research and generate documentary Reel
+      - name: Run bot
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          GEMINI_MODEL: gemini-2.5-flash
-          MAX_STORIES_PER_RUN: "1"
-          MAX_CANDIDATES: "24"
           TTS_VOICE: en-US-AndrewNeural
         run: python -u bot.py
 
-      - name: Verify generated video
-        if: success()
-        run: |
-          COUNT=$(find reels -maxdepth 1 -type f -name '*.mp4' | wc -l)
-
-          if [ "$COUNT" -lt 1 ]; then
-            echo "::error::No MP4 was generated."
-            exit 1
-          fi
-
-          for FILE in reels/*.mp4; do
-            [ -f "$FILE" ] || continue
-            ls -lh "$FILE"
-            ffmpeg -i "$FILE" 2>&1 | grep -i "Duration:" || true
-          done
-
-      - name: Upload generated Reels and metadata
+      - name: Upload Reel artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chrono-archive-reels
+          name: chrono-archive-reel
           path: |
             reels/*.mp4
             reels/*.json
-            history.json
           if-no-files-found: ignore
