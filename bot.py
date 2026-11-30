@@ -33,13 +33,30 @@ REELS = ROOT / "reels"
 MUSIC_DIR = ROOT / "music"
 USED_FILE = REELS / "used_articles.json"
 
-GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
+GEMINI_KEY = (
+    os.getenv("GEMINI_KEY", "").strip()
+    or os.getenv("GEMINI_API_KEY", "").strip()
+)
 
-MODELS = [
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-flash-lite-latest",
+_env_models = [
+    m.strip()
+    for m in os.getenv("GEMINI_MODELS", "").split(",")
+    if m.strip()
 ]
+_single_model = os.getenv("GEMINI_MODEL", "").strip()
+
+MODELS = (
+    ([_single_model] if _single_model else [])
+    + _env_models
+    + [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    ]
+)
+# Deduplicate preserving order
+MODELS = list(dict.fromkeys(MODELS))
 
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
@@ -78,7 +95,7 @@ LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
-MAX_JUDGED_PER_SCENE = 25
+MAX_JUDGED_PER_SCENE = 20
 VISION_MIN_SCORE = 72
 
 BAD_IMAGE_TERMS = (
@@ -94,12 +111,20 @@ SKIP_STORY_TERMS = (
     "giveaway", "sweepstakes", "hodinkee-radio",
 )
 
+BOILERPLATE_PHRASES = (
+    "talking watches",
+    "bring a loupe",
+    "related stories",
+    "read more",
+    "comments",
+    "share this article",
+)
+
 NON_RASTER_EXTS = (
     ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm",
     ".ogg", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
 )
 
-# Promotional content that should never become Reel narration.
 AD_TERMS = (
     "insurtech",
     "insurance platform",
@@ -123,7 +148,6 @@ AD_TERMS = (
     "buy now",
 )
 
-# Common promotional/ad container identifiers.
 AD_CONTAINER_TERMS = (
     "advert",
     "advertisement",
@@ -187,6 +211,9 @@ def run(cmd, timeout=240, check=True):
 def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    # Fix missing space in scraped titles like "IntroducingHanhart"
+    value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
     return re.sub(r"\s+", " ", value).strip()
 
 
@@ -245,7 +272,7 @@ def load_font(size, bold=False):
     return ImageFont.load_default()
 
 
-def is_advertising_text(text):
+def is_boilerplate_or_ad_text(text):
     normalized = clean_text(text).lower()
 
     if not normalized:
@@ -254,8 +281,9 @@ def is_advertising_text(text):
     if any(term in normalized for term in AD_TERMS):
         return True
 
-    # Reject obvious generic marketing copy without rejecting
-    # ordinary watch descriptions or auction information.
+    if any(phrase in normalized for phrase in BOILERPLATE_PHRASES):
+        return True
+
     marketing_patterns = (
         r"\bbacked by\b.{0,100}\b(insurance|insurtech|marine|axa)\b",
         r"\bno matter where your adventures take you\b",
@@ -272,7 +300,7 @@ def is_advertising_text(text):
 
 
 def clean_article_text(text):
-    """Remove obvious advertising while preserving article paragraphs."""
+    """Remove boilerplate and advertising while preserving article paragraphs."""
     paragraphs = []
 
     for paragraph in str(text or "").splitlines():
@@ -281,7 +309,7 @@ def clean_article_text(text):
         if len(paragraph) < 35:
             continue
 
-        if is_advertising_text(paragraph):
+        if is_boilerplate_or_ad_text(paragraph):
             continue
 
         paragraphs.append(paragraph)
@@ -294,7 +322,7 @@ def clean_article_text(text):
 # ============================================================
 
 def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
-    """Gemini JSON helper with fast quota handling."""
+    """Gemini JSON helper that tries available models without killing image fallback."""
     global GEMINI_DISABLED_FOR_RUN
 
     if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
@@ -317,6 +345,8 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                     ).decode("ascii"),
                 }
             })
+
+    quota_hits = 0
 
     for model in MODELS:
         for attempt in range(2):
@@ -347,12 +377,13 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                     break
 
                 if response.status_code == 429:
-                    log.error(
-                        "Gemini quota/rate limit reached: %s",
-                        response.text[:500],
+                    quota_hits += 1
+                    log.warning(
+                        "Gemini quota/rate limit on %s: %s",
+                        model,
+                        response.text[:300],
                     )
-                    GEMINI_DISABLED_FOR_RUN = True
-                    return None
+                    break
 
                 if response.status_code in (500, 502, 503, 504):
                     log.warning(
@@ -360,10 +391,8 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                         response.status_code,
                         model,
                     )
-
                     if attempt == 0:
                         time.sleep(2)
-
                     continue
 
                 if not response.ok:
@@ -371,7 +400,7 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                         "Gemini API error %s on %s: %s",
                         response.status_code,
                         model,
-                        response.text[:600],
+                        response.text[:500],
                     )
                     break
 
@@ -429,6 +458,9 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
 
             if attempt == 0:
                 time.sleep(1)
+
+    if quota_hits >= len(MODELS):
+        GEMINI_DISABLED_FOR_RUN = True
 
     return None
 
@@ -523,7 +555,6 @@ class ArticleParser(HTMLParser):
         tag = tag.lower()
         attrs = dict(raw_attrs)
 
-        # Maintain nested excluded containers correctly.
         if self.skip_stack:
             if tag not in self.VOID_TAGS:
                 self.skip_stack.append(tag)
@@ -675,7 +706,7 @@ class ArticleParser(HTMLParser):
 
             if (
                 len(paragraph) >= 35
-                and not is_advertising_text(paragraph)
+                and not is_boilerplate_or_ad_text(paragraph)
             ):
                 self.paragraphs.append(paragraph)
 
@@ -861,6 +892,7 @@ def scrape_article(candidate):
 # ============================================================
 
 WATCH_BRANDS = (
+    "Hanhart",
     "Rolex", "Patek Philippe", "Audemars Piguet",
     "Vacheron Constantin", "Omega", "Cartier",
     "Tudor", "Seiko", "Grand Seiko", "Citizen",
@@ -874,23 +906,29 @@ WATCH_BRANDS = (
 )
 
 
+def _find_brands(text):
+    found = []
+    for brand in WATCH_BRANDS:
+        if re.search(
+            r"\b" + re.escape(brand) + r"\b",
+            text,
+            re.I,
+        ):
+            found.append(brand)
+    return found
+
+
 def deterministic_research(article):
     """Extract conservative facts without inventing watch specifications."""
     text = clean_article_text(article.get("text", ""))
     title = clean_text(article.get("title", ""))
 
-    combined = f"{title}\n{text}"
+    # Prioritize title and opening paragraphs so side/related brands don't hijack the lead
+    lead_text = "\n".join([title] + text.splitlines()[:4])
+    title_and_lead_brands = _find_brands(lead_text)
+    all_brands = _find_brands(f"{title}\n{text}")
 
-    found_brands = []
-
-    for brand in WATCH_BRANDS:
-        if re.search(
-            r"\b" + re.escape(brand) + r"\b",
-            combined,
-            re.I,
-        ):
-            found_brands.append(brand)
-
+    found_brands = list(dict.fromkeys(title_and_lead_brands + all_brands))
     primary_brand = found_brands[0] if found_brands else ""
 
     sentences = [
@@ -908,8 +946,8 @@ def deterministic_research(article):
         "watch", "watches", "wristwatch", "timepiece",
         "auction", "lot", "reference", "dial",
         "movement", "case", "caliber", "calibre",
-        "chronograph", "perpetual", "tourbillon",
-        "rolex", "patek", "omega", "cartier",
+        "chronograph", "flyback", "perpetual", "tourbillon",
+        "hanhart", "rolex", "patek", "omega", "cartier",
         "tudor", "seiko", "vacheron", "audemars",
         "christie's", "sotheby's", "phillips",
         "estimate", "sold", "hammer price",
@@ -918,7 +956,7 @@ def deterministic_research(article):
     for sentence in sentences:
         lower = sentence.lower()
 
-        if is_advertising_text(sentence):
+        if is_boilerplate_or_ad_text(sentence):
             continue
 
         if any(term in lower for term in relevance_terms):
@@ -928,22 +966,18 @@ def deterministic_research(article):
         relevant_sentences = [
             sentence
             for sentence in sentences
-            if not is_advertising_text(sentence)
+            if not is_boilerplate_or_ad_text(sentence)
         ]
 
     summary = " ".join(relevant_sentences[:8])[:1500]
 
     search_terms = []
-
     if primary_brand:
         search_terms.append(primary_brand)
-
-    for brand in found_brands[1:4]:
-        search_terms.append(brand)
-
     if title:
         search_terms.append(title)
-
+    for brand in found_brands[1:3]:
+        search_terms.append(brand)
     if not search_terms:
         search_terms.append("Hodinkee watch article")
 
@@ -955,7 +989,7 @@ def deterministic_research(article):
         "reference": "",
         "dial": "",
         "watch_visual_description": (
-            f"{primary_brand} watch from the article"
+            f"{primary_brand} watch from {title}"
             if primary_brand else title
         ),
         "other_watches": [
@@ -1060,7 +1094,6 @@ FULL ARTICLE TEXT:
         if research.get(key) is None:
             research[key] = default
 
-    # Do not allow empty AI output to erase deterministic discoveries.
     for key in (
         "brand", "article_summary",
         "watch_visual_description",
@@ -1163,7 +1196,7 @@ Return ONLY JSON:
             prep_spoken_text(scene.get("voice", ""))
         )
 
-        if is_advertising_text(scene["voice"]):
+        if is_boilerplate_or_ad_text(scene["voice"]):
             scene["voice"] = ""
 
         scene["photo_hint"] = clean_text(
@@ -1204,7 +1237,7 @@ Return ONLY JSON:
 
 
 def fallback_script(article, research=None):
-    """Five-scene factual fallback that never narrates advertising."""
+    """Five-scene factual fallback that never narrates advertising or boilerplate."""
     research = research or deterministic_research(article)
 
     text = clean_article_text(article.get("text", ""))
@@ -1217,14 +1250,14 @@ def fallback_script(article, research=None):
             text,
         )
         if len(clean_text(sentence)) > 25
-        and not is_advertising_text(sentence)
+        and not is_boilerplate_or_ad_text(sentence)
     ]
 
     relevance_terms = (
         "watch", "watches", "timepiece", "auction",
         "lot", "reference", "dial", "movement",
-        "case", "chronograph", "caliber", "calibre",
-        "sold", "estimate", "rolex", "patek",
+        "case", "chronograph", "flyback", "caliber", "calibre",
+        "sold", "estimate", "hanhart", "rolex", "patek",
         "omega", "cartier", "tudor", "seiko",
         "christie's", "sotheby's", "phillips",
     )
@@ -1241,15 +1274,6 @@ def fallback_script(article, research=None):
     if relevant:
         sentences = relevant
 
-    if not sentences:
-        sentences = [
-            title + ".",
-            (
-                f"This story comes from "
-                f"{'Hodinkee' if 'hodinkee.com' in article.get('url', '') else 'the article'}."
-            ),
-        ]
-
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
     reference = clean_text(research.get("reference", ""))
@@ -1259,34 +1283,32 @@ def fallback_script(article, research=None):
         if item
     )
 
-    # Use different grounded sentences when available.
-    selected = []
+    # Scene 1 is always a clean hook from the article title (never unrelated page text)
+    hook = limit_scene(title if title.endswith((".", "!", "?")) else f"{title}.", max_words=14)
 
+    body_pool = []
     for sentence in sentences:
-        if sentence not in selected:
-            selected.append(sentence)
-
-        if len(selected) == 5:
+        cleaned = limit_scene(sentence, max_words=23)
+        if cleaned and cleaned not in body_pool and cleaned != hook:
+            body_pool.append(cleaned)
+        if len(body_pool) == 4:
             break
 
-    # If fewer than five facts exist, create safe scene transitions.
-    # Never invent specifications, prices or model names.
-    while len(selected) < 5:
-        if len(selected) == 0:
-            selected.append(title + ".")
-        elif len(selected) == 1:
-            selected.append(
-                f"The article explores {title}."
+    while len(body_pool) < 4:
+        if len(body_pool) == 0:
+            body_pool.append(
+                limit_scene(f"This story covers {title}.", max_words=23)
             )
-        elif identity:
-            selected.append(
-                f"The watch at the center of this story is "
-                f"{identity}."
+        elif identity and len(body_pool) == 1:
+            body_pool.append(
+                limit_scene(f"The focus is on {identity}.", max_words=23)
             )
         else:
-            selected.append(
-                "The details in this story come from the original article."
+            body_pool.append(
+                "Key design and collector details come straight from the feature."
             )
+
+    selected = [hook] + body_pool[:4]
 
     views = [
         "front",
@@ -1307,10 +1329,8 @@ def fallback_script(article, research=None):
     scenes = []
 
     for index in range(5):
-        line = limit_scene(selected[index], max_words=23)
-
         scene = {
-            "voice": line,
+            "voice": selected[index],
             "view": views[index],
             "photo_hint": (
                 f"{identity} {hints[index]}"
@@ -1370,7 +1390,6 @@ def build_scene_query(article, research, scene):
         "editorial photograph",
     )
 
-    # Never append narration to an image search query.
     if identity:
         return " ".join(
             part
@@ -1467,8 +1486,6 @@ def build_scene_queries(article, research, scene):
             queries.append(requested)
 
     else:
-        # Without a known identity, use article-specific searches.
-        # Do not use the scene's narration as search text.
         if hint:
             queries.append(
                 f"{title} {hint} photograph"
@@ -1498,7 +1515,7 @@ def build_scene_queries(article, research, scene):
             seen.add(query.lower())
             unique.append(query)
 
-    return unique[:12]
+    return unique[:10]
 
 
 def ddg_image_search(query, limit=8):
@@ -1565,7 +1582,6 @@ def ddg_image_search(query, limit=8):
             ):
                 continue
 
-            # Search query is deliberately excluded from metadata.
             metadata = " ".join([
                 str(item.get("title", "")),
                 str(item.get("alt", "")),
@@ -1595,13 +1611,6 @@ def ddg_image_search(query, limit=8):
 
 
 def search_scene_images(article, research, scene):
-    if GEMINI_DISABLED_FOR_RUN or not GEMINI_KEY:
-        log.warning(
-            "Gemini visual verification unavailable; "
-            "skipping unverified image downloads."
-        )
-        return []
-
     candidates = []
     seen = set()
 
@@ -1690,6 +1699,9 @@ def metadata_score(item, article, research, scene):
 
     score = 0
 
+    if item.get("search_query") == "article image":
+        score += 45
+
     if reference and reference in meta:
         score += 100
 
@@ -1734,7 +1746,7 @@ def metadata_score(item, article, research, scene):
         score -= 100
 
     known_brands = (
-        "rolex", "cartier", "omega", "tudor",
+        "hanhart", "rolex", "cartier", "omega", "tudor",
         "seiko", "citizen", "casio", "fossil",
         "tag heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
@@ -1984,10 +1996,7 @@ def judge_image_with_gemini(
     scene,
 ):
     if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
-        return {
-            "score": 0,
-            "reason": "Gemini visual verification unavailable.",
-        }
+        return None
 
     try:
         image = load_image_bytes(
@@ -2069,10 +2078,7 @@ Return JSON only:
         )
 
         if not verdict:
-            return {
-                "score": 0,
-                "reason": "Gemini visual check failed.",
-            }
+            return None
 
         score = max(
             0,
@@ -2100,11 +2106,7 @@ Return JSON only:
 
     except Exception as exc:
         log.warning("Vision judge error: %s", exc)
-
-        return {
-            "score": 0,
-            "reason": str(exc),
-        }
+        return None
 
 
 # ============================================================
@@ -2120,17 +2122,6 @@ def download_scene_image(
     verified_cache,
     seed,
 ):
-    # Never waste time downloading images when they cannot be judged.
-    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
-        log.warning(
-            "Visual verification unavailable. "
-            "Using designed backdrop for scene %d.",
-            seed,
-        )
-
-        make_backdrop(output, seed)
-        return ""
-
     candidates = search_scene_images(
         article,
         research,
@@ -2147,6 +2138,8 @@ def download_scene_image(
     best = None
     best_score = -1
     best_reason = ""
+    best_unverified = None
+    best_unverified_score = -1
 
     max_judged = min(
         MAX_JUDGED_PER_SCENE,
@@ -2166,23 +2159,15 @@ def download_scene_image(
 
         if cached:
             cached_score = cached.get("score", 0)
-
             if cached_score < VISION_MIN_SCORE:
-                log.info(
-                    "Skipping previously rejected image: %s",
-                    url[:160],
-                )
                 continue
-
-            # A previously verified image can be reused without
-            # another Gemini call, but avoid using it twice if possible.
             if url in used_urls:
                 continue
 
         try:
             response = SESSION.get(
                 url,
-                timeout=25,
+                timeout=20,
             )
 
             if (
@@ -2197,58 +2182,62 @@ def download_scene_image(
             if not is_usable_photo(source_image):
                 continue
 
-            candidate_path = output.with_name(
-                f"candidate_{seed}_{index}.jpg"
+            meta_pts = metadata_score(
+                item, article, research, scene
             )
-
-            source_image.convert("RGB").save(
-                candidate_path,
-                "JPEG",
-                quality=92,
-            )
-
-            verdict = judge_image_with_gemini(
-                candidate_path,
-                article,
-                research,
-                scene,
-            )
-
-            candidate_path.unlink(missing_ok=True)
-
-            score = int(verdict.get("score", 0))
-            reason = verdict.get("reason", "")
-
-            verified_cache[url] = {
-                "score": score,
-                "reason": reason,
-            }
-
-            log.info(
-                "CANDIDATE %d/%d: score=%d %s",
-                index,
-                max_judged,
-                score,
-                reason,
-            )
-
             if url in used_urls:
-                score -= 8
+                meta_pts -= 25
 
-            if score > best_score:
-                best_score = score
-                best = (url, raw)
-                best_reason = reason
+            if meta_pts > best_unverified_score:
+                best_unverified_score = meta_pts
+                best_unverified = (url, raw, item.get("search_query", ""))
 
-            if best_score >= 96:
-                break
-
-            if GEMINI_DISABLED_FOR_RUN:
-                log.error(
-                    "Gemini quota exhausted; "
-                    "stopping image verification."
+            if GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN:
+                candidate_path = output.with_name(
+                    f"candidate_{seed}_{index}.jpg"
                 )
-                break
+                source_image.convert("RGB").save(
+                    candidate_path,
+                    "JPEG",
+                    quality=92,
+                )
+
+                verdict = judge_image_with_gemini(
+                    candidate_path,
+                    article,
+                    research,
+                    scene,
+                )
+                candidate_path.unlink(missing_ok=True)
+
+                if verdict is not None:
+                    score = int(verdict.get("score", 0))
+                    reason = verdict.get("reason", "")
+
+                    verified_cache[url] = {
+                        "score": score,
+                        "reason": reason,
+                    }
+
+                    log.info(
+                        "CANDIDATE %d/%d: score=%d %s",
+                        index,
+                        max_judged,
+                        score,
+                        reason,
+                    )
+
+                    adj_score = score - (8 if url in used_urls else 0)
+                    if adj_score > best_score:
+                        best_score = adj_score
+                        best = (url, raw)
+                        best_reason = reason
+
+                    if best_score >= 96:
+                        break
+
+                    if GEMINI_DISABLED_FOR_RUN:
+                        break
 
         except Exception as exc:
             log.warning(
@@ -2258,131 +2247,39 @@ def download_scene_image(
 
     if best and best_score >= VISION_MIN_SCORE:
         url, raw = best
-
         compose_photo(
             load_image_bytes(raw),
             output,
             variant=seed % 5,
         )
-
         used_urls.add(url)
-
         log.info(
             "SELECTED VERIFIED IMAGE score=%d (%s)",
             best_score,
             best_reason,
         )
-
         return url
 
-    log.warning(
-        "No candidate passed visual verification (best=%d).",
-        best_score,
-    )
-
-    # Article images are also judged, never accepted automatically.
-    if not GEMINI_DISABLED_FOR_RUN:
-        article_candidates = sorted(
-            article.get("images", []),
-            key=lambda item: metadata_score(
-                item,
-                article,
-                research,
-                scene,
-            ),
-            reverse=True,
+    if best_unverified:
+        url, raw, origin = best_unverified
+        compose_photo(
+            load_image_bytes(raw),
+            output,
+            variant=seed % 5,
         )
-
-        for index, item in enumerate(
-            article_candidates[:12],
-            1,
-        ):
-            url = item.get("url", "")
-
-            if not url or not is_photo_url(url):
-                continue
-
-            cached = verified_cache.get(url)
-
-            if cached and cached.get("score", 0) < VISION_MIN_SCORE:
-                continue
-
-            try:
-                response = SESSION.get(
-                    url,
-                    timeout=20,
-                )
-
-                if (
-                    not response.ok
-                    or len(response.content) < 12000
-                ):
-                    continue
-
-                source_image = load_image_bytes(
-                    response.content
-                )
-
-                if not is_usable_photo(source_image):
-                    continue
-
-                temp = output.with_name(
-                    f"fallback_{seed}_{index}.jpg"
-                )
-
-                source_image.convert("RGB").save(
-                    temp,
-                    "JPEG",
-                    quality=90,
-                )
-
-                verdict = judge_image_with_gemini(
-                    temp,
-                    article,
-                    research,
-                    scene,
-                )
-
-                temp.unlink(missing_ok=True)
-
-                verified_cache[url] = {
-                    "score": verdict.get("score", 0),
-                    "reason": verdict.get("reason", ""),
-                }
-
-                if (
-                    verdict.get("score", 0)
-                    >= VISION_MIN_SCORE
-                ):
-                    compose_photo(
-                        source_image,
-                        output,
-                        variant=seed % 5,
-                    )
-
-                    used_urls.add(url)
-
-                    log.info(
-                        "Selected verified article fallback image: %s",
-                        url,
-                    )
-
-                    return url
-
-                if GEMINI_DISABLED_FOR_RUN:
-                    break
-
-            except Exception as exc:
-                log.warning(
-                    "Fallback image failed: %s",
-                    exc,
-                )
+        used_urls.add(url)
+        log.warning(
+            "Using best candidate (%s, meta_score=%d) for scene %d: %s",
+            origin,
+            best_unverified_score,
+            seed,
+            url[:140],
+        )
+        return url
 
     log.error(
-        "No verified image found for scene. "
-        "Using designed backdrop."
+        "No usable image found for scene. Using designed backdrop."
     )
-
     make_backdrop(output, seed)
     return ""
 
