@@ -74,7 +74,7 @@ class HodinkeePageParser(HTMLParser):
         self.h1_parts = []
         self.cur_p = []
         self.paragraphs = []
-        self.images = []  # list of dicts: {"url": ..., "meta": ...}
+        self.images = []
         self._seen_imgs = set()
         self.article_links = []
         self.title = ""
