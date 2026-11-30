@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """THE CHRONO ARCHIVE — Watch-story Reel + Grid generator.
 
-REEL: Hodinkee article -> grounded 5-scene script -> AI vision image check
-      -> neural TTS + subtle music bed -> full-bleed editorial render + crossfades
-      -> loudness-normalised mix -> GitHub Release asset -> Instagram Reels publish.
-GRID: 3x2 numbered watch grid (1080x1350) -> Hodinkee watch photos
-      -> Gemini vision check -> JPG + JSON -> optional Instagram IMAGE publish.
+REEL: Watch articles -> grounded 5-scene script -> AI vision image check
+      (with same-watch multi-angle expansion) -> neural TTS + subtle music bed
+      -> full-bleed editorial render + crossfades -> loudness-normalised mix
+      -> GitHub Release asset -> Instagram Reels publish.
+GRID: 3x2 numbered watch grid (1080x1350) -> watch photos -> Gemini vision check
+      -> JPG + JSON -> optional Instagram IMAGE publish.
 """
 
 import base64
@@ -77,6 +78,23 @@ GRID_W, GRID_H = 1080, 1350
 XFADE_SEC = 0.25
 MIN_ARTICLE_CHARS = 250
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
+
+FEED_SOURCES = [
+    ("https://www.hodinkee.com/articles/rss.xml", "https://www.hodinkee.com/"),
+    ("https://www.hodinkee.com/feed", "https://www.hodinkee.com/"),
+    ("https://www.fratellowatches.com/feed/", "https://www.fratellowatches.com/"),
+    ("https://monochrome-watches.com/feed/", "https://monochrome-watches.com/"),
+    ("https://wornandwound.com/feed/", "https://wornandwound.com/"),
+    ("https://www.ablogtowatch.com/feed/", "https://www.ablogtowatch.com/"),
+]
+
+ARTICLE_DOMAINS = (
+    "hodinkee.com",
+    "fratellowatches.com",
+    "monochrome-watches.com",
+    "wornandwound.com",
+    "ablogtowatch.com",
+)
 
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
@@ -292,8 +310,9 @@ class ArticleParser(HTMLParser):
             href = attrs.get("href", "").strip()
             if href:
                 full = urljoin(self.base_url, href)
+                host = urlparse(full).netloc.lower()
                 if (
-                    "hodinkee.com" in urlparse(full).netloc.lower()
+                    any(dom in host for dom in ARTICLE_DOMAINS)
                     and re.search(r"/20\d{2}/\d{1,2}/\d{1,2}/", full)
                     and full not in self.links
                 ):
@@ -326,36 +345,88 @@ class ArticleParser(HTMLParser):
             self.paragraph.append(data)
 
 
-def load_used():
+def today_utc_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def normalize_watch_key(title="", topic_query=""):
+    raw = (topic_query or title or "").lower()
+    raw = re.sub(r"[^a-z0-9\s-]", " ", raw)
+    stop = {
+        "hands", "on", "review", "introducing", "the", "and", "for", "with",
+        "from", "watch", "watches", "hodinkee", "fratello", "monochrome",
+        "worn", "wound", "ablogtowatch", "week", "wrist", "first", "look",
+    }
+    tokens = [t for t in raw.split() if len(t) > 1 and t not in stop]
+    return " ".join(tokens[:5]) or re.sub(r"\s+", " ", raw).strip()[:40]
+
+
+def _load_usage_store():
     try:
         data = json.loads(USED_FILE.read_text(encoding="utf-8"))
-        return set(data) if isinstance(data, list) else set()
+        if isinstance(data, dict):
+            return {
+                "urls": data.get("urls") if isinstance(data.get("urls"), list) else [],
+                "daily": data.get("daily") if isinstance(data.get("daily"), list) else [],
+            }
+        if isinstance(data, list):
+            return {"urls": data, "daily": []}
     except Exception:
-        return set()
+        pass
+    return {"urls": [], "daily": []}
 
 
-def save_used(url):
-    if not url:
+def load_used():
+    store = _load_usage_store()
+    return set(store["urls"])
+
+
+def used_today_keys():
+    today = today_utc_str()
+    store = _load_usage_store()
+    return {
+        str(entry.get("key", "")).strip()
+        for entry in store["daily"]
+        if isinstance(entry, dict) and entry.get("date") == today and entry.get("key")
+    }
+
+
+def save_used(url, title="", topic_query=""):
+    if not url and not title and not topic_query:
         return
     REELS.mkdir(parents=True, exist_ok=True)
-    used = load_used()
-    used.add(url)
+    store = _load_usage_store()
+    urls = set(store["urls"])
+    if url:
+        urls.add(url)
+
+    key = normalize_watch_key(title=title, topic_query=topic_query)
+    today = today_utc_str()
+    daily = [
+        e for e in store["daily"]
+        if isinstance(e, dict) and not (e.get("date") == today and e.get("key") == key)
+    ]
+    if key:
+        daily.append({"date": today, "key": key, "url": url})
+
     USED_FILE.write_text(
-        json.dumps(sorted(used)[-300:], indent=2),
+        json.dumps(
+            {
+                "urls": sorted(urls)[-300:],
+                "daily": daily[-300:],
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
 
 def fetch_candidates():
     candidates, seen = [], set()
-    feeds = [
-        "https://www.hodinkee.com/articles/rss.xml",
-        "https://www.hodinkee.com/feed",
-    ]
-    for feed in feeds:
+    for feed, ref in FEED_SOURCES:
         try:
-            response = SESSION.get(feed, timeout=20)
-            if not response.ok or "<item" not in response.text:
+            response = SESSION.get(feed, headers={"Referer": ref}, timeout=18)
+            if not response.ok or ("<item" not in response.text and "<entry" not in response.text):
                 continue
             root = ET.fromstring(response.content)
             for item in root.findall(".//item"):
@@ -369,8 +440,6 @@ def fetch_candidates():
                         "url": link,
                         "summary": desc[:1200],
                     })
-            if candidates:
-                break
         except Exception as exc:
             log.warning("RSS fetch failed for %s: %s", feed, exc)
 
@@ -390,13 +459,15 @@ def fetch_candidates():
     except Exception as exc:
         log.warning("Latest-page discovery failed: %s", exc)
 
-    return candidates[:50]
+    return candidates[:80]
 
 
 def scrape_article(candidate):
     url = candidate["url"]
+    host = urlparse(url).netloc.lower()
+    ref = f"https://{host}/" if host else "https://www.hodinkee.com/"
     try:
-        response = SESSION.get(url, timeout=25)
+        response = SESSION.get(url, headers={"Referer": ref}, timeout=25)
         response.raise_for_status()
         parser = ArticleParser(response.url)
         parser.feed(response.text)
@@ -422,11 +493,12 @@ def scrape_article(candidate):
 
 def choose_article(candidates, picked_urls, topic_query=""):
     used = load_used()
+    today_keys = used_today_keys()
     q = (topic_query or "").strip()
 
     if q:
         if q.startswith("http://") or q.startswith("https://"):
-            return {"title": "Selected Hodinkee Story", "url": q, "summary": ""}
+            return {"title": "Selected Watch Story", "url": q, "summary": ""}
 
         q_low = q.lower()
         terms = [t for t in re.findall(r"[a-z0-9]{2,}", q_low)]
@@ -439,32 +511,41 @@ def choose_article(candidates, picked_urls, topic_query=""):
             for t in terms:
                 if t in blob:
                     s += 10
+            key = normalize_watch_key(title=c.get("title", ""), topic_query=q)
             if c.get("url") in picked_urls:
                 s -= 1000
+            elif key and key in today_keys:
+                s -= 250
             elif c.get("url") in used:
                 s -= 15
             return s
 
         ranked = sorted(candidates, key=match_score, reverse=True)
         for c in ranked:
-            if c.get("url") not in picked_urls and match_score(c) > 0:
+            if c.get("url") not in picked_urls and match_score(c) > -100:
                 log.info("Matched topic '%s' -> %s", q, c.get("url"))
                 return c
 
         for c in ranked:
             if c.get("url") not in picked_urls:
-                log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
+                log.info("No unposted match for '%s'; using best candidate %s", q, c.get("url"))
                 return c
 
-    candidates = [
+    filtered = [
         c for c in candidates
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
     ] or candidates
-    fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
-    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
-    pool = fresh or unpicked or candidates
+
+    not_today = [
+        c for c in filtered
+        if c.get("url") not in picked_urls
+        and normalize_watch_key(title=c.get("title", "")) not in today_keys
+    ]
+    fresh_not_today = [c for c in not_today if c.get("url") not in used]
+    unpicked = [c for c in filtered if c.get("url") not in picked_urls]
+    pool = fresh_not_today or not_today or unpicked or candidates
     if not pool:
-        raise RuntimeError("No Hodinkee articles were discovered.")
+        raise RuntimeError("No watch articles were discovered.")
 
     pool = sorted(
         pool,
@@ -473,8 +554,96 @@ def choose_article(candidates, picked_urls, topic_query=""):
             len(c.get("summary", "")),
         ),
         reverse=True,
-    )[:16]
+    )[:20]
     return random.choice(pool)
+
+
+def extract_exact_watch_query(article_title="", photo_hint="", topic_query=""):
+    """Extract a tight watch/model/calibre query for multi-angle lookup."""
+    base = (topic_query or "").strip() if (topic_query and not topic_query.startswith("http")) else ""
+    source_str = base or article_title or photo_hint
+    cleaned = re.sub(r"[^A-Za-z0-9\s-]", " ", source_str)
+    drop = {
+        "hands", "on", "review", "introducing", "first", "look", "with", "the",
+        "and", "for", "from", "watch", "watches", "hodinkee", "fratello",
+        "monochrome", "worn", "wound", "ablogtowatch", "week", "wrist",
+    }
+    words = [w for w in cleaned.split() if len(w) > 1 and w.lower() not in drop]
+    if not words:
+        return ""
+    return " ".join(words[:4])[:60]
+
+
+def search_wikimedia_exact_watch(watch_query, limit=6):
+    """Search Wikimedia Commons for photos matching the exact watch/model/calibre name."""
+    q = clean_text(watch_query)
+    if not q:
+        return []
+    found = []
+    try:
+        r = SESSION.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrnamespace": "6",
+                "gsrsearch": q,
+                "gsrlimit": str(limit),
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "format": "json",
+            },
+            headers={"User-Agent": "ChronoArchiveBot/1.0 (watch curation; +https://github.com/)"},
+            timeout=15,
+        )
+        if r.ok:
+            pages = (r.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                infos = page.get("imageinfo") or []
+                if not infos:
+                    continue
+                u = infos[0].get("url", "")
+                desc = clean_text(
+                    ((infos[0].get("extmetadata") or {}).get("ImageDescription") or {}).get("value", "")
+                )
+                meta = f"{page.get('title', '')} {desc}".lower()
+                if u and is_photo_url(u) and not any(t in meta for t in BAD_IMAGE_TERMS):
+                    found.append({"url": u, "meta": meta, "is_hero": False})
+    except Exception as exc:
+        log.warning("Wikimedia exact watch search failed (%s): %s", q, exc)
+    return found
+
+
+def expand_same_watch_images(article, candidates, topic_query=""):
+    """Collect extra candidate photos of the exact same watch across feeds & Wikimedia."""
+    base_images = list(article.get("images") or [])
+    seen = {im.get("url") for im in base_images if im.get("url")}
+    watch_q = extract_exact_watch_query(article.get("title", ""), topic_query=topic_query)
+    if not watch_q:
+        return base_images
+
+    q_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", watch_q.lower())]
+    if q_tokens:
+        for cand in candidates[:25]:
+            if cand.get("url") == article.get("url"):
+                continue
+            blob = f"{cand.get('title', '')} {cand.get('summary', '')}".lower()
+            if all(tok in blob for tok in q_tokens[:2]):
+                extra_art = scrape_article(cand)
+                for im in extra_art.get("images", []):
+                    u = im.get("url")
+                    if u and u not in seen:
+                        seen.add(u)
+                        base_images.append(im)
+
+    if len(base_images) < 8:
+        for im in search_wikimedia_exact_watch(watch_q, limit=6):
+            u = im.get("url")
+            if u and u not in seen:
+                seen.add(u)
+                base_images.append(im)
+
+    return base_images
 
 
 def fallback_script(article, topic_query=""):
@@ -791,7 +960,7 @@ def _open_bytes(raw):
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
                          verified_cache, seed, use_counts=None):
-    """Pick a vision-verified article image; prefer unused + matching hint.
+    """Pick a vision-verified image of the exact watch/subject; prefer unused + matching hint.
     Reused photos get a different crop so each scene feels like a new shot."""
     if use_counts is None:
         use_counts = {}
@@ -802,7 +971,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
     )
     pool = []
 
-    for item in ranked[:10]:
+    for item in ranked[:12]:
         url = item.get("url", "")
         if not url or not is_photo_url(url):
             continue
@@ -850,7 +1019,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
         return
 
-    log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
+    log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -1082,7 +1251,7 @@ def generate_grid_plan(articles, topic_query="", batch_idx=0):
         "headline": topic_query.title() if topic_query else theme_fallback_title,
         "caption": (
             f"{topic_query.title() if topic_query else theme_fallback_title} — "
-            "6 standout pieces from Hodinkee. #watches #horology #watchcollecting #watchnerd"
+            "6 standout pieces. #watches #watchcollecting #watchnerd"
         ),
         "slots": default_slots,
     }
@@ -1090,10 +1259,10 @@ def generate_grid_plan(articles, topic_query="", batch_idx=0):
         return default_plan, palette
 
     prompt = f"""Create a 6-watch grid curation from these watch articles/topics.
-Topic focus: {topic_query or 'curated horology lineup'}.
+Topic focus: {topic_query or 'curated watch lineup'}.
 Return ONLY valid JSON with:
 - "headline": short punchy grid title (e.g. "6 Shades of Blue" or "6 Standout Chronographs")
-- "caption": engaging Instagram caption + 4 watch hashtags
+- "caption": engaging Instagram caption + 3-4 watch hashtags
 - "slots": array of 6 items, each with "slot" (1..6), "brand" (ALL CAPS brand name, 1-3 words), and "model" (short model name).
 Stay grounded in the provided articles/topic.
 
@@ -1193,6 +1362,33 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
                 return _open_bytes(resp.content)
         except Exception as exc:
             log.warning("Grid image failed (%s): %s", url, exc)
+
+    if brand_q:
+        for im in search_wikimedia_exact_watch(brand_q, limit=4):
+            url = im.get("url", "")
+            if not url or url in used_urls or verified_cache.get(url) is False:
+                continue
+            try:
+                resp = SESSION.get(url, timeout=20)
+                if not resp.ok or len(resp.content) < 12000:
+                    continue
+                src = _open_bytes(resp.content)
+                if not is_usable_photo(src):
+                    continue
+                src.convert("RGB").save(tmp_path, "JPEG", quality=90)
+                if verify_image_with_gemini(
+                    tmp_path,
+                    brand_q,
+                    f"Slot {slot['slot']}: {brand_q}",
+                    f"{brand_q} watch",
+                    strict_hint=True,
+                ):
+                    verified_cache[url] = True
+                    used_urls.add(url)
+                    return _open_bytes(resp.content)
+                verified_cache[url] = False
+            except Exception:
+                continue
 
     return None
 
@@ -1394,10 +1590,12 @@ def publish_image_to_instagram(image_url, caption):
 def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
     article = scrape_article(chosen)
-    if article.get("url"):
-        picked_urls.add(article["url"])
-        save_used(article["url"])
+    if article.get("url") or article.get("title") or TOPIC_QUERY:
+        if article.get("url"):
+            picked_urls.add(article["url"])
+        save_used(article.get("url", ""), title=article.get("title", ""), topic_query=TOPIC_QUERY)
 
+    scene_images = expand_same_watch_images(article, candidates, topic_query=TOPIC_QUERY)
     script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
     music_track = pick_local_music_track()
 
@@ -1426,7 +1624,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
         tts_mp3(voice_text, mp3)
         dur = audio_duration(mp3)
         download_scene_image(
-            article.get("images") or [],
+            scene_images,
             photo_hint,
             article.get("title") or "",
             view_pref,
