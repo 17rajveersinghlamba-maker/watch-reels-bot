@@ -257,8 +257,6 @@ def make_clean_backdrop(out_jpg, seed=0):
 
 
 def compose_editorial_frame(src_im, out_jpg):
-    # Doesn't need to force-crop/fill the full screen: creates a soft blurred canvas
-    # and places the watch photo cleanly framed inside with subtle padding.
     canvas_w, canvas_h = 1260, 2240
     bg = src_im.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=28))
     dark_overlay = Image.new("RGB", (canvas_w, canvas_h), (12, 14, 18))
@@ -280,7 +278,6 @@ def compose_editorial_frame(src_im, out_jpg):
 def download_hodinkee_photo(img_urls, view_pref, out_jpg, used_urls, seed=0):
     ordered = list(img_urls)
     if view_pref == "back" and len(ordered) > 1:
-        # Prefer later/secondary article photos (often caseback/movement/angles) when available
         ordered = ordered[1:] + ordered[:1]
 
     for url in ordered:
@@ -354,14 +351,12 @@ def write_ass(text, dur, out_ass):
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
         "Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,80,80,430,1\n"
-        "[Events]
-Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
 def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
-    # Smooth eased zoom + gentle drift so motion feels silky rather than a rigid horizontal pan
     cw, ch = 1260, 2240
     zoom_expr = f"1.0+0.05*(0.5-0.5*cos(PI*on/({dur:.3f}*{FPS})))"
     x_expr = f"(iw-iw/zoom)/2+22*sin(PI*on/({dur:.3f}*{FPS}))"
