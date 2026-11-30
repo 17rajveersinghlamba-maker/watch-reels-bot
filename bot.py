@@ -5,7 +5,6 @@ REEL: Hodinkee article -> grounded 5-scene script -> AI vision image check
      -> neural TTS + subtle music bed -> full-bleed editorial render + crossfades
      -> loudness-normalised mix -> GitHub Release asset -> Instagram Reels publish.
 GRID: 3x2 numbered watch grid (1080x1350) -> Wikimedia Commons photos
-GRID: 3x2 numbered watch grid (1080x1350) -> Hodinkee watch photos
      -> Gemini vision check -> JPG + JSON -> optional Instagram IMAGE publish.
 """
 
@@ -64,7 +63,6 @@ GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
-GRID_W, GRID_H = 1080, 1350
 XFADE_SEC = 0.25
 MIN_ARTICLE_CHARS = 250
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
@@ -152,29 +150,6 @@ def limit_scene(text, max_words=26):
     if m and len(m.group(1).split()) >= 8:
         return m.group(1)
     return cut.rstrip(",;:-") + "."
-
-
-def load_font(size, bold=False):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ]
-    )
-    for path in candidates:
-        if Path(path).exists():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
 
 
 class ArticleParser(HTMLParser):
@@ -489,6 +464,44 @@ def fallback_script(article, topic_query=""):
     }
 
 
+def gemini_json(prompt, temperature=0.9):
+    if not GEMINI_KEY:
+        return None
+    for model in MODELS:
+        for attempt in range(2):
+            try:
+                response = SESSION.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "temperature": temperature,
+                        },
+                    },
+                    timeout=35,
+                )
+                if response.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                if response.status_code == 404:
+                    break
+                response.raise_for_status()
+                parts = response.json().get("candidates", [{}])[0].get(
+                    "content", {}
+                ).get("parts", [])
+                raw = "".join(p.get("text", "") for p in parts).strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+                start, end = raw.find("{"), raw.rfind("}")
+                if start != -1 and end != -1:
+                    return json.loads(raw[start:end + 1])
+            except Exception as exc:
+                log.warning("Gemini JSON call failed (%s): %s", model, exc)
+                time.sleep(1.5)
+    return None
+
+
 def generate_script(article, topic_query="", batch_idx=0):
     if not GEMINI_KEY:
         log.warning("GEMINI_KEY missing; using grounded fallback script.")
@@ -525,53 +538,27 @@ ARTICLE IMAGE CAPTIONS: {json.dumps(image_context)}
 ARTICLE TEXT:
 {article['text'][:6500]}"""
 
-    for model in MODELS:
-        for attempt in range(2):
-            try:
-                response = SESSION.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    params={"key": GEMINI_KEY},
-                    json={
-                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                        "generationConfig": {
-                            "responseMimeType": "application/json",
-                            "temperature": 0.9,
-                        },
-                    },
-                    timeout=35,
-                )
-                if response.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                if response.status_code == 404:
-                    break
-                response.raise_for_status()
-                parts = response.json().get("candidates", [{}])[0].get(
-                    "content", {}
-                ).get("parts", [])
-                raw = "".join(p.get("text", "") for p in parts).strip()
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
-                start, end = raw.find("{"), raw.rfind("}")
-                data = json.loads(raw[start:end + 1])
-                scenes = data.get("scenes") or []
-                if len(scenes) != 5:
-                    raise ValueError("Gemini did not return exactly five scenes.")
-                for scene in scenes:
-                    scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice")))
-                    scene["photo_hint"] = clean_text(scene.get("photo_hint"))
-                    view = str(scene.get("view", "detail")).lower()
-                    scene["view"] = view if view in {
-                        "front", "back", "detail", "wrist", "people", "workshop"
-                    } else "detail"
-                    if len(scene["voice"]) < 12:
-                        raise ValueError("A scene has insufficient narration.")
-                data["scenes"] = scenes
-                data["title"] = clean_text(data.get("title")) or article["title"]
-                data["caption"] = clean_text(data.get("caption")) or article["title"]
-                return data
-            except Exception as exc:
-                log.warning("Script generation failed (%s): %s", model, exc)
-                time.sleep(1.5)
+    data = gemini_json(prompt, temperature=0.9)
+    if isinstance(data, dict):
+        try:
+            scenes = data.get("scenes") or []
+            if len(scenes) != 5:
+                raise ValueError("Gemini did not return exactly five scenes.")
+            for scene in scenes:
+                scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice")))
+                scene["photo_hint"] = clean_text(scene.get("photo_hint"))
+                view = str(scene.get("view", "detail")).lower()
+                scene["view"] = view if view in {
+                    "front", "back", "detail", "wrist", "people", "workshop"
+                } else "detail"
+                if len(scene["voice"]) < 12:
+                    raise ValueError("A scene has insufficient narration.")
+            data["scenes"] = scenes
+            data["title"] = clean_text(data.get("title")) or article["title"]
+            data["caption"] = clean_text(data.get("caption")) or article["title"]
+            return data
+        except Exception as exc:
+            log.warning("Script validation failed: %s", exc)
 
     log.warning("All Gemini attempts failed; using fallback script.")
     return fallback_script(article, topic_query=topic_query)
@@ -928,31 +915,21 @@ def write_ass(text, dur, out_ass):
     weights = [len(c) + 4 for c in chunks]
     total = float(sum(weights))
     pop = r"{\fad(60,0)\fscx88\fscy88\t(0,140,\fscx100\fscy100)}"
-    words = text.split()
-    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)] or [text]
-    total_w = max(1, len(words))
-    pos = 0
     events = []
     t = 0.0
     for ch, w in zip(chunks, weights):
         t0, t1 = t, t + dur * (w / total)
         t = t1
-    for ch in chunks:
-        cnt = len(ch.split())
-        t0, t1 = dur * (pos / total_w), dur * ((pos + cnt) / total_w)
-        pos += cnt
         safe = ch.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
         events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{pop}{safe}")
     events.append(
         f"Dialogue: 0,{ass_time(0)},{ass_time(dur)},Brand,,0,0,0,,THE CHRONO ARCHIVE"
     )
-    events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{safe}")
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
         "Style: Caption,DejaVu Sans,72,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
         "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
-        "Style: Caption,DejaVu Sans,56,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,110,110,430,1\n"
         "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
@@ -966,15 +943,10 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
     if idx % 2 == 1:
         zoom_expr = f"1.0+0.09*(1-cos(PI*on/{denom}))/2"
         x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
-        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
     else:
         zoom_expr = f"1.09-0.09*(1-cos(PI*on/{denom}))/2"
         x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
-        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
-
     y_expr = "(ih-ih/zoom)*0.42"
-    x_expr = "(iw-iw/zoom)/2"
-    y_expr = "(ih-ih/zoom)/2"
 
     vf = (
         f"scale=4320:-2:flags=lanczos,"
@@ -991,8 +963,7 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
             f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0,{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
         )
     else:
         inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
@@ -1006,8 +977,7 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
             f"aevalsrc='{chord_expr}':s=44100:c=stereo:d={dur:.3f},"
             f"lowpass=f=480,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0,{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
         )
 
     run([
@@ -1018,18 +988,506 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
         "-map", "[aout]",
         "-t", f"{dur:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-shortest", str(out_mp4),
+    ], timeout=300)
+
+
+def concat_clips_with_xfade(clips, durations, out_mp4):
+    if len(clips) == 1:
+        run([
+            "ffmpeg", "-y", "-i", str(clips[0]),
+            "-af", LOUDNORM,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart", str(out_mp4),
+        ], timeout=240)
+        return
+
+    transitions = ["fade", "wipeleft", "smoothleft", "fade"]
+    inputs = []
+    for clip in clips:
+        inputs.extend(["-i", str(clip)])
+
+    parts = []
+    v_prev = "[0:v]"
+    a_prev = "[0:a]"
+    elapsed = durations[0]
+
+    for i in range(1, len(clips)):
+        d = min(XFADE_SEC, durations[i - 1] * 0.2, durations[i] * 0.2)
+        offset = max(0.0, elapsed - d)
+        v_next = f"[v{i}]"
+        a_next = f"[a{i}]"
+        tr = transitions[(i - 1) % len(transitions)]
+        parts.append(
+            f"{v_prev}[{i}:v]xfade=transition={tr}:duration={d:.3f}:offset={offset:.3f},format=yuv420p{v_next}"
+        )
+        parts.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_next}")
+        v_prev = v_next
+        a_prev = a_next
+        elapsed = offset + durations[i]
+
+    parts.append(f"{a_prev}{LOUDNORM}[aout]")
+
+    run([
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(parts),
+        "-map", v_prev,
+        "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
         str(out_mp4),
-    ])
+    ], timeout=300)
+
+
+# ===================== GRID MODE =====================
+GW, GH = 1080, 1350
+SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+G_BG, G_GOLD, G_INK, G_WHITE = (27, 21, 17), (200, 161, 90), (27, 21, 17), (245, 238, 225)
+
+GRID_THEMES = {
+    "6 dress watches that never age": [
+        ("Cartier", "Tank Must"), ("Jaeger-LeCoultre", "Reverso"), ("Patek Philippe", "Calatrava"),
+        ("Vacheron Constantin", "Patrimony"), ("A. Lange & Sohne", "Saxonia"), ("Piaget", "Altiplano"),
+        ("Omega", "De Ville"), ("Nomos", "Tangente"),
+    ],
+    "6 steel sports icons, ranked by obsession": [
+        ("Rolex", "Submariner"), ("Audemars Piguet", "Royal Oak"), ("Patek Philippe", "Nautilus"),
+        ("Omega", "Speedmaster"), ("Tudor", "Black Bay"), ("IWC", "Ingenieur"),
+        ("Cartier", "Santos"), ("Grand Seiko", "Snowflake"),
+    ],
+    "6 watches collectors quietly chase": [
+        ("F.P. Journe", "Chronometre Bleu"), ("Jaeger-LeCoultre", "Master Control"),
+        ("Breguet", "Classique"), ("Zenith", "El Primero"), ("Heuer", "Carrera"),
+        ("Universal Geneve", "Compax"), ("Longines", "Heritage"), ("A. Lange & Sohne", "Lange 1"),
+    ],
+    "6 affordable watches with real soul": [
+        ("Seiko", "5 Sports"), ("Casio", "F-91W"), ("Hamilton", "Khaki Field"), ("Timex", "Marlin"),
+        ("Orient", "Bambino"), ("Citizen", "Promaster"), ("Swatch", "MoonSwatch"), ("Tissot", "PRX"),
+    ],
+}
+
+
+def _font(path, size):
+    if Path(path).exists():
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def _fit(draw, text, path, maxw, start, floor=14):
+    s = start
+    while s > floor and draw.textlength(text, font=_font(path, s)) > maxw:
+        s -= 2
+    return _font(path, s)
+
+
+def plan_grid(used_titles, used_models):
+    if TOPIC_QUERY:
+        d = gemini_json(
+            f'Pick 6 distinct, real, well-photographed wristwatch models for an Instagram grid post about: "{TOPIC_QUERY}". '
+            f"Avoid these already used: {sorted(used_models)[:40]}. "
+            'Return JSON only: {"title":"punchy, max 7 words, lowercase ok, no hype cliches",'
+            '"hook":"one casual line asking followers to pick a favorite",'
+            '"watches":[{"brand":"","model":""}]}',
+            temperature=0.9,
+        )
+        w = (d or {}).get("watches") or []
+        if len(w) >= 6 and all(x.get("brand") and x.get("model") for x in w[:6]):
+            return (
+                clean_text(d.get("title")) or TOPIC_QUERY,
+                clean_text(d.get("hook")),
+                [(clean_text(x["brand"]), clean_text(x["model"])) for x in w[:6]],
+            )
+    fresh = [t for t in GRID_THEMES if t not in used_titles] or list(GRID_THEMES)
+    title = random.choice(fresh)
+    pool = [p for p in GRID_THEMES[title] if p[1] not in used_models] or GRID_THEMES[title]
+    picks = random.sample(pool, min(6, len(pool)))
+    while len(picks) < 6:
+        picks.append(random.choice(GRID_THEMES[title]))
+    return title, "Which one is #1 for you?", picks
+
+
+def commons_image(brand, model, tmp, tried):
+    try:
+        r = SESSION.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query", "generator": "search", "format": "json",
+                "gsrsearch": f"{brand} {model} watch", "gsrnamespace": 6, "gsrlimit": 14,
+                "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 1000,
+            },
+            headers={"Referer": "https://commons.wikimedia.org/"},
+            timeout=25,
+        )
+        pages = r.json().get("query", {}).get("pages", {})
+    except Exception as exc:
+        log.warning("Commons search failed: %s", exc)
+        return None
+    urls = []
+    for p in pages.values():
+        ii = (p.get("imageinfo") or [{}])[0]
+        if (
+            ii.get("mime") in ("image/jpeg", "image/png")
+            and ii.get("width", 0) >= 360
+            and ii.get("height", 0) >= 260
+        ):
+            urls.append(ii.get("thumburl") or ii.get("url"))
+    random.shuffle(urls)
+    for url in urls[:7]:
+        if not url or url in tried:
+            continue
+        tried.add(url)
+        try:
+            resp = SESSION.get(url, headers={"Referer": "https://commons.wikimedia.org/"}, timeout=30)
+            if not resp.ok or len(resp.content) < 12000:
+                continue
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(resp.content))).convert("RGB")
+            if not is_usable_photo(im):
+                continue
+            im.save(tmp, "JPEG", quality=88)
+            if verify_image_with_gemini(tmp, f"{brand} {model} wristwatch", "", f"{brand} {model}", strict_hint=False):
+                return im
+        except Exception as exc:
+            log.warning("Grid image candidate failed: %s", exc)
+    return None
+
+
+def render_grid(title, watches, out):
+    canvas = Image.new("RGB", (GW, GH), G_BG)
+    d = ImageDraw.Draw(canvas)
+    m, gap, header = 30, 20, 200
+    cw = (GW - 2 * m - 2 * gap) // 3
+    ch = (GH - header - m - gap) // 2
+
+    brand = "THE CHRONO ARCHIVE"
+    bf = _font(SERIF, 34)
+    ws = [d.textlength(c, font=bf) for c in brand]
+    x = (GW - (sum(ws) + 7 * (len(brand) - 1))) / 2
+    for c, w in zip(brand, ws):
+        d.text((x, 34), c, font=bf, fill=G_GOLD)
+        x += w + 7
+    d.text(
+        (GW / 2, 112),
+        title.upper(),
+        font=_fit(d, title.upper(), SERIF, GW - 100, 46, 26),
+        fill=G_WHITE,
+        anchor="mm",
+    )
+    d.line([(GW / 2 - 60, 160), (GW / 2 + 60, 160)], fill=G_GOLD, width=3)
+
+    for i, w in enumerate(watches):
+        cx, cy = m + (i % 3) * (cw + gap), header + (i // 3) * (ch + gap)
+        if w["img"] is not None:
+            im = ImageOps.autocontrast(w["img"], cutoff=1)
+            im = ImageEnhance.Color(im).enhance(0.85)
+            im = Image.blend(im, Image.new("RGB", im.size, (120, 84, 44)), 0.12)
+            tile = ImageOps.fit(im, (cw, ch), Image.Resampling.LANCZOS)
+        else:
+            tile = Image.new("RGB", (cw, ch), (52, 40, 31))
+        canvas.paste(tile, (cx, cy))
+        gh = 150
+        grad = Image.new("L", (cw, gh))
+        gd = ImageDraw.Draw(grad)
+        for yy in range(gh):
+            gd.line([(0, yy), (cw, yy)], fill=int(235 * (yy / gh) ** 1.4))
+        canvas.paste(Image.new("RGB", (cw, gh), G_INK), (cx, cy + ch - gh), grad)
+        d = ImageDraw.Draw(canvas)
+        d.text(
+            (cx + 14, cy + ch - 62),
+            w["brand"].upper(),
+            font=_fit(d, w["brand"].upper(), SANS, cw - 28, 20, 12),
+            fill=G_GOLD,
+        )
+        d.text(
+            (cx + 14, cy + ch - 34),
+            w["model"],
+            font=_fit(d, w["model"], SERIF, cw - 28, 28, 16),
+            fill=G_WHITE,
+        )
+        d.ellipse([cx + 14, cy + 14, cx + 70, cy + 70], fill=G_GOLD)
+        d.text((cx + 42, cy + 42), str(i + 1), font=_font(SERIF, 34), fill=G_INK, anchor="mm")
+
+    d.text((GW / 2, GH - 12), "@chrono_archivist", font=_font(SANS, 20), fill=G_GOLD, anchor="mb")
+    canvas.save(out, "JPEG", quality=94)
+
+
+def grid_caption(title, hook, watches):
+    d = gemini_json(
+        "Write a short, natural Instagram caption (2 sentences max, first person, no cliches like "
+        "'timeless', 'game changer', 'elevate') for a numbered grid of these watches, ending by inviting "
+        f"people to comment their number. Grid title: {title}. Watches: "
+        + ", ".join(f"{i + 1}. {b} {m}" for i, (b, m) in enumerate(watches))
+        + '. Return JSON only: {"caption":"..."}',
+        temperature=0.8,
+    )
+    intro = clean_text((d or {}).get("caption")) or f"{title}. {hook}"
+    lines = [intro, ""] + [f"{i + 1}. {b} {m}" for i, (b, m) in enumerate(watches)]
+    lines += ["", "#watches #watchcollector #horology #watchesofinstagram #watchnerd #vintagewatches #chronoarchive"]
+    return "\n".join(lines)[:2200]
+
+
+# --- PUBLISHING ---
+
+def upload_release_asset(file_path):
+    if not (GH_TOKEN and REPO):
+        return ""
+    p = Path(file_path)
+    run([
+        "gh", "release", "upload", "latest-reel", str(p),
+        "--repo", REPO, "--clobber",
+    ], timeout=120)
+    return f"https://github.com/{REPO}/releases/download/latest-reel/{p.name}"
+
+
+def publish_reel_to_instagram(video_url, caption):
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and video_url):
+        log.info("Instagram Reel publishing skipped.")
+        return
+
+    create_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption[:2200],
+            "share_to_feed": "true",
+            "access_token": IG_ACCESS_TOKEN,
+        },
+        timeout=30,
+    )
+    if not create_r.ok:
+        raise RuntimeError(f"Instagram container creation failed ({create_r.status_code}): {create_r.text}")
+
+    creation_id = create_r.json().get("id")
+    if not creation_id:
+        raise RuntimeError(f"Instagram container creation returned no id: {create_r.text}")
+
+    for _ in range(36):
+        time.sleep(10)
+        status_r = SESSION.get(
+            f"{GRAPH_API_BASE}/{creation_id}",
+            params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        if not status_r.ok:
+            raise RuntimeError(f"Instagram container status failed ({status_r.status_code}): {status_r.text}")
+        code = status_r.json().get("status_code")
+        if code == "FINISHED":
+            break
+        if code == "ERROR":
+            raise RuntimeError(f"Instagram Reel container error: {status_r.text}")
+    else:
+        raise RuntimeError("Instagram Reel container timed out waiting for FINISHED")
+
+    pub_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
+        data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
+        timeout=30,
+    )
+    if not pub_r.ok:
+        raise RuntimeError(f"Instagram media_publish failed ({pub_r.status_code}): {pub_r.text}")
+    log.info("PUBLISHED TO INSTAGRAM REELS: %s", pub_r.json())
+
+
+def publish_image_to_instagram(image_url, caption):
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and image_url):
+        log.info("Instagram image publish skipped.")
+        return
+    c = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
+        data={"image_url": image_url, "caption": caption[:2200], "access_token": IG_ACCESS_TOKEN},
+        timeout=30,
+    )
+    if not c.ok or not c.json().get("id"):
+        raise RuntimeError(f"IG image container failed ({c.status_code}): {c.text}")
+    cid = c.json()["id"]
+    for _ in range(12):
+        time.sleep(5)
+        s = SESSION.get(
+            f"{GRAPH_API_BASE}/{cid}",
+            params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        if s.ok and s.json().get("status_code") == "FINISHED":
+            break
+        if s.ok and s.json().get("status_code") == "ERROR":
+            raise RuntimeError(f"Instagram image container error: {s.text}")
+    pub_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
+        data={"creation_id": cid, "access_token": IG_ACCESS_TOKEN},
+        timeout=30,
+    )
+    if not pub_r.ok:
+        raise RuntimeError(f"Instagram image media_publish failed ({pub_r.status_code}): {pub_r.text}")
+    log.info("PUBLISHED GRID TO INSTAGRAM: %s", pub_r.json())
+
+
+# --- ORCHESTRATION ---
+
+def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
+    chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
+    article = scrape_article(chosen)
+    if article.get("url"):
+        picked_urls.add(article["url"])
+        save_used(article["url"])
+
+    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
+    music_track = pick_local_music_track()
+
+    run_id = hashlib.sha256(
+        f"{datetime.now(timezone.utc).isoformat()}-{batch_idx}-{article['url']}".encode()
+    ).hexdigest()[:10]
+    scene_dir = WORK / run_id
+    scene_dir.mkdir(parents=True, exist_ok=True)
+
+    used_urls = set()
+    verified_cache = {}
+    use_counts = {}
+    scene_mp4s = []
+    scene_durs = []
+
+    for idx, sc in enumerate(script["scenes"][:5], 1):
+        voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
+        view_pref = str(sc.get("view") or ("back" if idx in (3, 4) else "front")).lower()
+        photo_hint = str(sc.get("photo_hint") or article.get("title") or "").strip()
+
+        mp3 = scene_dir / f"s{idx}.mp3"
+        jpg = scene_dir / f"s{idx}.jpg"
+        ass = scene_dir / f"s{idx}.ass"
+        out_mp4 = scene_dir / f"s{idx}.mp4"
+
+        tts_mp3(voice_text, mp3)
+        dur = audio_duration(mp3)
+        download_scene_image(
+            article.get("images", []),
+            photo_hint,
+            article.get("title") or "",
+            view_pref,
+            voice_text,
+            jpg,
+            used_urls,
+            verified_cache,
+            seed=idx + batch_idx,
+            use_counts=use_counts,
+        )
+        write_ass(voice_text, dur, ass)
+        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
+        scene_mp4s.append(out_mp4)
+        scene_durs.append(dur)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
+    final_mp4 = REELS / out_name
+    concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
+
+    caption = str(script.get("caption") or "").strip()
+    (REELS / out_name.replace(".mp4", ".json")).write_text(
+        json.dumps(
+            {
+                "mode": "reel",
+                "batch_index": batch_idx + 1,
+                "batch_total": total_reels,
+                "topic_query": TOPIC_QUERY,
+                "title": script.get("title"),
+                "caption": caption,
+                "article_url": article["url"],
+                "script": script,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+        hosted_url = upload_release_asset(final_mp4) or (
+            f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else ""
+        )
+        publish_reel_to_instagram(hosted_url, caption)
+    else:
+        publish_reel_to_instagram("", caption)
+
+    log.info("DONE REEL (%d/%d): %s", batch_idx + 1, total_reels, final_mp4)
+
+
+def build_single_grid(used_titles, used_models, batch_idx, total_posts):
+    title, hook, picks = plan_grid(used_titles, used_models)
+    used_titles.add(title)
+
+    run_id = hashlib.sha256(
+        f"grid-{datetime.now(timezone.utc).isoformat()}-{batch_idx}".encode()
+    ).hexdigest()[:10]
+    grid_work = WORK / run_id
+    grid_work.mkdir(parents=True, exist_ok=True)
+
+    tried = set()
+    watches = []
+    for idx, (brand, model) in enumerate(picks[:6], 1):
+        used_models.add(model)
+        tmp_img = grid_work / f"g{idx}.jpg"
+        img = commons_image(brand, model, tmp_img, tried)
+        tmp_img.unlink(missing_ok=True)
+        watches.append({"brand": brand, "model": model, "img": img})
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_name = f"{stamp}-b{batch_idx + 1}-chrono-grid.jpg"
+    final_jpg = REELS / out_name
+    render_grid(title, watches, final_jpg)
+
+    caption = grid_caption(title, hook, picks[:6])
+    (REELS / out_name.replace(".jpg", ".json")).write_text(
+        json.dumps(
+            {
+                "mode": "grid",
+                "batch_index": batch_idx + 1,
+                "batch_total": total_posts,
+                "topic_query": TOPIC_QUERY,
+                "title": title,
+                "hook": hook,
+                "caption": caption,
+                "watches": [{"brand": b, "model": m} for b, m in picks[:6]],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+        hosted_url = upload_release_asset(final_jpg) or (
+            f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else ""
+        )
+        publish_image_to_instagram(hosted_url, caption)
+    else:
+        publish_image_to_instagram("", caption)
+
+    log.info("DONE GRID (%d/%d): %s", batch_idx + 1, total_posts, final_jpg)
 
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
-    candidates = fetch_candidates()
-    article = scrape_article(choose_article(candidates, set(), topic_query=TOPIC_QUERY))
-    script = generate_script(article, topic_query=TOPIC_QUERY)
-    log.info("Generated script for '%s' with %d scenes.", article["title"], len(script.get("scenes", [])))
+
+    candidates = fetch_candidates() if CONTENT_MODE != "grid" else []
+    picked_urls = set()
+    used_titles = set()
+    used_models = set()
+
+    for i in range(REEL_COUNT):
+        if CONTENT_MODE == "grid":
+            log.info("Generating Grid %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
+            build_single_grid(used_titles, used_models, batch_idx=i, total_posts=REEL_COUNT)
+        else:
+            log.info("Generating Reel %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
+            build_single_reel(candidates, picked_urls, batch_idx=i, total_reels=REEL_COUNT)
+
+        if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+            time.sleep(5)
 
 
 if __name__ == "__main__":
