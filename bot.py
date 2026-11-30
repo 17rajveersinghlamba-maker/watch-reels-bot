@@ -2,7 +2,7 @@
 """THE CHRONO ARCHIVE — Watch-story Reel generator.
 
 Hodinkee article -> grounded 5-scene script -> neural TTS + subtle music bed
--> editorial card render -> GitHub Release asset -> Instagram Reels publish.
+-> editorial card render + crossfades -> GitHub Release asset -> Instagram Reels publish.
 """
 
 import hashlib
@@ -29,7 +29,7 @@ REELS = ROOT / "reels"
 USED_FILE = REELS / "used_articles.json"
 
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest"]
+MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
 TTS_RATE = os.getenv("TTS_RATE", "+3%").strip()
@@ -50,6 +50,7 @@ GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
+XFADE_SEC = 0.25
 MIN_ARTICLE_CHARS = 250
 
 BAD_IMAGE_TERMS = (
@@ -529,21 +530,29 @@ def compose_photo(source, output):
         Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)),
         0.76,
     )
-    max_w, max_h = 940, 1180
-    scale = min(max_w / source.width, max_h / source.height, 1.25)
+
+    aspect = source.width / max(1, source.height)
+    if aspect >= 1.25:
+        max_w, max_h = 1012, 1140
+    elif aspect <= 0.8:
+        max_w, max_h = 960, 1280
+    else:
+        max_w, max_h = 990, 1220
+
+    scale = min(max_w / source.width, max_h / source.height, 1.32)
     fg = source.resize(
-        (max(1, int(source.width * scale)), max(1, int(source.height * scale))),
+        (max(1, int(round(source.width * scale))), max(1, int(round(source.height * scale)))),
         Image.Resampling.LANCZOS,
     )
-    pad = 13
+    pad = 12
     card = Image.new("RGB", (fg.width + pad * 2, fg.height + pad * 2), (29, 32, 39))
     card.paste(fg, (pad, pad))
     x = (WIDTH - card.width) // 2
-    y = (HEIGHT - card.height) // 2 - 55
+    y = max(140, min((HEIGHT - card.height) // 2 - 75, 1340 - card.height))
     draw = ImageDraw.Draw(background)
     draw.rectangle(
         (x - 2, y - 2, x + card.width + 1, y + card.height + 1),
-        outline=(100, 104, 113),
+        outline=(108, 112, 122),
         width=2,
     )
     background.paste(card, (x, y))
@@ -595,9 +604,9 @@ def tts_mp3(text, output):
             try:
                 cmd = ["edge-tts", "--voice", voice, "--text", text, "--write-media", str(output)]
                 if TTS_RATE:
-                    cmd.extend(["--rate", TTS_RATE])
+                    cmd.append(f"--rate={TTS_RATE}")
                 if TTS_PITCH:
-                    cmd.extend(["--pitch", TTS_PITCH])
+                    cmd.append(f"--pitch={TTS_PITCH}")
                 run(cmd, timeout=90)
                 if output.exists() and output.stat().st_size > 1000:
                     return
@@ -690,6 +699,53 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
     ], timeout=240)
 
 
+def concat_clips_with_xfade(clips, durations, out_mp4):
+    if len(clips) == 1:
+        run([
+            "ffmpeg", "-y", "-i", str(clips[0]),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart", str(out_mp4),
+        ], timeout=240)
+        return
+
+    transitions = ["fade", "wipeleft", "smoothleft", "fade"]
+    inputs = []
+    for clip in clips:
+        inputs.extend(["-i", str(clip)])
+
+    parts = []
+    v_prev = "[0:v]"
+    a_prev = "[0:a]"
+    elapsed = durations[0]
+
+    for i in range(1, len(clips)):
+        d = min(XFADE_SEC, durations[i - 1] * 0.2, durations[i] * 0.2)
+        offset = max(0.0, elapsed - d)
+        v_next = f"[v{i}]"
+        a_next = f"[a{i}]"
+        tr = transitions[(i - 1) % len(transitions)]
+        parts.append(
+            f"{v_prev}[{i}:v]xfade=transition={tr}:duration={d:.3f}:offset={offset:.3f},format=yuv420p{v_next}"
+        )
+        parts.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_next}")
+        v_prev = v_next
+        a_prev = a_next
+        elapsed = offset + durations[i]
+
+    run([
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(parts),
+        "-map", v_prev,
+        "-map", a_prev,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ], timeout=240)
+
+
 def upload_release_asset(mp4_path):
     if not (GH_TOKEN and REPO):
         return ""
@@ -767,6 +823,7 @@ def main():
 
     used_urls = set()
     scene_mp4s = []
+    scene_durs = []
 
     for idx, sc in enumerate(script["scenes"][:5], 1):
         voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
@@ -792,21 +849,11 @@ def main():
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx)
         scene_mp4s.append(out_mp4)
-
-    concat_txt = scene_dir / "concat.txt"
-    concat_txt.write_text("".join(f"file '{p.resolve()}'\n" for p in scene_mp4s), encoding="utf-8")
+        scene_durs.append(dur)
 
     out_name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-hodinkee-reel.mp4"
     final_mp4 = REELS / out_name
-
-    run([
-        "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-movflags", "+faststart",
-        str(final_mp4),
-    ], timeout=240)
+    concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
 
     caption = str(script.get("caption") or "").strip()
     (REELS / out_name.replace(".mp4", ".json")).write_text(
