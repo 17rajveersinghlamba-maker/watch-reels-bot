@@ -2,27 +2,41 @@ import os
 import re
 import json
 import random
+import asyncio
 import subprocess
+import tempfile
 from pathlib import Path
 
 import requests
+import edge_tts
+from PIL import Image
 
-# Install:
-# pip install requests youtube-transcript-api
-# System dependency: ffmpeg + ffprobe
-
-# --------------------------------------------------
-# CONFIG
-# --------------------------------------------------
+# ============================================================
+# THE CHRONO ARCHIVE — INTERNET RESEARCH + REAL WATCH IMAGES
+#
+# Automatically:
+# 1. Discovers recent watch-creator videos
+# 2. Reads available transcripts
+# 3. Finds a story worth telling
+# 4. Writes an original documentary script
+# 5. Searches the internet for images of the EXACT subjects
+# 6. Downloads relevant images
+# 7. Animates images into cinematic vertical clips
+# 8. Creates AI voiceover
+# 9. Creates captions
+# 10. Produces final Reel MP4
+#
+# No manual footage library required.
+# ============================================================
 
 YT_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
-OUTPUT = Path("chrono_reel.mp4")
-SOURCE_DIR = Path("source_videos")
-SOURCE_DIR.mkdir(exist_ok=True)
+GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
+PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 
-W, H = 1080, 1920
-CLIP_SECONDS = 18
-MAX_CLIPS = 4
+VOICE = os.getenv("VOICE_NAME", "en-US-AndrewNeural")
+OUTPUT = Path(os.getenv("OUTPUT_PATH", "chrono_reel.mp4"))
+
+W, H, FPS = 1080, 1920, 30
 
 CREATORS = [
     "Teddy Baldassarre",
@@ -31,30 +45,117 @@ CREATORS = [
     "Goldammer",
 ]
 
+HISTORY_FILE = Path("topic_history.json")
+RESEARCH_FILE = Path("research.json")
+
+HEADERS = {
+    "User-Agent": "TheChronoArchive/1.0 (documentary image research)"
+}
+
 WATCH_TERMS = [
-    "rolex", "omega", "tudor", "cartier", "patek", "watch",
-    "watches", "watchmaking", "horology", "chronograph", "movement",
-    "mechanical", "automatic", "quartz", "vintage", "seiko",
-    "grand seiko", "aud", "caliber", "calibre", "escapement",
-    "tourbillon", "watch collector", "watch review", "watch market",
+    "watch", "watches", "watchmaking", "horology", "rolex",
+    "omega", "tudor", "cartier", "seiko", "patek", "chronograph",
+    "movement", "calibre", "caliber", "tourbillon", "mechanical",
+    "automatic", "quartz", "watch collector", "watch market",
+    "vintage watch", "grand seiko", "escapement",
 ]
 
 INTEREST_TERMS = [
-    "insane", "crazy", "ridiculous", "unbelievable", "honestly",
-    "controversial", "problem", "worst", "best", "overpriced",
-    "mistake", "wrong", "right", "why", "secret", "never",
-    "always", "truth", "actually", "disaster", "beautiful",
-    "hate", "love", "stupid", "wild", "incredible", "money",
-    "expensive", "cheap", "value", "rare", "unfortunately",
+    "controversial", "ridiculous", "overpriced", "underrated",
+    "unbelievable", "actually", "honestly", "mistake", "problem",
+    "worst", "best", "secret", "rare", "crazy", "wild", "truth",
+    "love", "hate", "value", "money", "expensive", "cheap",
+    "beautiful", "disaster", "because", "however", "but",
 ]
 
-HEAD = {"User-Agent": "ChronoArchive/1.0"}
+# ------------------------------------------------------------
+# BASICS
+# ------------------------------------------------------------
 
-# --------------------------------------------------
-# YOUTUBE SEARCH
-# --------------------------------------------------
+def run(cmd, timeout=180):
+    subprocess.run(cmd, check=True, timeout=timeout)
 
-def yt_search(query, max_results=10):
+
+def read_json(path, fallback):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return fallback
+
+
+def save_json(path, data):
+    Path(path).write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def duration_of(path):
+    r = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=nw=1:nk=1",
+        str(path),
+    ])
+    return float(r.decode().strip())
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+# ------------------------------------------------------------
+# AI
+# ------------------------------------------------------------
+
+def ask_ai(prompt):
+    if not GEMINI_KEY:
+        return None
+
+    models = [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+    ]
+
+    for model in models:
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": GEMINI_KEY},
+                json={
+                    "contents": [
+                        {"parts": [{"text": prompt}]}
+                    ],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": 0.8,
+                    },
+                },
+                timeout=60,
+            )
+
+            if not r.ok:
+                print("Gemini error:", r.status_code, r.text[:300])
+                continue
+
+            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            start = text.find("{")
+            end = text.rfind("}") + 1
+
+            if start >= 0 and end > start:
+                return json.loads(text[start:end])
+
+        except Exception as e:
+            print("AI request failed:", e)
+
+    return None
+
+
+# ------------------------------------------------------------
+# RECENT YOUTUBE CREATOR DISCOVERY
+# ------------------------------------------------------------
+
+def youtube_search(query, limit=10):
     if not YT_KEY:
         raise RuntimeError("Missing YOUTUBE_API_KEY")
 
@@ -62,14 +163,12 @@ def yt_search(query, max_results=10):
         "https://www.googleapis.com/youtube/v3/search",
         params={
             "key": YT_KEY,
-            "q": query,
             "part": "snippet",
             "type": "video",
+            "q": query,
             "order": "date",
-            "maxResults": max_results,
-            "videoDuration": "medium",
+            "maxResults": limit,
         },
-        headers=HEAD,
         timeout=30,
     )
     r.raise_for_status()
@@ -77,317 +176,714 @@ def yt_search(query, max_results=10):
     return r.json().get("items", [])
 
 
-def find_recent_videos():
-    found = {}
+def discover_videos():
+    videos = {}
 
     for creator in CREATORS:
-        print(f"Searching: {creator}")
+        print("Searching creator:", creator)
 
         try:
-            results = yt_search(
-                f"{creator} watch",
-                max_results=10,
-            )
+            items = youtube_search(creator + " watch", 10)
 
-            for item in results:
-                vid = item["id"]["videoId"]
-                snippet = item["snippet"]
+            for item in items:
+                video_id = item.get("id", {}).get("videoId")
+                sn = item.get("snippet", {})
 
-                found[vid] = {
-                    "id": vid,
-                    "title": snippet.get("title", ""),
-                    "channel": snippet.get("channelTitle", ""),
-                    "published": snippet.get("publishedAt", ""),
-                    "url": f"https://www.youtube.com/watch?v={vid}",
+                if not video_id:
+                    continue
+
+                title = clean(sn.get("title"))
+                description = clean(sn.get("description"))
+
+                combined = (title + " " + description).lower()
+
+                if not any(t in combined for t in WATCH_TERMS):
+                    continue
+
+                videos[video_id] = {
+                    "id": video_id,
+                    "title": title,
+                    "channel": sn.get("channelTitle", creator),
+                    "published": sn.get("publishedAt", ""),
+                    "description": description[:1200],
+                    "url": f"https://www.youtube.com/watch?v={video_id}",
                 }
 
         except Exception as e:
-            print("Search failed:", creator, e)
+            print("Creator search failed:", creator, e)
 
-    return list(found.values())
+    return list(videos.values())
 
 
-# --------------------------------------------------
+# ------------------------------------------------------------
 # TRANSCRIPTS
-# --------------------------------------------------
+# ------------------------------------------------------------
 
 def get_transcript(video_id):
     try:
         from youtube_transcript_api import YouTubeTranscriptApi
 
-        api = YouTubeTranscriptApi()
-        transcript = api.fetch(video_id)
+        transcript = YouTubeTranscriptApi().fetch(video_id)
 
-        segments = []
-
-        for s in transcript:
-            text = str(s.text).strip()
-
-            if text:
-                segments.append({
-                    "start": float(s.start),
-                    "duration": float(s.duration),
-                    "text": text,
-                })
-
-        return segments
+        return [
+            {
+                "start": float(s.start),
+                "text": clean(s.text),
+            }
+            for s in transcript
+            if clean(s.text)
+        ]
 
     except Exception as e:
-        print(f"Transcript unavailable for {video_id}: {e}")
+        print("No transcript:", video_id, str(e)[:200])
         return []
 
 
-def score_text(text):
-    low = text.lower()
-    score = 0
+def transcript_candidates(video, transcript):
+    candidates = []
 
-    for word in WATCH_TERMS:
-        if word in low:
-            score += 2
-
-    for word in INTEREST_TERMS:
-        if word in low:
-            score += 2
-
-    # Statements with substance are more useful than filler.
-    score += min(len(text.split()) / 8, 4)
-
-    # Penalize weak filler phrases.
-    fillers = [
-        "what's up guys",
-        "welcome back to the channel",
-        "like and subscribe",
-        "in today's video",
-        "before we get started",
-    ]
-
-    for phrase in fillers:
-        if phrase in low:
-            score -= 8
-
-    return score
-
-
-def get_moments(video, transcript):
-    """
-    Build transcript windows and rank interesting clip starts.
-    """
-
-    moments = []
-    step = 5
-
-    for i in range(0, len(transcript), step):
+    # Sliding transcript chunks to find interesting passages.
+    for i in range(0, len(transcript), 5):
         chunk = transcript[i:i + 12]
 
-        if not chunk:
+        if len(chunk) < 3:
             continue
 
-        text = " ".join(s["text"] for s in chunk)
-        start = chunk[0]["start"]
+        text = clean(" ".join(x["text"] for x in chunk))
+        low = text.lower()
 
         if len(text.split()) < 20:
             continue
 
-        score = score_text(text)
+        if not any(t in low for t in WATCH_TERMS):
+            continue
 
-        # Prefer strong standalone commentary.
+        score = 0
+
+        for term in WATCH_TERMS:
+            if term in low:
+                score += 2
+
+        for term in INTEREST_TERMS:
+            if term in low:
+                score += 1.5
+
+        score += min(len(text.split()) / 10, 5)
+
         if "?" in text:
             score += 2
-        if "but" in text.lower():
-            score += 1
-        if "because" in text.lower():
-            score += 1
-        if any(w in text.lower() for w in ["however", "actually", "honestly"]):
-            score += 2
 
-        moments.append({
-            "video_id": video["id"],
-            "title": video["title"],
-            "channel": video["channel"],
-            "url": video["url"],
-            "start": max(0, start),
-            "score": score,
+        for filler in (
+            "welcome back to the channel",
+            "like and subscribe",
+            "in today's video",
+            "what's up guys",
+        ):
+            if filler in low:
+                score -= 5
+
+        candidates.append({
+            "video": video,
+            "start": chunk[0]["start"],
             "text": text,
+            "score": score,
         })
 
-    moments.sort(key=lambda x: x["score"], reverse=True)
-    return moments[:12]
+    return candidates
 
 
-# --------------------------------------------------
-# MOMENT SELECTION
-# --------------------------------------------------
-
-def discover_best_moments():
-    videos = find_recent_videos()
-    print(f"Found {len(videos)} recent videos")
-
+def find_story_candidates():
+    videos = discover_videos()
     candidates = []
 
     for video in videos:
-        print("Transcript:", video["title"])
+        print("\nTranscript research:", video["title"])
 
         transcript = get_transcript(video["id"])
 
         if not transcript:
             continue
 
-        moments = get_moments(video, transcript)
-        candidates.extend(moments)
+        candidates.extend(transcript_candidates(video, transcript))
 
     candidates.sort(key=lambda x: x["score"], reverse=True)
 
-    selected = []
-    used_video = set()
+    return candidates
 
-    for m in candidates:
-        # Avoid using several clips from the same source.
-        if m["video_id"] in used_video:
+
+# ------------------------------------------------------------
+# STORY + SCRIPT
+# ------------------------------------------------------------
+
+def generate_story(candidates):
+    if not candidates:
+        return None
+
+    history = read_json(HISTORY_FILE, {"topics": []}).get("topics", [])
+
+    research = candidates[:30]
+
+    evidence = []
+
+    for item in research:
+        evidence.append({
+            "creator": item["video"]["channel"],
+            "video_title": item["video"]["title"],
+            "published": item["video"]["published"],
+            "transcript_excerpt": item["text"][:1000],
+            "source_url": item["video"]["url"],
+        })
+
+    prompt = f"""
+You are the lead writer for THE CHRONO ARCHIVE, a premium,
+funny, fast-paced horology documentary channel.
+
+Choose ONE genuinely compelling watch story from the source evidence.
+
+Avoid recently covered subjects:
+{json.dumps(history[-30:])}
+
+SOURCE EVIDENCE:
+{json.dumps(evidence, ensure_ascii=False)}
+
+Requirements:
+- Do not make up dates, prices, quotes, statistics, or events.
+- Base the story on the source evidence.
+- Clearly distinguish opinions from facts.
+- Pick a specific story, not generic watch facts.
+- Make it conversational, clever, funny, and genuinely human.
+- No robotic narrator writing.
+- No generic filler like "time is more than just time."
+- Approximately 100-140 spoken words total.
+- Four scenes.
+- Each scene narration must be short and punchy.
+- Each scene must have its own image_search query for the EXACT subject.
+- Queries should name the actual watch/model/person/event when relevant.
+- Never use vague queries such as "watch gears" if the story is about a
+  specific Rolex, Omega, Seiko, person, event, or model.
+
+Return JSON:
+{{
+  "topic": "specific story title",
+  "hook_title": "short title, maximum 4 words",
+  "caption": "Instagram caption and hashtags",
+  "scenes": [
+    {{
+      "tag": "HOOK",
+      "narration": "voiceover",
+      "image_search": "specific image query for this exact scene"
+    }},
+    {{
+      "tag": "CONTEXT",
+      "narration": "voiceover",
+      "image_search": "specific image query"
+    }},
+    {{
+      "tag": "TWIST",
+      "narration": "voiceover",
+      "image_search": "specific image query"
+    }},
+    {{
+      "tag": "PAYOFF",
+      "narration": "voiceover",
+      "image_search": "specific image query"
+    }}
+  ]
+}}
+"""
+
+    plan = ask_ai(prompt)
+
+    if not isinstance(plan, dict):
+        print("AI script generation failed.")
+        return None
+
+    scenes = plan.get("scenes", [])
+
+    if len(scenes) < 3:
+        return None
+
+    # Sanitize AI response.
+    clean_scenes = []
+
+    for scene in scenes[:4]:
+        narration = clean(scene.get("narration"))
+        query = clean(scene.get("image_search"))
+
+        if not narration or not query:
             continue
 
-        if m["score"] < 5:
-            continue
+        clean_scenes.append({
+            "tag": clean(scene.get("tag", "STORY")).upper()[:20],
+            "narration": narration,
+            "image_search": query,
+        })
 
-        selected.append(m)
-        used_video.add(m["video_id"])
+    plan["scenes"] = clean_scenes
 
-        if len(selected) >= MAX_CLIPS:
-            break
+    if len(clean_scenes) < 3:
+        return None
 
-    return selected
+    plan["sources"] = [
+        {
+            "creator": c["video"]["channel"],
+            "video": c["video"]["title"],
+            "url": c["video"]["url"],
+            "timestamp": c["start"],
+        }
+            for c in research
+    ]
+
+    return plan
 
 
-# --------------------------------------------------
-# FOOTAGE INPUT
-# --------------------------------------------------
+# ------------------------------------------------------------
+# ONLINE IMAGE SEARCH
+# WIKIMEDIA COMMONS
+# ------------------------------------------------------------
 
-def local_video_for(moment):
+def query_tokens(text):
+    words = re.findall(r"[a-z0-9]+", text.lower())
+
+    stop = {
+        "the", "a", "an", "and", "or", "of", "in", "on", "for",
+        "with", "at", "to", "photo", "image", "picture", "watch",
+        "watches", "wristwatch", "timepiece", "horology",
+    }
+
+    return {w for w in words if len(w) >= 3 and w not in stop}
+
+
+def relevance_score(query, title):
+    q = query_tokens(query)
+    t = query_tokens(title)
+
+    if not q or not t:
+        return 0
+
+    return len(q & t) / len(q)
+
+
+def commons_search(query, limit=18):
     """
-    Put authorized source footage here:
-    source_videos/YOUTUBE_VIDEO_ID.mp4
+    Online image search.
+    Search is based on the actual scene subject, not a generic watch query.
     """
 
-    p = SOURCE_DIR / f"{moment['video_id']}.mp4"
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:bitmap {query}",
+                "gsrnamespace": 6,
+                "gsrlimit": limit,
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime|extmetadata",
+                "iiurlwidth": 1600,
+                "format": "json",
+            },
+            headers=HEADERS,
+            timeout=30,
+        )
 
-    if p.exists():
-        return p
+        r.raise_for_status()
 
+        pages = list(
+            (r.json().get("query", {}).get("pages") or {}).values()
+        )
+
+        results = []
+
+        for page in pages:
+            title = page.get("title", "")
+            infos = page.get("imageinfo", [])
+
+            if not infos:
+                continue
+
+            info = infos[0]
+            url = info.get("thumburl") or info.get("url")
+            mime = (info.get("mime") or "").lower()
+
+            if not url:
+                continue
+
+            if mime not in ("image/jpeg", "image/png", "image/webp"):
+                continue
+
+            width = int(info.get("width", 0))
+            height = int(info.get("height", 0))
+
+            if width < 500 or height < 400:
+                continue
+
+            # Reject images whose titles don't reasonably match the scene.
+            relevance = relevance_score(query, title)
+
+            # A query containing a model/brand is expected to match.
+            if relevance < 0.20:
+                continue
+
+            metadata = info.get("extmetadata", {})
+            artist = metadata.get("Artist", {}).get("value", "")
+            license_name = metadata.get("LicenseShortName", {}).get("value", "")
+            credit = metadata.get("Credit", {}).get("value", "")
+            description = metadata.get("ImageDescription", {}).get("value", "")
+
+            results.append({
+                "title": title,
+                "url": url,
+                "relevance": relevance,
+                "width": width,
+                "height": height,
+                "license": license_name,
+                "artist": artist,
+                "credit": credit,
+                "description": description,
+            })
+
+        results.sort(key=lambda x: x["relevance"], reverse=True)
+
+        return results
+
+    except Exception as e:
+        print("Commons search failed:", e)
+        return []
+
+
+def pixabay_search(query, limit=12):
+    """
+    Optional second online source, activated if PIXABAY_API_KEY exists.
+    """
+
+    if not PIXABAY_KEY:
+        return []
+
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/",
+            params={
+                "key": PIXABAY_KEY,
+                "q": query,
+                "image_type": "photo",
+                "safesearch": "true",
+                "per_page": limit,
+                "orientation": "vertical",
+            },
+            timeout=30,
+        )
+
+        r.raise_for_status()
+
+        results = []
+
+        for hit in r.json().get("hits", []):
+            title = hit.get("tags", "")
+            url = hit.get("largeImageURL") or hit.get("webformatURL")
+
+            if not url:
+                continue
+
+            relevance = relevance_score(query, title)
+
+            # Don't use generic unrelated photos.
+            if relevance < 0.20:
+                continue
+
+            results.append({
+                "title": title,
+                "url": url,
+                "relevance": relevance,
+                "license": "Pixabay content license - check usage terms",
+                "artist": hit.get("user", ""),
+                "credit": hit.get("user", ""),
+            })
+
+        results.sort(key=lambda x: x["relevance"], reverse=True)
+
+        return results
+
+    except Exception as e:
+        print("Pixabay search failed:", e)
+        return []
+
+
+def download_image(url, output):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=40)
+        r.raise_for_status()
+
+        if len(r.content) < 15_000:
+            return False
+
+        temp = output.with_suffix(".download")
+
+        temp.write_bytes(r.content)
+
+        with Image.open(temp) as im:
+            im.verify()
+
+        with Image.open(temp) as im:
+            im.convert("RGB").save(output, format="JPEG", quality=95)
+
+        temp.unlink(missing_ok=True)
+        return True
+
+    except Exception as e:
+        print("Image download failed:", str(e)[:200])
+        output.with_suffix(".download").unlink(missing_ok=True)
+        return False
+
+
+def get_scene_image(query, out):
+    """
+    Search the web using the scene's exact subject.
+    Try Commons first; optional Pixabay second.
+    No random unrelated fallback.
+    """
+
+    print("IMAGE SEARCH:", query)
+
+    commons = commons_search(query)
+
+    for result in commons[:8]:
+        if download_image(result["url"], out):
+            return {
+                "file": str(out),
+                "source": "Wikimedia Commons",
+                "title": result["title"],
+                "url": result["url"],
+                "license": result["license"],
+                "artist": result["artist"],
+                "credit": result["credit"],
+                "query": query,
+            }
+
+    pixabay = pixabay_search(query)
+
+    for result in pixabay[:8]:
+        if download_image(result["url"], out):
+            return {
+                "file": str(out),
+                "source": "Pixabay",
+                "title": result["title"],
+                "url": result["url"],
+                "license": result["license"],
+                "artist": result["artist"],
+                "credit": result["credit"],
+                "query": query,
+            }
+
+    print("NO RELEVANT IMAGE FOUND. Scene skipped:", query)
     return None
 
 
-def video_duration(path):
-    out = subprocess.check_output([
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(path),
+# ------------------------------------------------------------
+# TEXT + VOICE
+# ------------------------------------------------------------
+
+async def make_voice(text, out):
+    await edge_tts.Communicate(
+        text,
+        VOICE,
+        rate="+5%",
+        pitch="+0Hz",
+    ).save(str(out))
+
+
+def make_caption(text, output, seconds):
+    """
+    Generate a caption plate as a transparent PNG.
+    """
+
+    W, CH = 1080, 440
+    img = Image.new("RGBA", (W, CH), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    f = font(52)
+
+    words = clean(text).split()
+    lines = []
+    cur = ""
+
+    for word in words:
+        test = (cur + " " + word).strip()
+
+        if draw.textbbox((0, 0), test, font=f)[2] < 900:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+
+    if cur:
+        lines.append(cur)
+
+    lines = lines[:4]
+    line_height = 68
+    start_y = (CH - line_height * len(lines)) // 2
+
+    for i, line in enumerate(lines):
+        bb = draw.textbbox((0, 0), line, font=f)
+        tw = bb[2] - bb[0]
+        th = bb[3] - bb[1]
+        x = (W - tw) // 2
+        y = start_y + i * line_height
+
+        draw.rounded_rectangle(
+            (x - 22, y - 10, x + tw + 22, y + th + 16),
+            radius=18,
+            fill=(0, 0, 0, 200),
+        )
+
+        draw.text(
+            (x, y),
+            line,
+            fill=(255, 255, 255, 255),
+            font=f,
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 255),
+        )
+
+    img.save(output)
+
+
+def make_hud(scene_idx, total, title, tag, out):
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    gold = (218, 178, 91, 255)
+    white = (245, 245, 245, 255)
+
+    f = font(34)
+    f2 = font(28)
+
+    draw.rounded_rectangle(
+        (70, 120, 380, 185),
+        radius=15,
+        fill=(8, 10, 15, 210),
+        outline=gold,
+        width=3,
+    )
+
+    draw.text((94, 133), tag[:18].upper(), font=f2, fill=gold)
+
+    title = " ".join(title.upper().split()[:5])
+
+    draw.text(
+        (70, 230),
+        title[:45],
+        font=f2,
+        fill=white,
+        stroke_width=2,
+        stroke_fill=(0, 0, 0, 255),
+    )
+
+    # Segmented progress bar
+    margin = 70
+    gap = 14
+    seg = (W - margin * 2 - gap * (total - 1)) // total
+
+    for i in range(total):
+        x = margin + i * (seg + gap)
+        col = gold if i <= scene_idx else (255, 255, 255, 80)
+
+        draw.rounded_rectangle(
+            (x, H - 125, x + seg, H - 115),
+            radius=5,
+            fill=col,
+        )
+
+    img.save(out)
+
+
+# ------------------------------------------------------------
+# CINEMATIC IMAGE MOTION
+# ------------------------------------------------------------
+
+def image_motion(image_path, voice_path, hud_path, caption_path, output):
+    """
+    Slow cinematic zoom/pan on a real subject image.
+    """
+
+    dur = duration_of(voice_path)
+
+    # Gentle Ken Burns zoom. Slight variation to prevent repetitive movement.
+    zoom_direction = random.choice(["in", "out"])
+
+    if zoom_direction == "in":
+        zoom = (
+            "zoompan=z='min(zoom+0.0008,1.12)':"
+            "x='iw/2-(iw/zoom/2)+sin(on/50)*12':"
+            "y='ih/2-(ih/zoom/2)+cos(on/60)*8':"
+            "d=1:s=1080x1920:fps=30"
+        )
+    else:
+        zoom = (
+            "zoompan=z='if(eq(on,1),1.12,max(zoom-0.0008,1.0))':"
+            "x='iw/2-(iw/zoom/2)+sin(on/50)*12':"
+            "y='ih/2-(ih/zoom/2)+cos(on/60)*8':"
+            "d=1:s=1080x1920:fps=30"
+        )
+
+    filter_complex = (
+        f"[0:v]scale=1200:2134:force_original_aspect_ratio=increase,"
+        f"crop=1200:2134,{zoom},format=yuv420p[base];"
+        "[base][1:v]overlay=0:0[v1];"
+        "[v1][2:v]overlay=0:1450[v2];"
+        "[v2][3:v]overlay=0:0[vout]"
+    )
+
+    run([
+        "ffmpeg", "-y",
+        "-loop", "1",
+        "-t", f"{dur:.3f}",
+        "-i", str(image_path),
+        "-loop", "1",
+        "-t", f"{dur:.3f}",
+        "-i", str(hud_path),
+        "-loop", "1",
+        "-t", f"{dur:.3f}",
+        "-i", str(caption_path),
+        "-filter_complex", filter_complex,
+        "-map", "[vout]",
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "19",
+        "-pix_fmt", "yuv420p",
+        "-an",
+        str(output),
     ])
-    return float(out.decode().strip())
 
 
-# --------------------------------------------------
-# CAPTIONS
-# --------------------------------------------------
+# ------------------------------------------------------------
+# AUDIO
+# ------------------------------------------------------------
 
-def escape_drawtext(text):
-    return (
-        text.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-        .replace(",", "\\,")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
-
-
-def caption_filter(text):
-    text = escape_drawtext(text[:150])
-
-    return (
-        "drawtext="
-        f"text='{text}':"
-        "fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-        "fontsize=54:"
-        "fontcolor=white:"
-        "borderw=5:"
-        "bordercolor=black:"
-        "box=1:"
-        "boxcolor=black@0.70:"
-        "boxborder=20:"
-        "x=(w-text_w)/2:"
-        "y=h*0.70"
-    )
-
-
-# --------------------------------------------------
-# CLIP RENDERING
-# --------------------------------------------------
-
-def render_clip(moment, source, output, index):
-    duration = video_duration(source)
-
-    start = min(
-        moment["start"],
-        max(0, duration - CLIP_SECONDS),
-    )
-
-    # Clip cannot exceed source duration.
-    clip_len = min(CLIP_SECONDS, duration - start)
-
-    if clip_len < 5:
-        raise RuntimeError("Source clip is too short")
-
-    # Transcript excerpt is used as subtitles/title overlay.
-    caption = moment["text"]
-    cap = caption_filter(caption)
-
-    vf = (
-        f"scale={W}:{H}:force_original_aspect_ratio=increase,"
-        f"crop={W}:{H},"
-        f"fps=30,"
-        f"{cap},"
-        "format=yuv420p"
-    )
-
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-ss", f"{start:.2f}",
-            "-i", str(source),
-            "-t", f"{clip_len:.2f}",
-            "-vf", vf,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "19",
-            "-c:a", "aac",
-            "-b:a", "160k",
-            "-ar", "44100",
-            "-movflags", "+faststart",
-            str(output),
-        ],
-        check=True,
-        timeout=180,
-    )
-
-
-# --------------------------------------------------
-# COMPILATION
-# --------------------------------------------------
-
-def compile_reel(clips, output):
-    listing = output.parent / "chrono_clips.txt"
+def concat_files(files, output, stream_type):
+    listing = output.parent / f"{stream_type}_concat.txt"
 
     listing.write_text(
-        "\n".join(
-            f"file '{c.resolve()}'"
-            for c in clips
-        ),
+        "\n".join(f"file '{p.resolve()}'" for p in files),
         encoding="utf-8",
     )
 
-    subprocess.run(
-        [
+    if stream_type == "audio":
+        run([
+            "ffmpeg", "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(listing),
+            "-ar", "44100",
+            "-ac", "2",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            str(output),
+        ])
+    else:
+        run([
             "ffmpeg", "-y",
             "-f", "concat",
             "-safe", "0",
@@ -395,98 +891,174 @@ def compile_reel(clips, output):
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "19",
+            "-pix_fmt", "yuv420p",
+            str(output),
+        ])
+
+
+# ------------------------------------------------------------
+# BUILD REEL
+# ------------------------------------------------------------
+
+def build_reel(plan):
+    with tempfile.TemporaryDirectory(prefix="chrono_archive_") as temp:
+        work = Path(temp)
+
+        video_clips = []
+        audio_clips = []
+        credits = []
+
+        scenes = plan["scenes"]
+
+        for idx, scene in enumerate(scenes):
+            print("\nSCENE", idx + 1, scene["tag"])
+            print("Narration:", scene["narration"])
+            print("Searching image for:", scene["image_search"])
+
+            image_path = work / f"scene_{idx}.jpg"
+
+            image_data = get_scene_image(
+                scene["image_search"],
+                image_path,
+            )
+
+            if not image_data:
+                print("SKIPPING scene — no matching image")
+                continue
+
+            credits.append(image_data)
+
+            audio = work / f"voice_{idx}.mp3"
+            asyncio.run(make_voice(scene["narration"], audio))
+
+            dur = duration_of(audio)
+
+            hud = work / f"hud_{idx}.png"
+            caption = work / f"caption_{idx}.png"
+            video = work / f"scene_{idx}.mp4"
+
+            make_hud(
+                idx,
+                len(scenes),
+                plan.get("hook_title", plan["topic"]),
+                scene["tag"],
+                hud,
+            )
+
+            make_caption(
+                scene["narration"],
+                caption,
+                dur,
+            )
+
+            image_motion(
+                image_path,
+                audio,
+                hud,
+                caption,
+                video,
+            )
+
+            video_clips.append(video)
+            audio_clips.append(audio)
+
+        if not video_clips:
+            raise RuntimeError(
+                "No scenes had relevant online images. Reel cancelled."
+            )
+
+        # Join video.
+        joined_video = work / "joined_video.mp4"
+        concat_files(video_clips, joined_video, "video")
+
+        # Join voice.
+        joined_audio = work / "joined_audio.m4a"
+        concat_files(audio_clips, joined_audio, "audio")
+
+        # Final mux.
+        run([
+            "ffmpeg", "-y",
+            "-i", str(joined_video),
+            "-i", str(joined_audio),
+            "-map", "0:v",
+            "-map", "1:a",
+            "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-shortest",
             "-movflags", "+faststart",
-            str(output),
-        ],
-        check=True,
-        timeout=300,
-    )
+            str(OUTPUT),
+        ])
+
+    return credits
 
 
-# --------------------------------------------------
+# ------------------------------------------------------------
 # MAIN
-# --------------------------------------------------
+# ------------------------------------------------------------
 
 def main():
     print("=" * 60)
-    print("THE CHRONO ARCHIVE — CREATOR MOMENT FINDER")
+    print("THE CHRONO ARCHIVE")
+    print("ONLINE STORY DISCOVERY + SUBJECT-SPECIFIC IMAGE RESEARCH")
     print("=" * 60)
 
-    moments = discover_best_moments()
+    candidates = find_story_candidates()
 
-    if not moments:
-        print("No strong transcript moments found.")
+    if not candidates:
+        print("No usable watch transcripts found.")
         return
 
-    print("\nSelected moments:\n")
-
-    for i, m in enumerate(moments, 1):
-        print(f"{i}. {m['channel']} — {m['title']}")
-        print(f"   Score: {m['score']}")
-        print(f"   Start: {m['start']:.1f}s")
-        print(f"   URL: {m['url']}")
-        print()
-
-    # Save the research results even if source footage is missing.
-    Path("selected_moments.json").write_text(
-        json.dumps(moments, indent=2),
-        encoding="utf-8",
+    # Save research candidates for transparency.
+    save_json(
+        RESEARCH_FILE,
+        [
+            {
+                "creator": c["video"]["channel"],
+                "title": c["video"]["title"],
+                "source_url": c["video"]["url"],
+                "timestamp": c["start"],
+                "score": c["score"],
+                "transcript_excerpt": c["text"],
+            }
+            for c in candidates[:30]
+        ],
     )
 
-    renderable = []
+    plan = generate_story(candidates)
 
-    for m in moments:
-        source = local_video_for(m)
-
-        if source:
-            renderable.append((m, source))
-        else:
-            print(
-                "SOURCE FILE MISSING:",
-                SOURCE_DIR / f"{m['video_id']}.mp4"
-            )
-
-    if not renderable:
-        print("\nResearch completed, but no authorized local source clips.")
-        print("See selected_moments.json for the selected videos and timestamps.")
+    if not plan:
+        print("Could not generate a reliable script. No Reel made.")
         return
 
-    clips = []
+    print("\nTOPIC:", plan.get("topic"))
+    print("HOOK:", plan.get("hook_title"))
 
-    with tempfile.TemporaryDirectory(prefix="chrono_") as td:
-        work = Path(td)
+    for i, scene in enumerate(plan["scenes"], 1):
+        print(f"\nScene {i}: {scene['tag']}")
+        print(scene["narration"])
+        print("Image query:", scene["image_search"])
 
-        for i, (moment, source) in enumerate(renderable):
-            out = work / f"clip_{i}.mp4"
+    save_json("last_script.json", plan)
 
-            print(f"Rendering clip {i+1}...")
-            render_clip(moment, source, out, i)
-            clips.append(out)
+    credits = build_reel(plan)
 
-        compile_reel(clips, OUTPUT)
-
-    # Save sources used in this Reel.
-    sources = [
-        {
-            "creator": m["channel"],
-            "video": m["title"],
-            "url": m["url"],
-            "start_seconds": m["start"],
-        }
-        for m, _ in renderable
-    ]
-
-    Path("reel_sources.json").write_text(
-        json.dumps(sources, indent=2),
-        encoding="utf-8",
+    save_json(
+        "image_credits.json",
+        credits,
     )
 
-    print("\nREEL CREATED:", OUTPUT)
-    print("SOURCES SAVED: reel_sources.json")
-    print("RESEARCH SAVED: selected_moments.json")
-    print("Review the edit before publishing.")
+    print("\n" + "=" * 60)
+    print("REEL CREATED:", OUTPUT)
+    print("IMAGE CREDITS: image_credits.json")
+    print("RESEARCH: research.json")
+    print("=" * 60)
+
+    if not DRY_RUN:
+        print("DRY_RUN is disabled.")
+        print("Instagram publishing should be handled by your posting workflow.")
+    else:
+        print("DRY RUN — Reel rendered but not published.")
 
 
 if __name__ == "__main__":
