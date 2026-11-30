@@ -1,5 +1,6 @@
-"""THE CHRONO ARCHIVE - zero-upload watch explainer Reels."""
+"""THE CHRONO ARCHIVE - Pixabay video + photo watch explainer Reels."""
 import asyncio
+import io
 import json
 import os
 import random
@@ -13,7 +14,7 @@ import wave
 import edge_tts
 import numpy as np
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 IG_TOKEN = os.environ.get("IG_TOKEN", "").strip()
@@ -48,14 +49,18 @@ Return ONLY valid JSON:
   "title": "...",
   "tag": "WATCH SCENE" or "NORMIE DECODER",
   "beats": [
-    {"say": "...", "video_query": "short 2-4 word search for stock video like watch gears macro"}
+    {
+      "say": "...",
+      "query": "1-2 word stock search like watch, clock, gears, metal, time",
+      "label": "1-3 UPPERCASE WORDS"
+    }
   ],
   "caption": "..."
 }
 Rules:
-- 5 to 7 beats telling a clear story: hook, context, how it works/why it matters, payoff.
-- Each "say" is 10-20 words.
-- Every beat needs a distinct "video_query" for stock footage."""
+- 5 to 6 beats telling a clear story: hook, context, mechanics/details, payoff.
+- Each "say" is 10-18 words.
+- Keep "query" to 1-2 simple words so Pixabay returns plenty of matching clips."""
 
 
 def require_secrets():
@@ -90,6 +95,11 @@ def get_duration(path):
     return float(out)
 
 
+def ease_inout(x):
+    x = min(1.0, max(0.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
 def extract_json_object(text):
     if not text:
         return None
@@ -110,15 +120,15 @@ def generate_script(topic):
     clean = re.sub(r"\s+", " ", topic or "mechanical watch movements").strip()
     fallback_beats = [
         {"say": f"Most people miss what makes {clean} stand out until they look closer.",
-         "video_query": "watch gears macro"},
-        {"say": "It starts with proportions, clean dial layout, and how the case sits.",
-         "video_query": "luxury watch dial"},
-        {"say": "Inside, mechanical parts transfer energy step by step without any battery.",
-         "video_query": "clockwork mechanism"},
-        {"say": "Small finishing details keep the movement running smoothly over time.",
-         "video_query": "watchmaker tools"},
-        {"say": "Good watchmaking holds up long after the first impression fades.",
-         "video_query": "wristwatch close up"},
+         "query": "watch", "label": "CLOSER LOOK"},
+        {"say": "Dial contrast, case proportions, and hand legibility set the tone immediately.",
+         "query": "clock", "label": "DIAL & CASE"},
+        {"say": "Inside, a coiled mainspring and gear train keep time without a battery.",
+         "query": "gears", "label": "INSIDE THE MOVEMENT"},
+        {"say": "Synthetic ruby bearings and smooth bevels cut friction over years of wear.",
+         "query": "metal", "label": "PRECISION DETAILS"},
+        {"say": "Great watchmaking holds up long after launch-day hype fades.",
+         "query": "time", "label": "BUILT TO LAST"},
     ]
     default_ep = {
         "tag": "NORMIE DECODER",
@@ -158,11 +168,14 @@ def generate_script(topic):
             parsed = extract_json_object(r.json()["choices"][0]["message"]["content"])
             if isinstance(parsed, dict) and isinstance(parsed.get("beats"), list) and len(parsed["beats"]) >= 4:
                 beats = []
-                for b in parsed["beats"][:7]:
+                for idx, b in enumerate(parsed["beats"][:6]):
                     say = re.sub(r"\s+", " ", str(b.get("say", ""))).strip()
-                    vq = re.sub(r"\s+", " ", str(b.get("video_query", "watch gears macro"))).strip()[:60]
+                    q = re.sub(r"[^a-zA-Z0-9 ]+", " ", str(b.get("query", ""))).strip()[:30]
+                    if not q:
+                        q = fallback_beats[idx % len(fallback_beats)]["query"]
+                    lbl = re.sub(r"\s+", " ", str(b.get("label", ""))).strip()[:24].upper()
                     if len(say) >= 10:
-                        beats.append({"say": say, "video_query": vq or "watch gears macro"})
+                        beats.append({"say": say, "query": q, "label": lbl})
                 if len(beats) >= 4:
                     return {
                         "tag": str(parsed.get("tag") or "NORMIE DECODER").upper()[:20],
@@ -175,25 +188,29 @@ def generate_script(topic):
     return default_ep
 
 
-def fetch_pixabay_clip(query, idx):
+def fetch_pixabay_video(query, idx, used_ids):
     if not PIXABAY_KEY:
         return None
-    queries = [query, "watch gears macro", "clockwork", "luxury watch"]
-    seen_q = set()
-    for q in queries:
-        ql = q.lower()
-        if ql in seen_q:
+    words = [w for w in query.lower().split() if len(w) > 2]
+    candidates = [query]
+    if words:
+        candidates.append(words[-1])
+    candidates.extend(["watch", "clock", "gears", "metal"])
+
+    seen = set()
+    for q in candidates:
+        if q in seen:
             continue
-        seen_q.add(ql)
+        seen.add(q)
         try:
             resp = requests.get(
                 "https://pixabay.com/api/videos/",
-                params={"key": PIXABAY_KEY, "q": q, "per_page": 8, "safesearch": "true"},
+                params={"key": PIXABAY_KEY, "q": q, "per_page": 10, "safesearch": "true"},
                 timeout=15,
             )
             if resp.status_code != 200:
                 continue
-            hits = resp.json().get("hits") or []
+            hits = [h for h in (resp.json().get("hits") or []) if h.get("id") not in used_ids]
             random.shuffle(hits)
             for h in hits:
                 vids = h.get("videos") or {}
@@ -202,24 +219,64 @@ def fetch_pixabay_clip(query, idx):
                     url = info.get("url")
                     if url and (info.get("width") or 0) >= 640:
                         vr = requests.get(url, timeout=45)
-                        if vr.status_code == 200 and len(vr.content) > 80000:
+                        if vr.status_code == 200 and len(vr.content) > 60000:
                             out_p = f"clip_{idx}.mp4"
                             with open(out_p, "wb") as f:
                                 f.write(vr.content)
+                            used_ids.add(h.get("id"))
                             return out_p
         except Exception:
             continue
     return None
 
 
-def attach_clips(episode):
-    found = 0
+def fetch_pixabay_photo(query, used_ids):
+    if not PIXABAY_KEY:
+        return None
+    for q in (query, "watch", "clock", "gears"):
+        try:
+            resp = requests.get(
+                "https://pixabay.com/api/",
+                params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "per_page": 10, "safesearch": "true"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                continue
+            hits = [h for h in (resp.json().get("hits") or []) if h.get("id") not in used_ids]
+            random.shuffle(hits)
+            for h in hits:
+                url = h.get("largeImageURL") or h.get("webformatURL")
+                if not url:
+                    continue
+                ir = requests.get(url, timeout=25)
+                if ir.status_code == 200 and len(ir.content) > 25000:
+                    im = Image.open(io.BytesIO(ir.content)).convert("RGB")
+                    if im.width >= 600 and im.height >= 400:
+                        used_ids.add(h.get("id"))
+                        return im
+        except Exception:
+            continue
+    return None
+
+
+def attach_visuals(episode):
+    if not PIXABAY_KEY:
+        print("      -> PIXABAY_API_KEY not set; using studio fallback cards", flush=True)
+        return
+    used_vids = set()
+    used_imgs = set()
+    v_count, p_count = 0, 0
     for i, b in enumerate(episode["beats"]):
-        clip = fetch_pixabay_clip(b["video_query"], i)
+        clip = fetch_pixabay_video(b["query"], i, used_vids)
         if clip:
             b["_clip"] = clip
-            found += 1
-    print(f"      -> stock clips attached: {found}/{len(episode['beats'])}", flush=True)
+            v_count += 1
+            continue
+        im = fetch_pixabay_photo(b["query"], used_imgs)
+        if im is not None:
+            b["_photo"] = im
+            p_count += 1
+    print(f"      -> Pixabay attached: {v_count} video clip(s), {p_count} photo(s)", flush=True)
 
 
 async def _tts_one(text, path, voice):
@@ -349,6 +406,57 @@ def read_clip_frame(proc):
     return None
 
 
+def prepare_photo_card(im):
+    bg_small = ImageOps.fit(im, (W // 8, H // 8), method=Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(7))
+    bg = bg_small.resize((W, H), Image.Resampling.BICUBIC)
+    bg = Image.blend(bg, Image.new("RGB", (W, H), (14, 10, 6)), 0.50)
+
+    card_w, card_h = 940, 820
+    cx0 = (W - card_w) // 2
+    cy0 = 365
+
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        [cx0 - 8, cy0 + 18, cx0 + card_w + 8, cy0 + card_h + 26], radius=36, fill=(0, 0, 0, 155)
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(18))
+
+    fg_big = ImageOps.fit(im, (int(card_w * 1.18), int(card_h * 1.18)), method=Image.Resampling.LANCZOS)
+    return bg, shadow, fg_big, cx0, cy0, card_w, card_h
+
+
+def render_photo_frame(beat, p, bi):
+    if "_card" not in beat:
+        im = beat.get("_photo")
+        if im is None:
+            im = Image.new("RGB", (1080, 960), (34, 24, 14))
+        beat["_card"] = prepare_photo_card(im)
+
+    bg, shadow, fg_big, cx0, cy0, card_w, card_h = beat["_card"]
+    e = ease_inout(p)
+    zoom = (1.02 + 0.10 * e) if (bi % 2 == 0) else (1.12 - 0.10 * e)
+    pan_x = (e - 0.5) * 32.0 if (bi % 2 == 0) else (0.5 - e) * 32.0
+
+    cw = int(fg_big.width / (1.18 * zoom))
+    ch = int(fg_big.height / (1.18 * zoom))
+    ox = max(0, min(fg_big.width - cw, int((fg_big.width - cw) * 0.5 + pan_x)))
+    oy = max(0, min(fg_big.height - ch, int((fg_big.height - ch) * 0.5)))
+    cropped = fg_big.crop((ox, oy, ox + cw, oy + ch)).resize((card_w, card_h), Image.Resampling.BILINEAR)
+
+    card_rgba = cropped.convert("RGBA")
+    mask = Image.new("L", (card_w, card_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=32, fill=255)
+    card_rgba.putalpha(mask)
+
+    frame = bg.convert("RGBA")
+    frame.alpha_composite(shadow)
+    frame.alpha_composite(card_rgba, (cx0, cy0))
+
+    draw = ImageDraw.Draw(frame)
+    draw.rounded_rectangle([cx0, cy0, cx0 + card_w, cy0 + card_h], radius=32, outline=(224, 178, 92, 230), width=3)
+    return frame.convert("RGB")
+
+
 def make_chunks(words):
     chunks, cur, chars = [], [], 0
     for w in words:
@@ -378,28 +486,11 @@ def draw_caption(draw, chunk, t):
     f = load_font(size)
     total = sum(f.getlength(w + " ") for w in words) - f.getlength(" ")
     x = W / 2 - total / 2
-    y = 1480
+    y = 1490
     for i, w in enumerate(words):
         col = (240, 196, 98) if i == cur else (252, 247, 238)
         draw.text((x, y), w, font=f, fill=col, anchor="lm", stroke_width=6, stroke_fill=(12, 8, 4))
         x += f.getlength(w + " ")
-
-
-def build_backdrop(idx):
-    ys = np.linspace(0, 1, H, dtype=np.float32)[:, None]
-    xs = np.linspace(0, 1, W, dtype=np.float32)[None, :]
-    palettes = [
-        (np.array([34, 24, 14], np.float32), np.array([9, 6, 3], np.float32), np.array([120, 78, 32], np.float32)),
-        (np.array([20, 26, 36], np.float32), np.array([6, 8, 12], np.float32), np.array([68, 108, 152], np.float32)),
-        (np.array([32, 18, 18], np.float32), np.array([9, 5, 5], np.float32), np.array([138, 62, 54], np.float32)),
-    ]
-    top, bot, glow_col = palettes[idx % len(palettes)]
-    base = top[None, None, :] * (1 - ys[:, :, None]) + bot[None, None, :] * ys[:, :, None]
-    base = np.broadcast_to(base, (H, W, 3)).copy()
-    gy = (ys * H - 820) / 720.0
-    gx = (xs * W - 540) / 720.0
-    base += np.exp(-(gx ** 2 + gy ** 2) * 2.0)[:, :, None] * glow_col[None, None, :] * 0.55
-    return Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), "RGB")
 
 
 def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
@@ -413,7 +504,7 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
 
     music_wav = "music.wav"
     build_music(music_wav, total)
-    backdrops = [build_backdrop(i) for i in range(len(beats))]
+    fallback_bg = Image.new("RGB", (W, H), (22, 15, 9))
     badge = f"EP. {ep_num}  |  {episode['tag']}"
 
     cmd = [
@@ -447,27 +538,26 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
                 if reader:
                     reader.kill()
                 reader, reader_bi, last_img = open_clip(beat["_clip"], dur), bi, None
-            clip_img = read_clip_frame(reader) or last_img or backdrops[bi]
+            clip_img = read_clip_frame(reader) or last_img or fallback_bg
             last_img = clip_img
-            zoom = 1.0 + 0.08 * p if bi % 2 == 0 else 1.08 - 0.08 * p
+            zoom = (1.0 + 0.08 * p) if (bi % 2 == 0) else (1.08 - 0.08 * p)
             zw, zh = int(W * zoom), int(H * zoom)
             zoomed = clip_img.resize((zw, zh), Image.Resampling.BILINEAR).crop(
                 ((zw - W) // 2, (zh - H) // 2, (zw - W) // 2 + W, (zh - H) // 2 + H)
             )
-            frame = Image.blend(zoomed, Image.new("RGB", (W, H), (12, 8, 4)), 0.24)
+            frame = Image.blend(zoomed, Image.new("RGB", (W, H), (12, 8, 4)), 0.18)
         else:
-            bg = backdrops[bi]
-            zoom = 1.0 + 0.08 * p if bi % 2 == 0 else 1.08 - 0.08 * p
-            zw, zh = int(W * zoom), int(H * zoom)
-            frame = bg.resize((zw, zh), Image.Resampling.BILINEAR).crop(
-                ((zw - W) // 2, (zh - H) // 2, (zw - W) // 2 + W, (zh - H) // 2 + H)
-            )
+            frame = render_photo_frame(beat, p, bi)
 
         draw = ImageDraw.Draw(frame)
-        draw.text((W / 2, 190), badge, font=load_font(30), fill=(222, 176, 88), anchor="mm",
+        draw.text((W / 2, 185), badge, font=load_font(30), fill=(222, 176, 88), anchor="mm",
                   stroke_width=3, stroke_fill=(12, 8, 4))
-        draw.text((W / 2, 255), episode["title"][:44], font=load_font(42), fill=(252, 247, 238), anchor="mm",
+        draw.text((W / 2, 250), episode["title"][:44], font=load_font(44), fill=(252, 247, 238), anchor="mm",
                   stroke_width=4, stroke_fill=(12, 8, 4))
+
+        if beat.get("label"):
+            draw.text((W / 2, 1255), beat["label"], font=load_font(34), fill=(246, 216, 144), anchor="mm",
+                      stroke_width=3, stroke_fill=(12, 8, 4))
 
         if t <= last_word_end + 0.3:
             active = next((c for c in chunks if c["start"] - 0.02 <= t <= c["end"]), None)
@@ -477,9 +567,9 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
             k = min(1.0, (t - last_word_end - 0.3) / 0.5)
             c1 = tuple(int(v * k) for v in (240, 196, 98))
             c2 = tuple(int(v * k) for v in (230, 222, 206))
-            draw.text((W / 2, 1420), BRAND_NAME, font=load_font(56), fill=c1, anchor="mm",
+            draw.text((W / 2, 1440), BRAND_NAME, font=load_font(56), fill=c1, anchor="mm",
                       stroke_width=5, stroke_fill=(12, 8, 4))
-            draw.text((W / 2, 1500), f"Follow for Episode {ep_num + 1}", font=load_font(36), fill=c2, anchor="mm",
+            draw.text((W / 2, 1520), f"Follow for Episode {ep_num + 1}", font=load_font(36), fill=c2, anchor="mm",
                       stroke_width=4, stroke_fill=(12, 8, 4))
 
         proc.stdin.write(frame.tobytes())
@@ -554,7 +644,7 @@ def main():
     ep_num = next_episode_number()
     episode = generate_script(TOPIC)
     print(f"[1/4] Episode {ep_num}: {episode['title']}", flush=True)
-    attach_clips(episode)
+    attach_visuals(episode)
     vo = build_voice(episode, "voice.mp3")
     render_reel(episode, ep_num, vo, "reel.mp4")
 
