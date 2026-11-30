@@ -1,267 +1,1362 @@
-import os, io, json, time, random, base64, datetime as dt
-import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance
+#!/usr/bin/env python3
+"""THE CHRONO ARCHIVE — Watch-story Reel + Grid generator.
 
-W, H = 1080, 1350
-MIN_W, MIN_H, MIN_BYTES = 360, 260, 12000
-UA = {"User-Agent": "ChronoArchiveBot/1.0 (watch-reels-bot)"}
+REEL: Hodinkee article -> grounded 5-scene script -> AI vision image check
+      -> neural TTS + subtle music bed -> editorial card render + crossfades
+      -> GitHub Release asset -> Instagram Reels publish.
+GRID: 3x2 numbered watch grid (1080x1350) -> Wikimedia Commons photos
+      -> Gemini vision check -> JPG + JSON -> optional Instagram IMAGE publish.
+"""
+
+import base64
+import hashlib
+import html
+import io
+import json
+import logging
+import os
+import random
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+import requests
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+
+ROOT = Path(__file__).resolve().parent
+WORK = ROOT / "work"
+REELS = ROOT / "reels"
+MUSIC_DIR = ROOT / "music"
+USED_FILE = REELS / "used_articles.json"
+
+GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
+MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-flash-latest"]
+
+CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
+PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
+REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1").strip() or "1")))
+TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
+TTS_RATE = os.getenv("TTS_RATE", "+3%").strip()
+TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz").strip()
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.24").strip() or "0.24")
+
+EDGE_VOICES = [
+    TTS_VOICE if "-" in TTS_VOICE else "en-US-AndrewNeural",
+    "en-US-AndrewNeural",
+    "en-US-BrianNeural",
+    "en-US-ChristopherNeural",
+    "en-US-GuyNeural",
+]
+
+IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
+IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip().strip('"').strip("'")
+GRAPH_API_BASE = os.getenv("GRAPH_API_BASE", "https://graph.facebook.com/v27.0").rstrip("/")
+PUBLIC_REEL_BASE_URL = os.getenv("PUBLIC_REEL_BASE_URL", "").strip().rstrip("/")
+GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
+REPO = os.getenv("REPO", "").strip()
+
+WIDTH, HEIGHT, FPS = 1080, 1920, 30
+XFADE_SEC = 0.25
+MIN_ARTICLE_CHARS = 250
+
+BAD_IMAGE_TERMS = (
+    "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
+    "comparison", "banner", "header", "sponsor", "promo", "newsletter",
+    "shop-banner", "related", "placeholder", "recommended", "trending",
+    "more-stories", "sidebar",
+)
+
+NON_RASTER_EXTS = (
+    ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
+    ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
+)
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.hodinkee.com/",
+})
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("chrono")
+
+
+def run(cmd, timeout=240, check=True, input_text=None):
+    result = subprocess.run(
+        [str(x) for x in cmd],
+        input=input_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    if check and result.returncode:
+        raise RuntimeError(
+            f"Command failed ({result.returncode}): {' '.join(map(str, cmd))}\n"
+            f"{result.stderr[-2500:]}"
+        )
+    return result
+
+
+def clean_text(value):
+    value = html.unescape(str(value or ""))
+    value = re.sub(r"<[^>]*>", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def is_photo_url(url):
+    if not url:
+        return False
+    path = urlparse(url).path.lower()
+    if any(path.endswith(ext) for ext in NON_RASTER_EXTS):
+        return False
+    return True
+
+
+def prep_spoken_text(text):
+    """Shape punctuation and phrasing so TTS sounds natural and conversational."""
+    t = clean_text(text)
+    t = t.replace(" — ", ", ")
+    t = re.sub(r"\s+([,.!?])", r"\1", t)
+    return t.strip()
+
+
+class ArticleParser(HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "aside"}
+    RELATED_CONTAINERS = {
+        "related", "recommended", "trending", "sidebar", "more-from", "promo", "newsletter"
+    }
+
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.skip_depth = 0
+        self.related_depth = 0
+        self.in_p = False
+        self.in_h1 = False
+        self.paragraph = []
+        self.heading = []
+        self.paragraphs = []
+        self.images = []
+        self.seen_images = set()
+        self.links = []
+        self.title = ""
+
+    def _is_related_attrs(self, attrs):
+        blob = " ".join([
+            str(attrs.get("class") or ""),
+            str(attrs.get("id") or ""),
+            str(attrs.get("data-testid") or ""),
+            str(attrs.get("aria-label") or ""),
+        ]).lower()
+        return any(tok in blob for tok in self.RELATED_CONTAINERS)
+
+    def add_image(self, raw_url, context="", is_hero=False):
+        if not raw_url or self.related_depth:
+            return
+        raw_url = raw_url.strip()
+        if raw_url.startswith(("data:", "blob:")):
+            return
+        full = urljoin(self.base_url, raw_url)
+        parsed = urlparse(full)
+        if parsed.scheme not in ("http", "https") or not is_photo_url(full):
+            return
+        low = full.lower()
+        if any(term in low for term in BAD_IMAGE_TERMS):
+            return
+        if full not in self.seen_images:
+            self.seen_images.add(full)
+            self.images.append({
+                "url": full,
+                "meta": clean_text(context + " " + full).lower(),
+                "is_hero": is_hero,
+            })
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attrs = dict(attrs)
+        if tag in self.SKIP:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if self._is_related_attrs(attrs):
+            self.related_depth += 1
+            return
+
+        if tag == "h1":
+            self.in_h1 = True
+            self.heading = []
+        elif tag == "p":
+            self.in_p = True
+            self.paragraph = []
+        elif tag == "meta":
+            prop = (attrs.get("property") or attrs.get("name") or "").lower()
+            if prop in ("og:image", "twitter:image", "twitter:image:src"):
+                self.add_image(attrs.get("content"), attrs.get("alt", ""), is_hero=True)
+            if prop in ("og:title", "twitter:title") and not self.title:
+                self.title = clean_text(attrs.get("content"))
+        elif tag == "img":
+            if self.related_depth:
+                return
+            recent_p = self.paragraphs[-1][-180:] if self.paragraphs else ""
+            context = " ".join([
+                attrs.get("alt", ""),
+                attrs.get("title", ""),
+                attrs.get("class", ""),
+                recent_p,
+            ])
+            chosen_url = ""
+            for key in ("src", "data-src", "data-lazy-src", "data-original"):
+                if attrs.get(key):
+                    chosen_url = attrs[key]
+                    break
+            srcset = attrs.get("srcset") or attrs.get("data-srcset")
+            if srcset:
+                candidates = []
+                for item in srcset.split(","):
+                    bits = item.strip().split()
+                    if bits:
+                        candidates.append(bits[0])
+                if candidates:
+                    chosen_url = candidates[-1]
+            if chosen_url:
+                is_hero = "hero" in chosen_url.lower() or "hero" in context.lower()
+                self.add_image(chosen_url, context, is_hero=is_hero)
+        elif tag == "a":
+            href = attrs.get("href", "").strip()
+            if href:
+                full = urljoin(self.base_url, href)
+                if (
+                    "hodinkee.com" in urlparse(full).netloc.lower()
+                    and re.search(r"/20\d{2}/\d{1,2}/\d{1,2}/", full)
+                    and full not in self.links
+                ):
+                    self.links.append(full)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.SKIP and self.skip_depth:
+            self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if self.related_depth and tag in {"div", "section", "ul", "ol", "article"}:
+            self.related_depth -= 1
+        if tag == "h1" and self.in_h1:
+            self.in_h1 = False
+            self.title = clean_text("".join(self.heading)) or self.title
+        elif tag == "p" and self.in_p:
+            self.in_p = False
+            paragraph = clean_text("".join(self.paragraph))
+            if len(paragraph) >= 35:
+                self.paragraphs.append(paragraph)
+
+    def handle_data(self, data):
+        if self.skip_depth or self.related_depth:
+            return
+        if self.in_h1:
+            self.heading.append(data)
+        if self.in_p:
+            self.paragraph.append(data)
+
+
+def load_used():
+    try:
+        data = json.loads(USED_FILE.read_text(encoding="utf-8"))
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_used(url):
+    if not url:
+        return
+    REELS.mkdir(parents=True, exist_ok=True)
+    used = load_used()
+    used.add(url)
+    USED_FILE.write_text(
+        json.dumps(sorted(used)[-300:], indent=2),
+        encoding="utf-8",
+    )
+
+
+def fetch_candidates():
+    candidates, seen = [], set()
+    feeds = [
+        "https://www.hodinkee.com/articles/rss.xml",
+        "https://www.hodinkee.com/feed",
+    ]
+    for feed in feeds:
+        try:
+            response = SESSION.get(feed, timeout=20)
+            if not response.ok or "<item" not in response.text:
+                continue
+            root = ET.fromstring(response.content)
+            for item in root.findall(".//item"):
+                title = clean_text(item.findtext("title"))
+                link = (item.findtext("link") or "").strip()
+                desc = clean_text(item.findtext("description"))
+                if link and link not in seen:
+                    seen.add(link)
+                    candidates.append({
+                        "title": title or "Watch industry story",
+                        "url": link,
+                        "summary": desc[:1200],
+                    })
+            if candidates:
+                break
+        except Exception as exc:
+            log.warning("RSS fetch failed for %s: %s", feed, exc)
+
+    try:
+        response = SESSION.get("https://www.hodinkee.com/latest", timeout=20)
+        response.raise_for_status()
+        parser = ArticleParser(response.url)
+        parser.feed(response.text)
+        for link in parser.links[:35]:
+            if link not in seen:
+                seen.add(link)
+                candidates.append({
+                    "title": "Hodinkee watch story",
+                    "url": link,
+                    "summary": "",
+                })
+    except Exception as exc:
+        log.warning("Latest-page discovery failed: %s", exc)
+
+    return candidates[:50]
+
+
+def scrape_article(candidate):
+    url = candidate["url"]
+    try:
+        response = SESSION.get(url, timeout=25)
+        response.raise_for_status()
+        parser = ArticleParser(response.url)
+        parser.feed(response.text)
+        body = " ".join(parser.paragraphs)[:8000]
+        title = parser.title or candidate.get("title") or "Watchmaking story"
+        if len(body) < MIN_ARTICLE_CHARS:
+            body = candidate.get("summary") or body or title
+        return {
+            "title": title,
+            "url": response.url,
+            "text": body,
+            "images": parser.images[:35],
+        }
+    except Exception as exc:
+        log.warning("Article scrape failed: %s", exc)
+        return {
+            "title": candidate.get("title") or "Watchmaking story",
+            "url": url,
+            "text": candidate.get("summary") or candidate.get("title") or "",
+            "images": [],
+        }
+
+
+def choose_article(candidates, picked_urls, topic_query=""):
+    used = load_used()
+    q = (topic_query or "").strip()
+
+    if q:
+        if q.startswith("http://") or q.startswith("https://"):
+            return {"title": "Selected Hodinkee Story", "url": q, "summary": ""}
+
+        q_low = q.lower()
+        terms = [t for t in re.findall(r"[a-z0-9]{2,}", q_low)]
+
+        def match_score(c):
+            blob = f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower()
+            s = 0
+            if q_low in blob:
+                s += 50
+            for t in terms:
+                if t in blob:
+                    s += 10
+            if c.get("url") in picked_urls:
+                s -= 1000
+            elif c.get("url") in used:
+                s -= 15
+            return s
+
+        ranked = sorted(candidates, key=match_score, reverse=True)
+        for c in ranked:
+            if c.get("url") not in picked_urls and match_score(c) > 0:
+                log.info("Matched topic '%s' -> %s", q, c.get("url"))
+                return c
+
+        for c in ranked:
+            if c.get("url") not in picked_urls:
+                log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
+                return c
+
+    fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
+    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
+    pool = fresh or unpicked or candidates
+    if not pool:
+        raise RuntimeError("No Hodinkee articles were discovered.")
+
+    pool = sorted(
+        pool,
+        key=lambda c: (
+            bool(c.get("summary")),
+            len(c.get("summary", "")),
+        ),
+        reverse=True,
+    )[:16]
+    return random.choice(pool)
+
+
+def fallback_script(article, topic_query=""):
+    title = article["title"]
+    excerpt = clean_text(article["text"])[:650]
+    if not excerpt:
+        excerpt = title
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", excerpt) if len(s.strip()) > 20]
+    scenes = []
+    for idx in range(5):
+        line = sentences[idx] if idx < len(sentences) else excerpt[:180]
+        scenes.append({
+            "voice": prep_spoken_text(line),
+            "view": "detail" if idx % 2 else "front",
+            "photo_hint": title,
+        })
+    return {
+        "title": title[:85],
+        "caption": f"{title[:130]} #watches #horology #watchcollecting",
+        "scenes": scenes,
+    }
+
+
+def generate_script(article, topic_query="", batch_idx=0):
+    if not GEMINI_KEY:
+        log.warning("GEMINI_KEY missing; using grounded fallback script.")
+        return fallback_script(article, topic_query=topic_query)
+
+    image_context = [
+        clean_text(image.get("meta", ""))[:140]
+        for image in article.get("images", [])[:10]
+    ]
+    focus_instruction = (
+        f"USER TOPIC FOCUS: Emphasize '{topic_query}' where covered in the article.\n"
+        if topic_query else ""
+    )
+
+    prompt = f"""Rewrite the core story and concrete details from this watch article into a tight, natural 5-part spoken Reel script.
+Stick closely to what the article actually says: names, references, numbers, auction/release details, and specific observations, rephrased into direct, conversational speech.
+{focus_instruction}
+GUIDELINES:
+- Scene 1 is a hook: one surprising, specific fact from the article, said like you're telling a friend. No greeting, no "did you know".
+- Use contractions and short sentences. Vary rhythm. Say numbers the way people speak them.
+- Scene 5 lands on a real opinion or one concrete detail worth remembering, not a summary.
+- Stay faithful to the article; never invent facts or specs.
+- Ban: "timeless", "game changer", "testament to", "in the world of watches", "iconic", "elevate", "journey".
+- ~95-125 words total across 5 scenes.
+- view must be one of: front, back, detail, wrist, people, workshop.
+- Caption: one punchy line + Hodinkee nod + 3-4 hashtags.
+- Return ONLY valid JSON:
+{{"title":"...", "caption":"...", "scenes":[{{"voice":"...", "view":"front", "photo_hint":"..."}}]}}
+
+ARTICLE TITLE: {article['title']}
+ARTICLE URL: {article['url']}
+ARTICLE IMAGE CAPTIONS: {json.dumps(image_context)}
+ARTICLE TEXT:
+{article['text'][:6500]}"""
+
+    for model in MODELS:
+        for attempt in range(2):
+            try:
+                response = SESSION.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "temperature": 0.9,
+                        },
+                    },
+                    timeout=35,
+                )
+                if response.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                if response.status_code == 404:
+                    break
+                response.raise_for_status()
+                parts = response.json().get("candidates", [{}])[0].get(
+                    "content", {}
+                ).get("parts", [])
+                raw = "".join(p.get("text", "") for p in parts).strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+                start, end = raw.find("{"), raw.rfind("}")
+                data = json.loads(raw[start:end + 1])
+                scenes = data.get("scenes") or []
+                if len(scenes) != 5:
+                    raise ValueError("Gemini did not return exactly five scenes.")
+                for scene in scenes:
+                    scene["voice"] = prep_spoken_text(scene.get("voice"))
+                    scene["photo_hint"] = clean_text(scene.get("photo_hint"))
+                    view = str(scene.get("view", "detail")).lower()
+                    scene["view"] = view if view in {
+                        "front", "back", "detail", "wrist", "people", "workshop"
+                    } else "detail"
+                    if len(scene["voice"]) < 12:
+                        raise ValueError("A scene has insufficient narration.")
+                data["scenes"] = scenes
+                data["title"] = clean_text(data.get("title")) or article["title"]
+                data["caption"] = clean_text(data.get("caption")) or article["title"]
+                return data
+            except Exception as exc:
+                log.warning("Script generation failed (%s): %s", model, exc)
+                time.sleep(1.5)
+
+    log.warning("All Gemini attempts failed; using fallback script.")
+    return fallback_script(article, topic_query=topic_query)
+
+
+def image_score(item, hint, title, view):
+    meta = item.get("meta", "").lower()
+    url = item.get("url", "").lower()
+    stop = {
+        "the", "and", "for", "with", "from", "watch", "watches",
+        "hodinkee", "look", "this", "that", "photo", "story", "news",
+    }
+    title_tokens = set(re.findall(r"[a-z0-9]{3,}", title.lower())) - stop
+    hint_tokens = set(re.findall(r"[a-z0-9]{3,}", hint.lower())) - stop
+    meta_tokens = set(re.findall(r"[a-z0-9]{3,}", meta))
+
+    score = 0
+    if item.get("is_hero") or "hero" in url:
+        score += 12
+    score += 8 * len(title_tokens & meta_tokens)
+    score += 5 * len(hint_tokens & meta_tokens)
+
+    view_terms = {
+        "front": {"dial", "face", "front", "hands"},
+        "back": {"back", "caseback", "movement", "calibre", "caliber", "rotor"},
+        "detail": {"detail", "crown", "bezel", "dial", "hands", "finishing"},
+        "wrist": {"wrist", "wearing", "on-wrist"},
+        "people": {"watchmaker", "founder", "collector", "portrait", "interview"},
+        "workshop": {"workshop", "bench", "maker", "tools", "assembly"},
+    }
+    score += 3 * len(view_terms.get(view, set()) & meta_tokens)
+
+    if any(term in meta for term in BAD_IMAGE_TERMS):
+        score -= 100
+    return score
+
+
+def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, strict_hint=True):
+    """Return True if the image matches the article subject (and optionally the scene hint)."""
+    if not GEMINI_KEY:
+        return True
+
+    try:
+        with Image.open(img_path) as im:
+            preview = im.copy()
+            preview.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        preview.convert("RGB").save(buf, format="JPEG", quality=80)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        if strict_hint:
+            requirement = (
+                "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
+                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
+            )
+        else:
+            requirement = (
+                "Does this image show the ACTUAL watch/subject of the article (even from a different "
+                "angle/view than the narration) rather than an unrelated watch brand/model or random photo?"
+            )
+
+        prompt = (
+            "You are verifying visual correspondence for a watch Reel.\n"
+            f"Article title: {article_title}\n"
+            f"Scene narration: {voice_text}\n"
+            f"Scene visual hint: {photo_hint}\n\n"
+            f"{requirement}\n"
+            'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
+        )
+
+        for model in ["gemini-flash-lite-latest", "gemini-2.5-flash"]:
+            try:
+                r = SESSION.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={
+                        "contents": [{
+                            "role": "user",
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                            ],
+                        }],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "temperature": 0.1,
+                        },
+                    },
+                    timeout=20,
+                )
+                if r.status_code in (429, 500, 502, 503, 504):
+                    continue
+                if r.status_code == 404:
+                    break
+                r.raise_for_status()
+                parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                raw = "".join(p.get("text", "") for p in parts).strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+                start, end = raw.find("{"), raw.rfind("}")
+                if start != -1 and end != -1:
+                    verdict = json.loads(raw[start:end + 1])
+                    matched = bool(verdict.get("match"))
+                    log.info(
+                        "Vision check (%s, strict=%s): %s (%s)",
+                        model, strict_hint, matched, verdict.get("reason", ""),
+                    )
+                    return matched
+            except Exception as exc:
+                log.warning("Vision check skipped (%s): %s", model, exc)
+                continue
+    except Exception as exc:
+        log.warning("Vision check prep failed: %s", exc)
+
+    return True
+
+
+def is_usable_photo(image):
+    width, height = image.size
+    if width < 360 or height < 260:
+        return False
+    if width > height * 2.3 and height < 500:
+        return False
+    return True
+
+
+def is_mostly_white_cutout(image):
+    small = image.resize((64, 64), Image.Resampling.BILINEAR)
+    get_flat = getattr(small, "get_flattened_data", None)
+    pixels = list(get_flat() if callable(get_flat) else small.getdata())
+    bright = sum(1 for r, g, b in pixels if r > 242 and g > 242 and b > 242)
+    return (bright / max(1, len(pixels))) > 0.52
+
+
+def make_backdrop(path, seed=0):
+    palettes = [(13, 16, 22), (20, 17, 15), (12, 19, 24)]
+    image = Image.new("RGB", (WIDTH, HEIGHT), palettes[seed % len(palettes)])
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((76, 280, WIDTH - 76, HEIGHT - 280), outline=(49, 54, 64), width=2)
+    draw.line((190, 1510, WIDTH - 190, 1510), fill=(184, 145, 75), width=3)
+    image.save(path, "JPEG", quality=94)
+
+
+def compose_photo(source, output):
+    source = ImageOps.exif_transpose(source).convert("RGB")
+    if is_mostly_white_cutout(source):
+        mx = int(source.width * 0.08)
+        my = int(source.height * 0.08)
+        if source.width - 2 * mx > 240 and source.height - 2 * my > 240:
+            source = source.crop((mx, my, source.width - mx, source.height - my))
+
+    background = ImageOps.fit(source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
+    background = background.filter(ImageFilter.GaussianBlur(38))
+    background = Image.blend(
+        background,
+        Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)),
+        0.76,
+    )
+
+    aspect = source.width / max(1, source.height)
+    if aspect >= 1.25:
+        max_w, max_h = 1012, 1140
+    elif aspect <= 0.8:
+        max_w, max_h = 960, 1280
+    else:
+        max_w, max_h = 990, 1220
+
+    scale = min(max_w / source.width, max_h / source.height, 1.32)
+    fg = source.resize(
+        (max(1, int(round(source.width * scale))), max(1, int(round(source.height * scale)))),
+        Image.Resampling.LANCZOS,
+    )
+    pad = 12
+    card = Image.new("RGB", (fg.width + pad * 2, fg.height + pad * 2), (29, 32, 39))
+    card.paste(fg, (pad, pad))
+    x = (WIDTH - card.width) // 2
+    y = max(140, min((HEIGHT - card.height) // 2 - 75, 1340 - card.height))
+    draw = ImageDraw.Draw(background)
+    draw.rectangle(
+        (x - 2, y - 2, x + card.width + 1, y + card.height + 1),
+        outline=(108, 112, 122),
+        width=2,
+    )
+    background.paste(card, (x, y))
+    background.save(output, "JPEG", quality=95)
+
+
+def download_scene_image(images, hint, title, view, voice_text, output, used_urls, verified_cache, seed):
+    """Pick a vision-verified article image; prefer unused + matching hint, with subject fallback."""
+    ranked = sorted(
+        images,
+        key=lambda item: image_score(item, hint, title, view),
+        reverse=True,
+    )
+    subject_verified_unused = None
+    subject_verified_any = None
+
+    for item in ranked[:7]:
+        url = item.get("url", "")
+        if not url or not is_photo_url(url):
+            continue
+        if verified_cache.get(url) is False:
+            continue
+        try:
+            response = SESSION.get(url, timeout=25)
+            if not response.ok or len(response.content) < 12000:
+                continue
+            temp = output.with_suffix(".download")
+            temp.write_bytes(response.content)
+            try:
+                with Image.open(temp) as image:
+                    if not is_usable_photo(image):
+                        continue
+                    compose_photo(image, output)
+                    composed_bytes = output.read_bytes()
+
+                    if url not in used_urls and verify_image_with_gemini(
+                        output, title, voice_text, hint, strict_hint=True
+                    ):
+                        verified_cache[url] = True
+                        used_urls.add(url)
+                        log.info("Selected scene image (exact match): %s", url)
+                        return
+
+                    is_subj = (
+                        verified_cache[url]
+                        if url in verified_cache
+                        else verify_image_with_gemini(
+                            output, title, voice_text, hint, strict_hint=False
+                        )
+                    )
+                    verified_cache[url] = is_subj
+                    if is_subj:
+                        if url not in used_urls and subject_verified_unused is None:
+                            subject_verified_unused = (url, composed_bytes)
+                        if subject_verified_any is None:
+                            subject_verified_any = (url, composed_bytes)
+            finally:
+                temp.unlink(missing_ok=True)
+        except Exception as exc:
+            log.warning("Image candidate failed (%s): %s", url, exc)
+
+    if subject_verified_unused is not None:
+        url, composed_bytes = subject_verified_unused
+        output.write_bytes(composed_bytes)
+        used_urls.add(url)
+        log.info("Selected verified article subject image (unused): %s", url)
+        return
+
+    if subject_verified_any is not None:
+        url, composed_bytes = subject_verified_any
+        output.write_bytes(composed_bytes)
+        log.info("Reusing verified article subject image: %s", url)
+        return
+
+    log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
+    make_backdrop(output, seed)
+
+
+def tts_mp3(text, output):
+    """Neural voiceover via edge-tts."""
+    spoken = prep_spoken_text(text)
+    output.unlink(missing_ok=True)
+
+    voices = []
+    for voice in EDGE_VOICES:
+        if voice and voice not in voices:
+            voices.append(voice)
+
+    for voice in voices:
+        for attempt in range(2):
+            try:
+                cmd = ["edge-tts", "--voice", voice, "--text", spoken, "--write-media", str(output)]
+                if TTS_RATE:
+                    cmd.append(f"--rate={TTS_RATE}")
+                if TTS_PITCH:
+                    cmd.append(f"--pitch={TTS_PITCH}")
+                run(cmd, timeout=90)
+                if output.exists() and output.stat().st_size > 1000:
+                    return
+            except Exception as exc:
+                log.warning("edge-tts (%s) attempt %d failed: %s", voice, attempt + 1, exc)
+                time.sleep(2 * (attempt + 1))
+
+    run([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+        "-t", "6", "-c:a", "libmp3lame", "-b:a", "128k", str(output),
+    ], timeout=30)
+
+
+def audio_duration(mp3):
+    res = subprocess.run(
+        ["ffmpeg", "-i", str(mp3)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+    )
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
+    return max(2.0, int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) if m else 8.0
+
+
+def pick_local_music_track():
+    if not MUSIC_DIR.exists():
+        return None
+    tracks = [
+        p for p in MUSIC_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+    ]
+    return random.choice(tracks) if tracks else None
+
+
+def ass_time(sec):
+    sec = max(0.0, float(sec))
+    h, m, s = int(sec // 3600), int((sec % 3600) // 60), int(sec % 60)
+    cs = int((sec - int(sec)) * 100)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
+
+
+def write_ass(text, dur, out_ass):
+    words = text.split()
+    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)] or [text]
+    total_w = max(1, len(words))
+    pos = 0
+    events = []
+    for ch in chunks:
+        cnt = len(ch.split())
+        t0, t1 = dur * (pos / total_w), dur * ((pos + cnt) / total_w)
+        pos += cnt
+        safe = ch.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{safe}")
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
+        "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Caption,DejaVu Sans,56,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,110,110,430,1\n"
+        "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+    )
+    out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+
+
+def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_track=None):
+    total_frames = max(1, int(round(dur * FPS)))
+    denom = max(1, total_frames - 1)
+
+    if idx % 2 == 1:
+        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
+    else:
+        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
+
+    x_expr = "(iw-iw/zoom)/2"
+    y_expr = "(ih-ih/zoom)/2"
+
+    vf = (
+        f"scale=4320:-2:flags=lanczos,"
+        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':d={total_frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+        f"subtitles={ass_path.as_posix()},format=yuv420p,setsar=1"
+    )
+
+    fade_out_st = max(0.0, dur - 0.9)
+    gain = max(0.05, min(0.65, MUSIC_GAIN))
+
+    if music_track:
+        inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path), "-stream_loop", "-1", "-i", str(music_track)]
+        music_filter = (
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
+            f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
+        )
+    else:
+        inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
+        chord_expr = (
+            "(0.036*sin(2*PI*110*t)*(0.85+0.15*sin(2*PI*0.18*t))"
+            "+0.028*sin(2*PI*164.81*t)*(0.85+0.15*cos(2*PI*0.13*t))"
+            "+0.022*sin(2*PI*246.94*t)*(0.85+0.15*sin(2*PI*0.21*t))"
+            "+0.015*sin(2*PI*329.63*t))"
+        )
+        music_filter = (
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
+            f"aevalsrc='{chord_expr}':s=44100:c=stereo:d={dur:.3f},"
+            f"lowpass=f=480,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
+        )
+
+    run([
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", f"{vf}[vout];{music_filter}",
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-shortest", str(out_mp4),
+    ], timeout=240)
+
+
+def concat_clips_with_xfade(clips, durations, out_mp4):
+    if len(clips) == 1:
+        run([
+            "ffmpeg", "-y", "-i", str(clips[0]),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart", str(out_mp4),
+        ], timeout=240)
+        return
+
+    transitions = ["fade", "wipeleft", "smoothleft", "fade"]
+    inputs = []
+    for clip in clips:
+        inputs.extend(["-i", str(clip)])
+
+    parts = []
+    v_prev = "[0:v]"
+    a_prev = "[0:a]"
+    elapsed = durations[0]
+
+    for i in range(1, len(clips)):
+        d = min(XFADE_SEC, durations[i - 1] * 0.2, durations[i] * 0.2)
+        offset = max(0.0, elapsed - d)
+        v_next = f"[v{i}]"
+        a_next = f"[a{i}]"
+        tr = transitions[(i - 1) % len(transitions)]
+        parts.append(
+            f"{v_prev}[{i}:v]xfade=transition={tr}:duration={d:.3f}:offset={offset:.3f},format=yuv420p{v_next}"
+        )
+        parts.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_next}")
+        v_prev = v_next
+        a_prev = a_next
+        elapsed = offset + durations[i]
+
+    run([
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(parts),
+        "-map", v_prev,
+        "-map", a_prev,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ], timeout=240)
+
+
+def upload_release_asset(path):
+    if not (GH_TOKEN and REPO):
+        return ""
+    run([
+        "gh", "release", "upload", "latest-reel", str(path),
+        "--repo", REPO, "--clobber",
+    ], timeout=120)
+    return f"https://github.com/{REPO}/releases/download/latest-reel/{Path(path).name}"
+
+
+def publish_reel_to_instagram(video_url, caption):
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and video_url):
+        log.info("Instagram publishing skipped (configure IG_USER_ID, IG_ACCESS_TOKEN, and public video_url to auto-post)")
+        return
+
+    create_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption[:2200],
+            "share_to_feed": "true",
+            "access_token": IG_ACCESS_TOKEN,
+        },
+        timeout=30,
+    )
+    if not create_r.ok:
+        raise RuntimeError(f"Instagram container creation failed ({create_r.status_code}): {create_r.text}")
+
+    creation_id = create_r.json().get("id")
+    if not creation_id:
+        raise RuntimeError(f"Instagram container creation returned no id: {create_r.text}")
+
+    for _ in range(36):
+        time.sleep(10)
+        status_r = SESSION.get(
+            f"{GRAPH_API_BASE}/{creation_id}",
+            params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        if not status_r.ok:
+            raise RuntimeError(f"Instagram container status failed ({status_r.status_code}): {status_r.text}")
+        code = status_r.json().get("status_code")
+        if code == "FINISHED":
+            break
+        if code == "ERROR":
+            raise RuntimeError(f"Instagram Reel container error: {status_r.text}")
+    else:
+        raise RuntimeError("Instagram Reel container timed out waiting for FINISHED")
+
+    pub_r = SESSION.post(
+        f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
+        data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
+        timeout=30,
+    )
+    if not pub_r.ok:
+        raise RuntimeError(f"Instagram media_publish failed ({pub_r.status_code}): {pub_r.text}")
+    log.info("PUBLISHED TO INSTAGRAM REELS: %s", pub_r.json())
+
+
+def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
+    chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
+    article = scrape_article(chosen)
+    if article.get("url"):
+        picked_urls.add(article["url"])
+        save_used(article["url"])
+
+    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
+    music_track = pick_local_music_track()
+
+    run_id = hashlib.sha256(
+        f"{datetime.now(timezone.utc).isoformat()}-{batch_idx}-{article['url']}".encode()
+    ).hexdigest()[:10]
+    scene_dir = WORK / run_id
+    scene_dir.mkdir(parents=True, exist_ok=True)
+
+    used_urls = set()
+    verified_cache = {}
+    scene_mp4s = []
+    scene_durs = []
+
+    for idx, sc in enumerate(script["scenes"][:5], 1):
+        voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
+        view_pref = str(sc.get("view") or ("back" if idx in (3, 4) else "front")).lower()
+        photo_hint = str(sc.get("photo_hint") or article.get("title") or "").strip()
+
+        mp3 = scene_dir / f"s{idx}.mp3"
+        jpg = scene_dir / f"s{idx}.jpg"
+        ass = scene_dir / f"s{idx}.ass"
+        out_mp4 = scene_dir / f"s{idx}.mp4"
+
+        tts_mp3(voice_text, mp3)
+        dur = audio_duration(mp3)
+        download_scene_image(
+            article.get("images") or [],
+            photo_hint,
+            article.get("title") or "",
+            view_pref,
+            voice_text,
+            jpg,
+            used_urls,
+            verified_cache,
+            seed=idx + batch_idx,
+        )
+        write_ass(voice_text, dur, ass)
+        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
+        scene_mp4s.append(out_mp4)
+        scene_durs.append(dur)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
+    final_mp4 = REELS / out_name
+    concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
+
+    caption = str(script.get("caption") or "").strip()
+    (REELS / out_name.replace(".mp4", ".json")).write_text(
+        json.dumps(
+            {
+                "batch_index": batch_idx + 1,
+                "batch_total": total_reels,
+                "topic_query": TOPIC_QUERY,
+                "title": script.get("title"),
+                "caption": caption,
+                "article_url": article["url"],
+                "script": script,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    if PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+        hosted_url = upload_release_asset(final_mp4) or (
+            f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else ""
+        )
+        publish_reel_to_instagram(hosted_url, caption)
+    else:
+        publish_reel_to_instagram("", caption)
+
+    log.info("DONE (%d/%d): %s", batch_idx + 1, total_reels, final_mp4)
+
+
+# ===================== GRID MODE =====================
+GW, GH = 1080, 1350
 SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
 SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-BG, GOLD, INK, WHITE = (27, 21, 17), (200, 161, 90), (27, 21, 17), (245, 238, 225)
-OUT = "out"
+G_BG, G_GOLD, G_INK, G_WHITE = (27, 21, 17), (200, 161, 90), (27, 21, 17), (245, 238, 225)
 
-THEMES = {
-    "6 Dress Watches That Never Age": [
-        ("Cartier", "Tank Must"), ("Jaeger-LeCoultre", "Reverso"),
-        ("Patek Philippe", "Calatrava"), ("Vacheron Constantin", "Patrimony"),
-        ("A. Lange & Sohne", "Saxonia"), ("Piaget", "Altiplano"),
+GRID_THEMES = {
+    "6 dress watches that never age": [
+        ("Cartier", "Tank Must"), ("Jaeger-LeCoultre", "Reverso"), ("Patek Philippe", "Calatrava"),
+        ("Vacheron Constantin", "Patrimony"), ("A. Lange & Sohne", "Saxonia"), ("Piaget", "Altiplano"),
         ("Omega", "De Ville"), ("Nomos", "Tangente")],
-    "6 Icons of the Steel Sports Watch": [
-        ("Rolex", "Submariner"), ("Audemars Piguet", "Royal Oak"),
-        ("Patek Philippe", "Nautilus"), ("Omega", "Speedmaster"),
-        ("Tudor", "Black Bay"), ("IWC", "Ingenieur"),
+    "6 steel sports icons, ranked by obsession": [
+        ("Rolex", "Submariner"), ("Audemars Piguet", "Royal Oak"), ("Patek Philippe", "Nautilus"),
+        ("Omega", "Speedmaster"), ("Tudor", "Black Bay"), ("IWC", "Ingenieur"),
         ("Cartier", "Santos"), ("Grand Seiko", "Snowflake")],
-    "6 Watches Collectors Quietly Chase": [
-        ("Lange", "1"), ("F.P. Journe", "Chronometre Bleu"),
-        ("Jaeger-LeCoultre", "Master Control"), ("Breguet", "Classique"),
-        ("Zenith", "El Primero"), ("Heuer", "Carrera"),
-        ("Universal Geneve", "Compax"), ("Longines", "Heritage")],
-    "6 Affordable Watches With Real Soul": [
-        ("Seiko", "5 Sports"), ("Casio", "F-91W"), ("Hamilton", "Khaki Field"),
-        ("Timex", "Marlin"), ("Orient", "Bambino"), ("Citizen", "Promaster"),
-        ("Swatch", "MoonSwatch"), ("Tissot", "PRX")],
+    "6 watches collectors quietly chase": [
+        ("F.P. Journe", "Chronometre Bleu"), ("Jaeger-LeCoultre", "Master Control"),
+        ("Breguet", "Classique"), ("Zenith", "El Primero"), ("Heuer", "Carrera"),
+        ("Universal Geneve", "Compax"), ("Longines", "Heritage"), ("A. Lange & Sohne", "Lange 1")],
+    "6 affordable watches with real soul": [
+        ("Seiko", "5 Sports"), ("Casio", "F-91W"), ("Hamilton", "Khaki Field"), ("Timex", "Marlin"),
+        ("Orient", "Bambino"), ("Citizen", "Promaster"), ("Swatch", "MoonSwatch"), ("Tissot", "PRX")],
 }
 
 
-def log(*a):
-    print("[grid]", *a, flush=True)
-
-
-def font(path, size):
-    return ImageFont.truetype(path, size)
-
-
-def fit_font(draw, text, path, maxw, start, minsize=18):
-    s = start
-    while s > minsize and draw.textlength(text, font=font(path, s)) > maxw:
-        s -= 2
-    return font(path, s)
-
-
-def spaced(draw, xy, text, f, fill, spacing=6, center_w=None):
-    widths = [draw.textlength(c, font=f) for c in text]
-    total = sum(widths) + spacing * (len(text) - 1)
-    x, y = xy
-    if center_w:
-        x = (center_w - total) / 2
-    for c, w in zip(text, widths):
-        draw.text((x, y), c, font=f, fill=fill)
-        x += w + spacing
-
-
-# ---------- images ----------
-def candidates(brand, model):
-    params = {
-        "action": "query", "generator": "search", "format": "json",
-        "gsrsearch": f"{brand} {model} watch", "gsrnamespace": 6, "gsrlimit": 12,
-        "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 900,
-    }
-    try:
-        r = requests.get("https://commons.wikimedia.org/w/api.php",
-                         params=params, headers=UA, timeout=25)
-        pages = r.json().get("query", {}).get("pages", {})
-    except Exception as e:
-        log("search failed", e)
-        return []
-    urls = []
-    for p in pages.values():
-        ii = (p.get("imageinfo") or [{}])[0]
-        if ii.get("mime") not in ("image/jpeg", "image/png"):
-            continue
-        if ii.get("width", 0) < MIN_W or ii.get("height", 0) < MIN_H:
-            continue
-        urls.append(ii.get("thumburl") or ii.get("url"))
-    random.shuffle(urls)
-    return urls
-
-
-def download(url):
-    try:
-        r = requests.get(url, headers=UA, timeout=30)
-        if r.status_code != 200 or len(r.content) < MIN_BYTES:
-            return None, None
-        im = Image.open(io.BytesIO(r.content)).convert("RGB")
-        if im.width < MIN_W or im.height < MIN_H:
-            return None, None
-        return im, r.content
-    except Exception:
-        return None, None
-
-
-def verify(raw, brand, model):
-    key = os.getenv("GEMINI_API_KEY")
-    if not key:
-        return True
-    try:
-        body = {"contents": [{"parts": [
-            {"text": f"Is the main subject of this photo a {brand} {model} wristwatch "
-                     f"(or clearly a very similar model), shown clearly, not a diagram, "
-                     f"logo, packaging or crowd of watches? Answer only YES or NO."},
-            {"inline_data": {"mime_type": "image/jpeg",
-                             "data": base64.b64encode(raw).decode()}}]}]}
-        r = requests.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.0-flash:generateContent?key={key}", json=body, timeout=40)
-        txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return txt.strip().upper().startswith("YES")
-    except Exception as e:
-        log("verify error (accepting)", e)
-        return True
-
-
-def get_watch_image(brand, model):
-    for url in candidates(brand, model)[:6]:
-        im, raw = download(url)
-        if im and verify(raw, brand, model):
-            return im
-    log("no image for", brand, model)
+def gemini_json(prompt, temperature=0.9):
+    if not GEMINI_KEY:
+        return None
+    for model in MODELS:
+        try:
+            r = SESSION.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": GEMINI_KEY},
+                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                      "generationConfig": {"responseMimeType": "application/json",
+                                           "temperature": temperature}},
+                timeout=35)
+            if r.status_code in (404, 429, 500, 502, 503, 504):
+                continue
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", "".join(p.get("text", "") for p in parts).strip(), flags=re.I)
+            return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        except Exception as exc:
+            log.warning("gemini_json failed (%s): %s", model, exc)
     return None
 
 
-# ---------- render ----------
-def grade(im):
-    im = ImageOps.autocontrast(im, cutoff=1)
-    im = ImageEnhance.Color(im).enhance(0.85)
-    return Image.blend(im, Image.new("RGB", im.size, (120, 84, 44)), 0.12)
+def plan_grid(used_titles, used_models):
+    if TOPIC_QUERY:
+        d = gemini_json(
+            f'Pick 6 distinct, real, well-photographed wristwatch models for an Instagram grid post about: "{TOPIC_QUERY}". '
+            f"Avoid these already used: {sorted(used_models)[:40]}. "
+            'Return JSON only: {"title":"punchy, max 7 words, lowercase ok, no hype cliches",'
+            '"hook":"one casual line asking followers to pick a favorite",'
+            '"watches":[{"brand":"","model":""}]}')
+        w = (d or {}).get("watches") or []
+        if len(w) >= 6 and all(x.get("brand") and x.get("model") for x in w[:6]):
+            return (clean_text(d.get("title")) or TOPIC_QUERY, clean_text(d.get("hook")),
+                    [(x["brand"], x["model"]) for x in w[:6]])
+    fresh = [t for t in GRID_THEMES if t not in used_titles] or list(GRID_THEMES)
+    title = random.choice(fresh)
+    pool = [p for p in GRID_THEMES[title] if p[1] not in used_models] or GRID_THEMES[title]
+    picks = random.sample(pool, min(6, len(pool)))
+    while len(picks) < 6:
+        picks.append(random.choice(GRID_THEMES[title]))
+    return title, "Which one is #1 for you?", picks
 
 
-def render(title, watches):
-    canvas = Image.new("RGB", (W, H), BG)
+def commons_image(brand, model, tmp, tried):
+    try:
+        r = SESSION.get("https://commons.wikimedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "format": "json",
+            "gsrsearch": f"{brand} {model} watch", "gsrnamespace": 6, "gsrlimit": 14,
+            "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 1000},
+            headers={"Referer": "https://commons.wikimedia.org/"}, timeout=25)
+        pages = r.json().get("query", {}).get("pages", {})
+    except Exception as exc:
+        log.warning("Commons search failed: %s", exc)
+        return None
+    urls = []
+    for p in pages.values():
+        ii = (p.get("imageinfo") or [{}])[0]
+        if (ii.get("mime") in ("image/jpeg", "image/png")
+                and ii.get("width", 0) >= 360 and ii.get("height", 0) >= 260):
+            urls.append(ii.get("thumburl") or ii.get("url"))
+    random.shuffle(urls)
+    for url in urls[:7]:
+        if not url or url in tried:
+            continue
+        tried.add(url)
+        try:
+            resp = SESSION.get(url, headers={"Referer": "https://commons.wikimedia.org/"}, timeout=30)
+            if not resp.ok or len(resp.content) < 12000:
+                continue
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(resp.content))).convert("RGB")
+            if not is_usable_photo(im):
+                continue
+            im.save(tmp, "JPEG", quality=88)
+            if verify_image_with_gemini(tmp, f"{brand} {model} wristwatch", "", f"{brand} {model}", strict_hint=False):
+                return im
+        except Exception as exc:
+            log.warning("Grid image candidate failed: %s", exc)
+    return None
+
+
+def _font(path, size):
+    return ImageFont.truetype(path, size)
+
+
+def _fit(draw, text, path, maxw, start, floor=14):
+    s = start
+    while s > floor and draw.textlength(text, font=_font(path, s)) > maxw:
+        s -= 2
+    return _font(path, s)
+
+
+def render_grid(title, watches, out):
+    canvas = Image.new("RGB", (GW, GH), G_BG)
     d = ImageDraw.Draw(canvas)
     m, gap, header = 30, 20, 200
-    cw = (W - 2 * m - 2 * gap) // 3
-    ch = (H - header - m - gap) // 2
+    cw = (GW - 2 * m - 2 * gap) // 3
+    ch = (GH - header - m - gap) // 2
 
-    spaced(d, (0, 34), "THE CHRONO ARCHIVE", font(SERIF, 34), GOLD, 7, center_w=W)
-    tf = fit_font(d, title, SERIF, W - 2 * m - 20, 50, 28)
-    d.text((W / 2, 112), title, font=tf, fill=WHITE, anchor="mm")
-    d.line([(W / 2 - 60, 160), (W / 2 + 60, 160)], fill=GOLD, width=3)
+    brand = "THE CHRONO ARCHIVE"
+    bf = _font(SERIF, 34)
+    ws = [d.textlength(c, font=bf) for c in brand]
+    x = (GW - (sum(ws) + 7 * (len(brand) - 1))) / 2
+    for c, w in zip(brand, ws):
+        d.text((x, 34), c, font=bf, fill=G_GOLD)
+        x += w + 7
+    d.text((GW / 2, 112), title.upper(), font=_fit(d, title.upper(), SERIF, GW - 100, 46, 26),
+           fill=G_WHITE, anchor="mm")
+    d.line([(GW / 2 - 60, 160), (GW / 2 + 60, 160)], fill=G_GOLD, width=3)
 
     for i, w in enumerate(watches):
-        col, row = i % 3, i // 3
-        x, y = m + col * (cw + gap), header + row * (ch + gap)
+        cx, cy = m + (i % 3) * (cw + gap), header + (i // 3) * (ch + gap)
         if w["img"] is not None:
-            tile = ImageOps.fit(grade(w["img"]), (cw, ch), Image.LANCZOS)
+            im = ImageOps.autocontrast(w["img"], cutoff=1)
+            im = ImageEnhance.Color(im).enhance(0.85)
+            im = Image.blend(im, Image.new("RGB", im.size, (120, 84, 44)), 0.12)
+            tile = ImageOps.fit(im, (cw, ch), Image.Resampling.LANCZOS)
         else:
             tile = Image.new("RGB", (cw, ch), (52, 40, 31))
-        canvas.paste(tile, (x, y))
-
-        # label gradient
+        canvas.paste(tile, (cx, cy))
         gh = 150
         grad = Image.new("L", (cw, gh))
         gd = ImageDraw.Draw(grad)
         for yy in range(gh):
             gd.line([(0, yy), (cw, yy)], fill=int(235 * (yy / gh) ** 1.4))
-        canvas.paste(Image.new("RGB", (cw, gh), INK), (x, y + ch - gh), grad)
-
+        canvas.paste(Image.new("RGB", (cw, gh), G_INK), (cx, cy + ch - gh), grad)
         d = ImageDraw.Draw(canvas)
-        bf = fit_font(d, w["brand"].upper(), SANS, cw - 28, 20, 12)
-        mf = fit_font(d, w["model"], SERIF, cw - 28, 28, 16)
-        d.text((x + 14, y + ch - 62), w["brand"].upper(), font=bf, fill=GOLD)
-        d.text((x + 14, y + ch - 34), w["model"], font=mf, fill=WHITE)
+        d.text((cx + 14, cy + ch - 62), w["brand"].upper(),
+               font=_fit(d, w["brand"].upper(), SANS, cw - 28, 20, 12), fill=G_GOLD)
+        d.text((cx + 14, cy + ch - 34), w["model"],
+               font=_fit(d, w["model"], SERIF, cw - 28, 28, 16), fill=G_WHITE)
+        d.ellipse([cx + 14, cy + 14, cx + 70, cy + 70], fill=G_GOLD)
+        d.text((cx + 42, cy + 42), str(i + 1), font=_font(SERIF, 34), fill=G_INK, anchor="mm")
 
-        # number badge
-        d.ellipse([x + 14, y + 14, x + 70, y + 70], fill=GOLD)
-        d.text((x + 42, y + 42), str(i + 1), font=font(SERIF, 34), fill=INK, anchor="mm")
-
-    d.text((W / 2, H - 14), "@chrono_archivist  ·  Which one is #1 for you?",
-           font=font(SANS, 20), fill=GOLD, anchor="mb")
-    return canvas
+    d.text((GW / 2, GH - 12), "@chrono_archivist", font=_font(SANS, 20), fill=G_GOLD, anchor="mb")
+    canvas.save(out, "JPEG", quality=94)
 
 
-def caption(title, watches):
-    lines = [title, ""]
-    lines += [f"{i + 1}. {w['brand']} {w['model']}" for i, w in enumerate(watches)]
-    lines += ["", "Pick your #1 in the comments. Save this for your next watch hunt.", "",
-              "#watches #watchcollector #horology #watchesofinstagram #vintagewatches "
-              "#watchnerd #luxurywatches #chronoarchive"]
-    return "\n".join(lines)
+def grid_caption(title, hook, watches):
+    d = gemini_json(
+        "Write a short, natural Instagram caption (2 sentences max, first person, no cliches like "
+        "'timeless', 'game changer', 'elevate') for a numbered grid of these watches, ending by inviting "
+        f"people to comment their number. Grid title: {title}. Watches: "
+        + ", ".join(f"{i + 1}. {b} {m}" for i, (b, m) in enumerate(watches))
+        + '. Return JSON only: {"caption":"..."}', temperature=0.8)
+    intro = clean_text((d or {}).get("caption")) or f"{title}. {hook}"
+    lines = [intro, ""] + [f"{i + 1}. {b} {m}" for i, (b, m) in enumerate(watches)]
+    lines += ["", "#watches #watchcollector #horology #watchesofinstagram #watchnerd #vintagewatches #chronoarchive"]
+    return "\n".join(lines)[:2200]
 
 
-# ---------- publish ----------
-def host_image(path, tag):
-    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
-    h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
-    rel = requests.post(f"https://api.github.com/repos/{repo}/releases", headers=h,
-                        json={"tag_name": tag, "name": tag, "prerelease": True}, timeout=30)
-    rel.raise_for_status()
-    up = rel.json()["upload_url"].split("{")[0]
-    with open(path, "rb") as f:
-        a = requests.post(f"{up}?name={os.path.basename(path)}",
-                          headers={**h, "Content-Type": "image/jpeg"}, data=f, timeout=120)
-    a.raise_for_status()
-    return a.json()["browser_download_url"]
-
-
-def publish_ig(url, cap):
-    uid, tok = os.environ["IG_USER_ID"], os.environ["IG_TOKEN"]
-    base = f"https://graph.facebook.com/v21.0/{uid}"
-    c = requests.post(f"{base}/media", data={"image_url": url, "caption": cap,
-                                             "access_token": tok}, timeout=60).json()
-    if "id" not in c:
-        raise RuntimeError(f"container failed: {c}")
+def publish_image_to_instagram(image_url, caption):
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and image_url):
+        log.info("Instagram image publish skipped.")
+        return
+    c = SESSION.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data={
+        "image_url": image_url, "caption": caption, "access_token": IG_ACCESS_TOKEN}, timeout=30)
+    if not c.ok or not c.json().get("id"):
+        raise RuntimeError(f"IG image container failed ({c.status_code}): {c.text}")
+    cid = c.json()["id"]
     for _ in range(12):
-        s = requests.get(f"https://graph.facebook.com/v21.0/{c['id']}",
-                         params={"fields": "status_code", "access_token": tok},
-                         timeout=30).json()
-        if s.get("status_code") == "FINISHED":
-            break
         time.sleep(5)
-    p = requests.post(f"{base}/media_publish", data={"creation_id": c["id"],
-                                                     "access_token": tok}, timeout=60).json()
-    if "id" not in p:
-        raise RuntimeError(f"publish failed: {p}")
-    return p["id"]
+        s = SESSION.get(f"{GRAPH_API_BASE}/{cid}",
+                        params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN}, timeout=20)
+        if s.ok and s.json().get("status_code") == "FINISHED":
+            break
+        if s.ok and s.json().get("status_code") == "ERROR":
+            raise RuntimeError(f"IG image container error: {s.text}")
+    p = SESSION.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
+                     data={"creation_id": cid, "access_token": IG_ACCESS_TOKEN}, timeout=30)
+    if not p.ok:
+        raise RuntimeError(f"IG image publish failed ({p.status_code}): {p.text}")
+    log.info("PUBLISHED GRID TO INSTAGRAM: %s", p.json())
 
 
-# ---------- main ----------
+def build_grid_post(idx, total, used_titles, used_models):
+    title, hook, picks = plan_grid(used_titles, used_models)
+    used_titles.add(title)
+    used_models.update(m for _, m in picks)
+    scene_dir = WORK / f"grid{idx}"
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    tmp, tried, watches = scene_dir / "t.jpg", set(), []
+    for b, m in picks:
+        watches.append({"brand": b, "model": m, "img": commons_image(b, m, tmp, tried)})
+    if sum(w["img"] is not None for w in watches) < 4:
+        log.warning("Grid %d skipped: fewer than 4 verified images.", idx + 1)
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = f"{stamp}-g{idx + 1}-grid.jpg"
+    out = REELS / name
+    render_grid(title, watches, out)
+    caption = grid_caption(title, hook, picks)
+    (REELS / name.replace(".jpg", ".json")).write_text(json.dumps({
+        "mode": "grid", "title": title, "caption": caption,
+        "watches": [{"n": i + 1, "brand": b, "model": m} for i, (b, m) in enumerate(picks)]
+    }, indent=2), encoding="utf-8")
+    if PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+        url = upload_release_asset(out) or (f"{PUBLIC_REEL_BASE_URL}/{name}" if PUBLIC_REEL_BASE_URL else "")
+        publish_image_to_instagram(url, caption)
+    log.info("DONE GRID (%d/%d): %s", idx + 1, total, out)
+
+
 def main():
-    os.makedirs(OUT, exist_ok=True)
-    n = max(1, min(10, int(os.getenv("POST_COUNT") or os.getenv("REEL_COUNT") or 1)))
-    do_pub = os.getenv("PUBLISH", "true").lower() == "true" and os.getenv("IG_TOKEN")
-    stamp = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    titles = list(THEMES)
-    random.shuffle(titles)
+    WORK.mkdir(parents=True, exist_ok=True)
+    REELS.mkdir(parents=True, exist_ok=True)
 
-    for i in range(n):
-        title = titles[i % len(titles)]
-        picks = random.sample(THEMES[title], 6)
-        watches = []
-        for brand, model in picks:
-            watches.append({"brand": brand, "model": model,
-                            "img": get_watch_image(brand, model)})
-        if sum(w["img"] is not None for w in watches) < 4:
-            log("too few verified images, skipping post", i + 1)
-            continue
+    if CONTENT_MODE == "grid":
+        used_titles, used_models = set(), set()
+        for i in range(REEL_COUNT):
+            log.info("Generating grid %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
+            build_grid_post(i, REEL_COUNT, used_titles, used_models)
+            if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+                time.sleep(5)
+        return
 
-        base = f"{OUT}/grid_{stamp}_{i + 1}"
-        render(title, watches).save(base + ".jpg", quality=92)
-        cap = caption(title, watches)
-        meta = {"title": title, "caption": cap, "image": base + ".jpg",
-                "watches": [{"n": k + 1, "brand": w["brand"], "model": w["model"]}
-                            for k, w in enumerate(watches)], "published": None}
-        if do_pub:
-            try:
-                url = host_image(base + ".jpg", f"grid-{stamp}-{i + 1}")
-                meta["published"] = publish_ig(url, cap)
-                meta["image_url"] = url
-                log("published", meta["published"])
-            except Exception as e:
-                log("publish error", e)
-                meta["error"] = str(e)
-        with open(base + ".json", "w") as f:
-            json.dump(meta, f, indent=2)
-        log("done", base)
+    candidates = fetch_candidates()
+    picked_urls = set()
+
+    for i in range(REEL_COUNT):
+        log.info("Generating Reel %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
+        build_single_reel(candidates, picked_urls, batch_idx=i, total_reels=REEL_COUNT)
+        if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
+            time.sleep(5)
 
 
 if __name__ == "__main__":
