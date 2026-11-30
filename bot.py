@@ -4,33 +4,49 @@ GEMINI_KEY = os.environ["GEMINI_KEY"].strip()
 IG_USER_ID = os.environ["IG_USER_ID"].strip()
 IG_TOKEN = os.environ["IG_TOKEN"].strip()
 
-# 1. Generate 15-sec watch script via Gemini (with fallback so it never crashes)
+# 1. Generate 15-sec watch script via Gemini (with fallback)
 prompt = "Write a punchy, 35-word voiceover script about a fascinating mechanical watch fact (like tourbillons, minute discs, or dive bezels). Output ONLY the spoken text, no stage directions."
 r = requests.post(
     "https://googleapis.com",
     params={"key": GEMINI_KEY},
     json={"contents": [{"parts": [{"text": prompt}]}]}
 )
-print("Gemini status:", r.status_code, r.text[:200])
-if r.status_code == 200 and r.text:
-    script = r.json()["candidates"]["content"]["parts"]["text"].strip()
+print("Gemini status:", r.status_code)
+if r.status_code == 200 and "candidates" in r.json():
+    data = r.json()
+    cand = data.get("candidates")[0]
+    part = cand.get("content").get("parts")[0]
+    script = part.get("text").strip()
 else:
     script = random.choice([
         "Inside every mechanical watch beats a tiny balance wheel oscillating up to eight times per second, keeping time without a single battery or microchip.",
         "A tourbillon rotates a mechanical watch's entire escapement inside a miniature cage every sixty seconds to cancel out the effects of gravity on accuracy.",
         "A unidirectional dive bezel only turns counter-clockwise so if you bump it underwater, it can never accidentally make you think you have more oxygen left."
     ])
+print("Script:", script)
 
-# 2. Auto-fetch a free high-res watch photo from Wikimedia Commons
-wiki = requests.get(
+# 2. Fetch a real high-res mechanical watch photo from Wikimedia Commons
+wiki_res = requests.get(
     "https://wikimedia.org",
-    params={"action": "query", "generator": "search", "gsrsearch": "filetype:bitmap mechanical wristwatch", "gsrnamespace": 6, "gsrlimit": 15, "prop": "imageinfo", "iiprop": "url", "format": "json"},
-    headers={"User-Agent": "WatchReelsBot/1.0"}
+    params={
+        "action": "query",
+        "list": "categorymembers",
+        "cmtitle": "Category:Mechanical_watches",
+        "cmtype": "file",
+        "cmlimit": 30,
+        "format": "json"
+    },
+    headers={"User-Agent": "WatchReelsBot/1.0 (contact@example.com)"}
 ).json()
-pages = list(wiki["query"]["pages"].values())
-img_url = random.choice(pages)["imageinfo"]["url"]
+
+files = [m["title"] for m in wiki_res["query"]["categorymembers"] if m["title"].lower().endswith((".jpg", ".jpeg", ".png"))]
+chosen_file = random.choice(files).replace("File:", "").replace(" ", "_")
+img_url = f"https://wikimedia.org{chosen_file}?width=1080"
+print("Downloading image:", img_url)
+
+img_data = requests.get(img_url, headers={"User-Agent": "WatchReelsBot/1.0 (contact@example.com)"}).content
 with open("watch.jpg", "wb") as f:
-    f.write(requests.get(img_url, headers={"User-Agent": "WatchReelsBot/1.0"}).content)
+    f.write(img_data)
 
 # 3. Generate free neural voiceover
 subprocess.run(["edge-tts", "--voice", "en-US-ChristopherNeural", "--text", script, "--write-media", "voice.mp3"], check=True)
