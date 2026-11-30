@@ -28,7 +28,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install FFmpeg
         run: |
@@ -47,7 +46,6 @@ jobs:
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
           edge-tts --help >/dev/null
-          echo "Environment verified."
 
       - name: Prepare folders
         run: |
@@ -63,23 +61,20 @@ jobs:
           MAX_STORIES_PER_RUN: "1"
           MAX_CANDIDATES: "24"
           TTS_VOICE: en-US-AndrewNeural
-        run: |
-          python bot.py
+        run: python bot.py
 
       - name: Verify generated video
         if: success()
         run: |
-          echo "Checking generated MP4 files..."
           COUNT=$(find reels -maxdepth 1 -type f -name '*.mp4' | wc -l)
 
           if [ "$COUNT" -lt 1 ]; then
-            echo "::error::The generator finished without producing an MP4."
+            echo "::error::No MP4 was generated."
             exit 1
           fi
 
           for FILE in reels/*.mp4; do
             [ -f "$FILE" ] || continue
-            echo "Checking $FILE"
             ffprobe -v error -show_entries format=duration \
               -of default=noprint_wrappers=1:nokey=1 "$FILE"
           done
@@ -100,6 +95,7 @@ jobs:
 
       - name: Save research history
         if: always()
+        continue-on-error: true
         run: |
           git config user.name "chrono-archive-bot"
           git config user.email "chrono-archive-bot@users.noreply.github.com"
@@ -107,8 +103,12 @@ jobs:
           git add -f history.json
 
           if git diff --cached --quiet; then
-            echo "No history changes to save."
-          else
-            git commit -m "Update Chrono Archive research history"
-            git push origin HEAD:${GITHUB_REF_NAME}
+            echo "No history changes."
+            exit 0
           fi
+
+          git commit -m "Update Chrono Archive research history"
+          git fetch origin "$GITHUB_REF_NAME"
+
+          git rebase "origin/$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
