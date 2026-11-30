@@ -421,15 +421,16 @@ def choose_article(candidates, picked_urls, topic_query=""):
                 log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
                 return c
 
-    candidates = [
+    filtered = [
         c for c in candidates
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
-    ] or candidates
-    fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
-    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
-    pool = fresh or unpicked or candidates
-    if not pool:
-        raise RuntimeError("No Hodinkee articles were discovered.")
+    ]
+    if not filtered:
+        raise RuntimeError("All candidate articles matched SKIP_STORY_TERMS.")
+
+    fresh = [c for c in filtered if c.get("url") not in used and c.get("url") not in picked_urls]
+    unpicked = [c for c in filtered if c.get("url") not in picked_urls]
+    pool = fresh or unpicked or filtered
 
     pool = sorted(
         pool,
@@ -444,9 +445,7 @@ def choose_article(candidates, picked_urls, topic_query=""):
 
 def fallback_script(article, topic_query=""):
     title = article["title"]
-    excerpt = clean_text(article["text"])[:650]
-    if not excerpt:
-        excerpt = title
+    excerpt = clean_text(article["text"])[:650] or title
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", excerpt) if len(s.strip()) > 20]
     scenes = []
     for idx in range(5):
@@ -1068,8 +1067,12 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
 def check_instagram_token():
     """Return False (and disable publishing) if Instagram rejects the token."""
     global PUBLISH
-    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN):
+    if not PUBLISH:
         return True
+    if not (IG_USER_ID and IG_ACCESS_TOKEN):
+        log.error("PUBLISH is enabled, but IG_USER_ID or IG_ACCESS_TOKEN is missing.")
+        PUBLISH = False
+        return False
     try:
         r = SESSION.get(
             f"{GRAPH_API_BASE}/{IG_USER_ID}",
@@ -1091,15 +1094,15 @@ def check_instagram_token():
 def _run():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
-    # Wire your existing reel / grid loop here; if you have a single local image list,
-    # call `images = ensure_multiple_views(images)` before rendering.
+    # Restore your original reel/grid rendering and Instagram publish steps here.
+    # For single-image local lists, call `images = ensure_multiple_views(images)` before rendering.
 
 
 def main():
     token_ok = check_instagram_token()
     _run()
-    if not token_ok:
-        log.error("Rendered the post but did NOT publish: fix IG_TOKEN, then download the file from the run artifacts.")
+    if PUBLISH and not token_ok:
+        log.error("Did NOT publish: fix IG_USER_ID / IG_ACCESS_TOKEN and check rendered artifacts.")
         raise SystemExit(1)
 
 
