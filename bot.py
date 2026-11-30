@@ -1,35 +1,17 @@
+
 #!/usr/bin/env python3
 """THE CHRONO ARCHIVE — Research-first watch Reel generator.
 
 PIPELINE:
 1. Discover a Hodinkee article.
-2. Scrape the COMPLETE article text and images.
-3. Gemini reads the entire article and extracts exact watch identities,
-   factual details, visual characteristics, and a five-scene story.
-4. Each scene gets its own targeted image searches.
-5. Download multiple candidates per scene.
-6. Gemini vision judges every candidate against the article + scene.
-7. Select the best matching image, not simply the first result.
-8. Edge TTS + music + captions + motion + crossfades.
+2. Scrape the complete article text and images.
+3. Gemini researches the article and identifies the exact watch.
+4. Generate a factual five-scene story.
+5. Search for exact-reference images using multiple targeted queries.
+6. Download and visually verify candidate images with Gemini.
+7. Select the best verified image for each scene.
+8. Edge TTS, music, captions, motion and crossfades.
 9. Save Reel + JSON, upload to GitHub Release, optionally publish to Instagram.
-
-Required:
-    GEMINI_KEY
-
-Optional:
-    GH_TOKEN
-    REPO
-    IG_USER_ID
-    IG_TOKEN
-    PUBLIC_REEL_BASE_URL
-    TOPIC_QUERY
-    REEL_COUNT
-    CONTENT_MODE=reel
-    PUBLISH=true
-    TTS_VOICE=en-US-AndrewNeural
-    TTS_RATE=+3%
-    TTS_PITCH=-2Hz
-    MUSIC_GAIN=0.20
 """
 
 import base64
@@ -48,13 +30,12 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, quote_plus
+from urllib.parse import urljoin, urlparse
 
 import requests
 from PIL import (
     Image,
     ImageDraw,
-    ImageEnhance,
     ImageFilter,
     ImageFont,
     ImageOps,
@@ -111,7 +92,8 @@ XFADE_SEC = 0.25
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
-MAX_IMAGES_PER_SCENE = 35
+MAX_IMAGES_PER_SCENE = 50
+MAX_JUDGED_PER_SCENE = 25
 VISION_MIN_SCORE = 72
 
 BAD_IMAGE_TERMS = (
@@ -128,8 +110,12 @@ SKIP_STORY_TERMS = (
 
 NON_RASTER_EXTS = (
     ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
-    ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
+    ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
 )
+
+# A 429 means Gemini is currently unavailable for this run.
+# Do not send another 25 requests after quota has already been exhausted.
+GEMINI_DISABLED_FOR_RUN = False
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -162,8 +148,8 @@ def run(cmd, timeout=240, check=True):
     )
     if check and result.returncode:
         raise RuntimeError(
-            f"Command failed ({result.returncode}): {' '.join(map(str, cmd))}\n"
-            f"{result.stderr[-2500:]}"
+            f"Command failed ({result.returncode}): "
+            f"{' '.join(map(str, cmd))}\n{result.stderr[-2500:]}"
         )
     return result
 
@@ -178,9 +164,7 @@ def is_photo_url(url):
     if not url:
         return False
     path = urlparse(url).path.lower()
-    if any(path.endswith(ext) for ext in NON_RASTER_EXTS):
-        return False
-    return True
+    return not any(path.endswith(ext) for ext in NON_RASTER_EXTS)
 
 
 def prep_spoken_text(text):
@@ -195,9 +179,9 @@ def limit_scene(text, max_words=25):
     if len(words) <= max_words:
         return " ".join(words)
     cut = " ".join(words[:max_words])
-    m = re.match(r"^(.*[.!?])\s", cut + " ")
-    if m and len(m.group(1).split()) >= 8:
-        return m.group(1)
+    match = re.match(r"^(.*[.!?])\s", cut + " ")
+    if match and len(match.group(1).split()) >= 8:
+        return match.group(1)
     return cut.rstrip(",;:-") + "."
 
 
@@ -224,9 +208,15 @@ def load_font(size, bold=False):
     return ImageFont.load_default()
 
 
+# ============================================================
+# GEMINI
+# ============================================================
+
 def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
-    """Gemini JSON helper. Optional images are PIL images."""
-    if not GEMINI_KEY:
+    """Gemini JSON helper with explicit errors and fast quota handling."""
+    global GEMINI_DISABLED_FOR_RUN
+
+    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
         return None
 
     parts = [{"text": prompt}]
@@ -245,7 +235,7 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
     for model in MODELS:
         for attempt in range(2):
             try:
-                r = SESSION.post(
+                response = SESSION.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     params={"key": GEMINI_KEY},
                     json={
@@ -258,31 +248,71 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                     timeout=timeout,
                 )
 
-                if r.status_code == 404:
+                if response.status_code == 404:
+                    log.warning("Gemini model unavailable: %s", model)
                     break
-                if r.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 + attempt)
+
+                if response.status_code == 429:
+                    log.error(
+                        "Gemini quota/rate limit reached: %s",
+                        response.text[:500],
+                    )
+                    GEMINI_DISABLED_FOR_RUN = True
+                    return None
+
+                if response.status_code in (500, 502, 503, 504):
+                    log.warning(
+                        "Gemini server error %s on %s",
+                        response.status_code, model,
+                    )
+                    if attempt == 0:
+                        time.sleep(2)
                     continue
 
-                r.raise_for_status()
+                if not response.ok:
+                    log.error(
+                        "Gemini API error %s on %s: %s",
+                        response.status_code, model,
+                        response.text[:600],
+                    )
+                    break
+
                 result_parts = (
-                    r.json().get("candidates", [{}])[0]
+                    response.json().get("candidates", [{}])[0]
                     .get("content", {}).get("parts", [])
                 )
-                raw = "".join(p.get("text", "") for p in result_parts).strip()
+
+                raw = "".join(
+                    part.get("text", "") for part in result_parts
+                ).strip()
+
                 raw = re.sub(
                     r"^```(?:json)?\s*|\s*```$",
                     "",
                     raw,
                     flags=re.I,
                 )
+
                 start, end = raw.find("{"), raw.rfind("}")
                 if start < 0 or end < 0:
-                    raise ValueError("Gemini did not return JSON.")
-                return json.loads(raw[start:end + 1])
+                    log.warning("Gemini returned no JSON for %s", model)
+                    break
 
+                try:
+                    return json.loads(raw[start:end + 1])
+                except json.JSONDecodeError as exc:
+                    log.warning("Invalid Gemini JSON from %s: %s", model, exc)
+                    break
+
+            except requests.exceptions.Timeout:
+                log.warning(
+                    "Gemini timeout: %s attempt %d",
+                    model, attempt + 1,
+                )
             except Exception as exc:
-                log.warning("Gemini JSON attempt failed (%s): %s", model, exc)
+                log.warning("Gemini request failed (%s): %s", model, exc)
+
+            if attempt == 0:
                 time.sleep(1)
 
     return None
@@ -321,7 +351,7 @@ class ArticleParser(HTMLParser):
             str(attrs.get("data-testid") or ""),
             str(attrs.get("aria-label") or ""),
         ]).lower()
-        return any(t in blob for t in self.RELATED)
+        return any(term in blob for term in self.RELATED)
 
     def add_image(self, raw_url, context="", hero=False):
         if not raw_url or self.related_depth:
@@ -329,11 +359,13 @@ class ArticleParser(HTMLParser):
         raw_url = raw_url.strip()
         if raw_url.startswith(("data:", "blob:")):
             return
+
         url = urljoin(self.base_url, raw_url)
         if urlparse(url).scheme not in ("http", "https") or not is_photo_url(url):
             return
         if any(term in url.lower() for term in BAD_IMAGE_TERMS):
             return
+
         if url not in self.seen_images:
             self.seen_images.add(url)
             self.images.append({
@@ -367,11 +399,7 @@ class ArticleParser(HTMLParser):
         elif tag == "meta":
             prop = (attrs.get("property") or attrs.get("name") or "").lower()
             if prop in ("og:image", "twitter:image", "twitter:image:src"):
-                self.add_image(
-                    attrs.get("content"),
-                    attrs.get("alt", ""),
-                    hero=True,
-                )
+                self.add_image(attrs.get("content"), attrs.get("alt", ""), True)
             if prop in ("og:title", "twitter:title") and not self.title:
                 self.title = clean_text(attrs.get("content"))
 
@@ -392,11 +420,11 @@ class ArticleParser(HTMLParser):
 
             srcset = attrs.get("srcset") or attrs.get("data-srcset")
             if srcset:
-                choices = []
-                for item in srcset.split(","):
-                    bits = item.strip().split()
-                    if bits:
-                        choices.append(bits[0])
+                choices = [
+                    item.strip().split()[0]
+                    for item in srcset.split(",")
+                    if item.strip()
+                ]
                 if choices:
                     chosen = choices[-1]
 
@@ -432,9 +460,9 @@ class ArticleParser(HTMLParser):
 
         elif tag == "p" and self.in_p:
             self.in_p = False
-            p = clean_text("".join(self.paragraph))
-            if len(p) >= 35:
-                self.paragraphs.append(p)
+            paragraph = clean_text("".join(self.paragraph))
+            if len(paragraph) >= 35:
+                self.paragraphs.append(paragraph)
 
     def handle_data(self, data):
         if self.skip_depth or self.related_depth:
@@ -459,7 +487,12 @@ def save_used(url):
     REELS.mkdir(parents=True, exist_ok=True)
     used = load_used()
     used.add(url)
-    USED_FILE.write_text(json.dumps(sorted(used)[-300:], indent=2), encoding="utf-8")
+    USED_FILE.write_text(
+        json.dumps(sorted(used)[-300:], indent=2),
+        encoding="utf-8",
+    )
+
+
 def fetch_candidates():
     candidates, seen = [], set()
 
@@ -479,14 +512,14 @@ def fetch_candidates():
             for item in root.findall(".//item"):
                 title = clean_text(item.findtext("title"))
                 link = (item.findtext("link") or "").strip()
-                desc = clean_text(item.findtext("description"))
+                description = clean_text(item.findtext("description"))
 
                 if link and link not in seen:
                     seen.add(link)
                     candidates.append({
                         "title": title or "Watch story",
                         "url": link,
-                        "summary": desc[:2000],
+                        "summary": description[:2000],
                     })
 
             if candidates:
@@ -496,10 +529,7 @@ def fetch_candidates():
             log.warning("RSS error: %s", exc)
 
     try:
-        response = SESSION.get(
-            "https://www.hodinkee.com/latest",
-            timeout=25,
-        )
+        response = SESSION.get("https://www.hodinkee.com/latest", timeout=25)
         response.raise_for_status()
 
         parser = ArticleParser(response.url)
@@ -510,22 +540,26 @@ def fetch_candidates():
                 seen.add(link)
                 candidates.append({
                     "title": "Hodinkee watch article",
-                "url": link,
-                "summary": "",
-            })
+                    "url": link,
+                    "summary": "",
+                })
 
     except Exception as exc:
         log.warning("Latest discovery error: %s", exc)
 
     candidates = [
-        c for c in candidates
+        candidate for candidate in candidates
         if not any(
-            term in f"{c.get('title', '')} {c.get('url', '')}".lower()
+            term in (
+                f"{candidate.get('title', '')} "
+                f"{candidate.get('url', '')}"
+            ).lower()
             for term in SKIP_STORY_TERMS
         )
     ]
 
     return candidates[:70]
+
 
 def scrape_article(candidate):
     url = candidate["url"]
@@ -536,8 +570,7 @@ def scrape_article(candidate):
         parser = ArticleParser(response.url)
         parser.feed(response.text)
 
-        body = "\n\n".join(parser.paragraphs)
-        body = body[:MAX_ARTICLE_TEXT]
+        body = "\n\n".join(parser.paragraphs)[:MAX_ARTICLE_TEXT]
 
         return {
             "title": parser.title or candidate.get("title") or "Watch story",
@@ -561,45 +594,28 @@ def scrape_article(candidate):
 # ============================================================
 
 def analyze_entire_article(article):
-    """Gemini reads the article before any scene images are searched."""
-
     if not GEMINI_KEY:
         return {
             "article_summary": article["text"][:1200],
-            "watch_identity": article["title"],
+            "primary_subject": article["title"],
             "brand": "",
             "model": "",
             "reference": "",
             "dial": "",
             "watch_visual_description": article["title"],
+            "other_watches": [],
             "people": [],
             "locations": [],
             "visual_facts": [],
+            "search_terms": [],
         }
 
     prompt = f"""
 You are the research editor and visual researcher for THE CHRONO ARCHIVE.
 
-READ THE ENTIRE ARTICLE BELOW FIRST. Do not create generic watch imagery ideas.
-Analyze all the article's facts and context before deciding what visual material
-would accurately represent its story.
-
-Extract:
-1. A concise but accurate summary.
-2. The exact watch brand.
-3. The exact model.
-4. Reference number, if explicitly stated.
-5. Dial color, bezel, case, bracelet/strap, complications and distinctive details
-   ONLY when the article provides them or they are visually identifiable.
-6. A reliable search identity phrase for this exact watch.
-7. People mentioned, and what the article says they do.
-8. Locations mentioned.
-9. Concrete visual facts from the article.
-10. Important objects or scenes that could actually illustrate this story.
-
-If the article covers multiple watches, list them all and identify the primary watch.
-Do NOT invent reference numbers, specs, colors, history or people.
-If something is not known, return an empty string.
+Read the entire article. Extract only facts supported by the article.
+Do not invent reference numbers, specifications, colors, history or people.
+If multiple watches appear, identify the primary watch and list the others.
 
 Return JSON only:
 {{
@@ -632,6 +648,7 @@ FULL ARTICLE TEXT:
 """
 
     research = gemini_json(prompt, temperature=0.15, timeout=60)
+
     if not research:
         log.warning("Article analysis failed; using conservative defaults.")
         return {
@@ -649,15 +666,21 @@ FULL ARTICLE TEXT:
             "search_terms": [],
         }
 
-    research.setdefault("brand", "")
-    research.setdefault("model", "")
-    research.setdefault("reference", "")
-    research.setdefault("dial", "")
-    research.setdefault("other_watches", [])
-    research.setdefault("people", [])
-    research.setdefault("locations", [])
-    research.setdefault("visual_facts", [])
-    research.setdefault("search_terms", [])
+    for key, default in {
+        "brand": "",
+        "model": "",
+        "reference": "",
+        "dial": "",
+        "primary_subject": article["title"],
+        "article_summary": "",
+        "watch_visual_description": "",
+        "other_watches": [],
+        "people": [],
+        "locations": [],
+        "visual_facts": [],
+        "search_terms": [],
+    }.items():
+        research.setdefault(key, default)
 
     log.info(
         "Article research: brand=%s model=%s ref=%s",
@@ -665,24 +688,17 @@ FULL ARTICLE TEXT:
         research.get("model"),
         research.get("reference"),
     )
-
     return research
 
 
 def generate_script(article, research, topic_query=""):
     if not GEMINI_KEY:
-        return fallback_script(article)
+        return fallback_script(article, research)
 
-    focus = (
-        f"Additional user topic: {topic_query}\n"
-        if topic_query else ""
-    )
+    focus = f"Additional user topic: {topic_query}\n" if topic_query else ""
 
     prompt = f"""
-You are writing a short, factual, conversational horology Instagram Reel.
-
-The article has ALREADY BEEN READ AND ANALYZED.
-Use the full article content and the research below to write a specific story.
+Write a factual, conversational horology Instagram Reel.
 
 {focus}
 
@@ -691,19 +707,16 @@ RULES:
 - 80-105 spoken words total.
 - Scene 1 is a hook, maximum 14 words.
 - Scenes 2-4 progress the story with concrete article details.
-- Scene 5 ends on an interesting fact, insight, or opinion grounded in the story.
+- Scene 5 ends on an interesting fact or insight grounded in the article.
 - Each scene should be 14-24 words, except scene 1 may be shorter.
-- Conversational, natural, energetic without sounding like an advertisement.
-- No invented facts or watch specifications.
-- Avoid: "timeless", "game changer", "testament to", "in the world of watches",
-  "iconic", "elevate", "journey".
-- photo_hint must describe a literal image that would illustrate that scene.
-- image_search must be a specific search query that can locate that image.
-- image_search should include exact brand/model/reference if relevant.
-- Do not make every scene simply a watch face close-up.
-- Match the visual to the narration: use people, factory, historical image,
-  wrist shot, caseback, movement, packaging, vintage advertising, etc. where relevant.
-- view must be front, back, detail, wrist, people, workshop, historical, or environment.
+- No invented facts or specifications.
+- Avoid "timeless", "game changer", "testament to", "iconic", "elevate".
+- photo_hint describes a literal image for that scene.
+- image_search must include exact brand/model/reference when relevant.
+- Match the visual to the narration.
+- Do not make every scene a watch-face close-up.
+- view must be front, back, detail, wrist, people, workshop,
+  historical or environment.
 
 ARTICLE RESEARCH:
 {json.dumps(research, ensure_ascii=False)}
@@ -730,19 +743,21 @@ Return ONLY JSON:
 """
 
     data = gemini_json(prompt, temperature=0.7, timeout=60)
-    if not data or len(data.get("scenes", [])) != 5:
+
+    if not data or not isinstance(data.get("scenes"), list) or len(data["scenes"]) != 5:
         log.warning("AI script failed; using article-grounded fallback.")
         return fallback_script(article, research)
+
+    valid_views = {
+        "front", "back", "detail", "wrist", "people",
+        "workshop", "historical", "environment",
+    }
 
     for scene in data["scenes"]:
         scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice", "")))
         scene["photo_hint"] = clean_text(scene.get("photo_hint", ""))
         scene["image_search"] = clean_text(scene.get("image_search", ""))
 
-        valid_views = {
-            "front", "back", "detail", "wrist", "people",
-            "workshop", "historical", "environment",
-        }
         view = clean_text(scene.get("view", "detail")).lower()
         scene["view"] = view if view in valid_views else "detail"
 
@@ -757,28 +772,25 @@ Return ONLY JSON:
 def fallback_script(article, research=None):
     text = clean_text(article.get("text", ""))
     sentences = [
-        s.strip() for s in re.split(r"(?<=[.!?])\s+", text)
-        if len(s.strip()) > 20
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if len(sentence.strip()) > 20
     ]
 
     scenes = []
-    for i in range(5):
-        line = sentences[i] if i < len(sentences) else article["title"]
+    for index in range(5):
+        line = sentences[index] if index < len(sentences) else article["title"]
         line = limit_scene(line)
-        scenes.append({
+        scene = {
             "voice": line,
-            "view": "detail" if i % 2 else "front",
+            "view": "detail" if index % 2 else "front",
             "photo_hint": article["title"],
-            "image_search": build_scene_query(
-                article,
-                research or {},
-                {
-                    "voice": line,
-                    "photo_hint": article["title"],
-                    "view": "detail",
-                },
-            ),
-        })
+            "image_search": "",
+        }
+        scene["image_search"] = build_scene_query(
+            article, research or {}, scene
+        )
+        scenes.append(scene)
 
     return {
         "title": article["title"][:80],
@@ -792,51 +804,123 @@ def fallback_script(article, research=None):
 # ============================================================
 
 def build_scene_query(article, research, scene):
-    """Build an exact watch + scene query from article research."""
-
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
     reference = clean_text(research.get("reference", ""))
-    visual = clean_text(research.get("watch_visual_description", ""))
     hint = clean_text(scene.get("photo_hint", ""))
     narration = clean_text(scene.get("voice", ""))
     view = clean_text(scene.get("view", "detail"))
+    title = clean_text(article.get("title", ""))
 
-    exact_watch = " ".join(x for x in [brand, model, reference] if x).strip()
-    article_title = clean_text(article.get("title", ""))
+    identity = " ".join(
+        part for part in (brand, model, reference) if part
+    ).strip()
 
-    view_queries = {
+    view_phrases = {
         "front": "front dial face straight on",
         "back": "caseback movement rear view",
-        "detail": "macro detail close up",
-        "wrist": "wrist wearing wrist shot",
-        "people": "watchmaker collector portrait",
+        "detail": "macro dial detail close up",
+        "wrist": "watch wrist shot",
+        "people": "watch collector portrait",
         "workshop": "watchmaking workshop watchmaker bench",
         "historical": "vintage archival photograph",
         "environment": "editorial location photograph",
     }
 
-    view_phrase = view_queries.get(view, "editorial photograph")
+    view_phrase = view_phrases.get(view, "editorial photograph")
 
-    if exact_watch:
-        return " ".join([
-            exact_watch,
-            hint,
-            view_phrase,
-            "photograph",
-        ]).strip()
+    if identity:
+        return " ".join(
+            part for part in (identity, hint, view_phrase, "photograph") if part
+        )
 
-    return " ".join([
-        article_title,
-        hint,
-        view_phrase,
-        narration[:100],
-        "photograph",
-    ]).strip()
+    return " ".join(
+        part for part in (title, hint, view_phrase, narration[:100], "photograph")
+        if part
+    )
 
 
-def ddg_image_search(query, limit=20):
-    """Retrieve image candidates from DuckDuckGo Images."""
+def build_scene_queries(article, research, scene):
+    """Put exact watch identity searches first; keep queries out of metadata."""
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    reference = clean_text(research.get("reference", ""))
+    hint = clean_text(scene.get("photo_hint", ""))
+    requested = clean_text(scene.get("image_search", ""))
+    view = clean_text(scene.get("view", "detail"))
+    title = clean_text(article.get("title", ""))
+
+    identity = " ".join(
+        part for part in (brand, model, reference) if part
+    ).strip()
+
+    queries = []
+
+    # Exact reference searches first, not generic AI searches.
+    if identity:
+        if reference:
+            queries.extend([
+                f'"{reference}" {brand} {model} watch',
+                f'{brand} {reference} Patek Philippe watch photograph',
+                f'{brand} {model} {reference} original watch photograph',
+                f'{brand} {reference} dial close up',
+                f'{brand} {reference} vintage auction watch',
+            ])
+
+        if hint:
+            queries.append(f"{identity} {hint} photograph")
+
+        if view == "front":
+            queries.extend([
+                f"{identity} front dial face",
+                f"{identity} dial photograph",
+            ])
+        elif view == "back":
+            queries.extend([
+                f"{identity} caseback",
+                f"{identity} movement caliber photograph",
+            ])
+        elif view == "detail":
+            queries.extend([
+                f"{identity} dial macro detail",
+                f"{identity} dial complication close up",
+                f"{identity} watch detail photograph",
+            ])
+        elif view == "wrist":
+            queries.append(f"{identity} wrist shot")
+        elif view == "historical":
+            queries.append(f"{identity} vintage archive photograph")
+        elif view == "people":
+            queries.append(f"{identity} collector watch photograph")
+        elif view == "workshop":
+            queries.append(f"{identity} watchmaker workshop")
+
+        # Add the AI-generated query after exact-reference variations.
+        if requested:
+            queries.append(requested)
+
+    else:
+        if requested:
+            queries.append(requested)
+        queries.append(f"{title} {hint} {view} watch photograph")
+
+    for extra in research.get("search_terms", [])[:3]:
+        extra = clean_text(extra)
+        if extra:
+            queries.append(f"{identity or title} {extra} {hint}")
+
+    unique, seen = [], set()
+    for query in queries:
+        query = re.sub(r"\s+", " ", query).strip()
+        if query and query.lower() not in seen:
+            seen.add(query.lower())
+            unique.append(query)
+
+    return unique[:12]
+
+
+def ddg_image_search(query, limit=8):
+    """Retrieve image candidates using genuine image/source metadata."""
     results = []
 
     try:
@@ -847,14 +931,13 @@ def ddg_image_search(query, limit=20):
         )
         page.raise_for_status()
 
-        vqd_match = re.search(r'vqd=["\']?([^"\']+)["\']?', page.text)
-        if not vqd_match:
-            vqd_match = re.search(r"vqd=([^&\"']+)", page.text)
-        if not vqd_match:
-            log.warning("DDG image search token not found for: %s", query)
-            return results
+        match = re.search(r'vqd=["\']?([^"\']+)["\']?', page.text)
+        if not match:
+            match = re.search(r"vqd=([^&\"']+)", page.text)
 
-        vqd = vqd_match.group(1)
+        if not match:
+            log.warning("DDG image token not found: %s", query)
+            return results
 
         response = SESSION.get(
             "https://duckduckgo.com/i.js",
@@ -862,7 +945,7 @@ def ddg_image_search(query, limit=20):
                 "l": "us-en",
                 "o": "json",
                 "q": query,
-                "vqd": vqd,
+                "vqd": match.group(1),
                 "f": ",,,,,",
                 "p": "1",
             },
@@ -870,19 +953,19 @@ def ddg_image_search(query, limit=20):
             timeout=25,
         )
         response.raise_for_status()
-        data = response.json()
 
-        for item in data.get("results", []):
+        for item in response.json().get("results", []):
             image_url = item.get("image") or item.get("url")
             if not image_url or not is_photo_url(image_url):
                 continue
 
+            # IMPORTANT: never put the search query in this metadata.
+            # Doing so makes every result appear to match the watch identity.
             metadata = " ".join([
                 str(item.get("title", "")),
                 str(item.get("alt", "")),
                 str(item.get("source", "")),
                 str(item.get("url", "")),
-                query,
             ])
 
             results.append({
@@ -890,6 +973,7 @@ def ddg_image_search(query, limit=20):
                 "meta": clean_text(metadata).lower(),
                 "is_hero": False,
                 "source": item.get("url", ""),
+                "search_query": query,
             })
 
             if len(results) >= limit:
@@ -901,52 +985,11 @@ def ddg_image_search(query, limit=20):
     return results
 
 
-def build_scene_queries(article, research, scene):
-    """Multiple targeted searches rather than one broad search."""
-    exact = " ".join([
-        clean_text(research.get("brand", "")),
-        clean_text(research.get("model", "")),
-        clean_text(research.get("reference", "")),
-    ]).strip()
-
-    hint = clean_text(scene.get("photo_hint", ""))
-    requested = clean_text(scene.get("image_search", ""))
-    view = clean_text(scene.get("view", "detail"))
-    title = clean_text(article.get("title", ""))
-
-    queries = []
-
-    if requested:
-        queries.append(requested)
-
-    if exact:
-        queries.append(f"{exact} {hint} {view} photograph".strip())
-        queries.append(f"{exact} {view} high resolution")
-    else:
-        queries.append(f"{title} {hint} {view} photograph")
-
-    for extra in research.get("search_terms", [])[:4]:
-        if extra:
-            queries.append(f"{exact or title} {clean_text(extra)} {hint}")
-
-    # Preserve order and deduplicate.
-    unique = []
-    seen = set()
-    for q in queries:
-        q = re.sub(r"\s+", " ", q).strip()
-        if q and q.lower() not in seen:
-            seen.add(q.lower())
-            unique.append(q)
-
-    return unique[:5]
-
-
 def search_scene_images(article, research, scene):
-    """Combine article images with targeted independent web searches."""
+    """Search every targeted query instead of stopping after one broad query."""
     candidates = []
     seen = set()
 
-    # Article images get first inclusion, but are not automatically preferred.
     for item in article.get("images", []):
         url = item.get("url", "")
         if url and url not in seen:
@@ -956,45 +999,69 @@ def search_scene_images(article, research, scene):
                 "meta": clean_text(item.get("meta", "")).lower(),
                 "is_hero": bool(item.get("is_hero")),
                 "source": article.get("url", ""),
+                "search_query": "article image",
             })
 
     queries = build_scene_queries(article, research, scene)
 
-    for query in queries:
-        log.info("IMAGE SEARCH: %s", query)
-        found = ddg_image_search(query, limit=15)
-        for item in found:
+    for index, query in enumerate(queries, 1):
+        log.info("IMAGE SEARCH %d/%d: %s", index, len(queries), query)
+
+        for item in ddg_image_search(query, limit=8):
             url = item.get("url", "")
             if url and url not in seen:
                 seen.add(url)
                 candidates.append(item)
 
-        if len(candidates) >= MAX_IMAGES_PER_SCENE:
-            break
+    candidates.sort(
+        key=lambda item: metadata_score(item, article, research, scene),
+        reverse=True,
+    )
 
-    log.info("Scene search found %d candidates", len(candidates))
+    log.info(
+        "Scene search found %d unique candidates from %d queries",
+        len(candidates), len(queries),
+    )
+
     return candidates[:MAX_IMAGES_PER_SCENE]
 
 
 # ============================================================
-# IMAGE CANDIDATE FILTERING + GEMINI VISUAL JUDGE
+# IMAGE FILTERING + GEMINI VISUAL JUDGE
 # ============================================================
 
 def metadata_score(item, article, research, scene):
+    """Score actual metadata, never the query that produced the result."""
     meta = clean_text(item.get("meta", "")).lower()
     url = item.get("url", "").lower()
+    source = clean_text(item.get("source", "")).lower()
 
-    score = 0
     brand = clean_text(research.get("brand", "")).lower()
     model = clean_text(research.get("model", "")).lower()
-    ref = clean_text(research.get("reference", "")).lower()
+    reference = clean_text(research.get("reference", "")).lower()
     hint = clean_text(scene.get("photo_hint", "")).lower()
 
-    for phrase, pts in [
-        (brand, 20), (model, 35), (ref, 45), (hint, 15),
-    ]:
-        if phrase and phrase in meta:
-            score += pts
+    score = 0
+
+    if reference and reference in meta:
+        score += 100
+    if brand and brand in meta:
+        score += 35
+    if model and model in meta:
+        score += 45
+
+    if reference:
+        normalized_ref = reference.replace("/", "-").replace(" ", "")
+        if normalized_ref and normalized_ref in source.replace("/", "-").replace(" ", ""):
+            score += 60
+
+    hint_words = [
+        word for word in re.findall(r"[a-z0-9]+", hint)
+        if len(word) >= 4
+    ]
+    for word in hint_words[:8]:
+        if word in meta:
+            score += 3
 
     if item.get("is_hero"):
         score += 8
@@ -1002,14 +1069,25 @@ def metadata_score(item, article, research, scene):
     if any(term in meta or term in url for term in BAD_IMAGE_TERMS):
         score -= 100
 
+    # Penalize obviously wrong brands when the requested brand is known.
+    known_brands = (
+        "rolex", "cartier", "omega", "tudor", "seiko", "citizen",
+        "casio", "fossil", "tag heuer", "patek philippe", "audemars piguet",
+        "vacheron constantin", "longines", "iwc", "breitling",
+    )
+
+    for other_brand in known_brands:
+        if other_brand in meta and brand and other_brand != brand:
+            score -= 40
+
     return score
 
 
 def is_usable_photo(image):
-    w, h = image.size
-    if w < 360 or h < 260:
+    width, height = image.size
+    if width < 360 or height < 260:
         return False
-    if w > h * 2.3 and h < 500:
+    if width > height * 2.3 and height < 500:
         return False
     return True
 
@@ -1017,7 +1095,10 @@ def is_usable_photo(image):
 def is_mostly_white_cutout(image):
     small = image.resize((64, 64), Image.Resampling.BILINEAR)
     pixels = list(small.getdata())
-    bright = sum(1 for r, g, b in pixels if r > 242 and g > 242 and b > 242)
+    bright = sum(
+        1 for r, g, b in pixels
+        if r > 242 and g > 242 and b > 242
+    )
     return bright / max(1, len(pixels)) > 0.52
 
 
@@ -1031,77 +1112,119 @@ def make_backdrop(path, seed=0):
     palettes = [(13, 16, 22), (20, 17, 15), (12, 19, 24)]
     image = Image.new("RGB", (WIDTH, HEIGHT), palettes[seed % len(palettes)])
     draw = ImageDraw.Draw(image)
-    draw.rectangle((76, 280, WIDTH - 76, HEIGHT - 280), outline=(49, 54, 64), width=2)
-    draw.line((190, 1510, WIDTH - 190, 1510), fill=(184, 145, 75), width=3)
+    draw.rectangle(
+        (76, 280, WIDTH - 76, HEIGHT - 280),
+        outline=(49, 54, 64),
+        width=2,
+    )
+    draw.line(
+        (190, 1510, WIDTH - 190, 1510),
+        fill=(184, 145, 75),
+        width=3,
+    )
     image.save(path, "JPEG", quality=94)
 
 
 def compose_photo(source, output, variant=0):
-    """Full-screen cinematic crop and editorial background."""
     source = ImageOps.exif_transpose(source).convert("RGB")
 
     if is_mostly_white_cutout(source):
         mx = int(source.width * 0.07)
         my = int(source.height * 0.07)
         if source.width - 2 * mx > 240 and source.height - 2 * my > 240:
-            source = source.crop((mx, my, source.width - mx, source.height - my))
+            source = source.crop((
+                mx, my, source.width - mx, source.height - my
+            ))
 
     aspect = source.width / max(1, source.height)
 
     if aspect <= 0.80:
         canvas = ImageOps.fit(
-            source, (WIDTH, HEIGHT),
+            source,
+            (WIDTH, HEIGHT),
             method=Image.Resampling.LANCZOS,
             centering=(0.5, 0.4),
         )
     else:
-        bg = ImageOps.fit(source, (WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+        bg = ImageOps.fit(
+            source, (WIDTH, HEIGHT), Image.Resampling.LANCZOS
+        )
         bg = bg.filter(ImageFilter.GaussianBlur(40))
-        bg = Image.blend(bg, Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)), 0.70)
+        bg = Image.blend(
+            bg,
+            Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)),
+            0.70,
+        )
 
-        fh = int(min(1500, max(1000, WIDTH / aspect)))
-        fg = ImageOps.fit(source, (WIDTH, fh), method=Image.Resampling.LANCZOS)
+        foreground_height = int(min(1500, max(1000, WIDTH / aspect)))
+        foreground = ImageOps.fit(
+            source,
+            (WIDTH, foreground_height),
+            method=Image.Resampling.LANCZOS,
+        )
 
-        mask = Image.new("L", (WIDTH, fh), 255)
-        md = ImageDraw.Draw(mask)
+        mask = Image.new("L", (WIDTH, foreground_height), 255)
+        mask_draw = ImageDraw.Draw(mask)
         fade = 70
-        for i in range(fade):
-            a = int(255 * i / fade)
-            md.line([(0, i), (WIDTH, i)], fill=a)
-            md.line([(0, fh - 1 - i), (WIDTH, fh - 1 - i)], fill=a)
+
+        for index in range(fade):
+            alpha = int(255 * index / fade)
+            mask_draw.line([(0, index), (WIDTH, index)], fill=alpha)
+            mask_draw.line(
+                [(0, foreground_height - 1 - index),
+                 (WIDTH, foreground_height - 1 - index)],
+                fill=alpha,
+            )
 
         canvas = bg
-        y = max(120, min((HEIGHT - fh) // 2 - 120, HEIGHT - fh - 420))
-        canvas.paste(fg, (0, y), mask)
+        y = max(
+            120,
+            min(
+                (HEIGHT - foreground_height) // 2 - 120,
+                HEIGHT - foreground_height - 420,
+            ),
+        )
+        canvas.paste(foreground, (0, y), mask)
 
-    # Caption shadow.
-    gh = 820
-    grad = Image.new("L", (WIDTH, gh))
-    gd = ImageDraw.Draw(grad)
-    for yy in range(gh):
-        gd.line([(0, yy), (WIDTH, yy)], fill=int(205 * (yy / gh) ** 1.6))
+    gradient_height = 820
+    gradient = Image.new("L", (WIDTH, gradient_height))
+    gradient_draw = ImageDraw.Draw(gradient)
+
+    for y in range(gradient_height):
+        gradient_draw.line(
+            [(0, y), (WIDTH, y)],
+            fill=int(205 * (y / gradient_height) ** 1.6),
+        )
+
     canvas.paste(
-        Image.new("RGB", (WIDTH, gh), (6, 8, 12)),
-        (0, HEIGHT - gh), grad,
+        Image.new("RGB", (WIDTH, gradient_height), (6, 8, 12)),
+        (0, HEIGHT - gradient_height),
+        gradient,
     )
 
-    th = 340
-    top_grad = Image.new("L", (WIDTH, th))
-    td = ImageDraw.Draw(top_grad)
-    for yy in range(th):
-        td.line([(0, yy), (WIDTH, yy)], fill=int(150 * (1 - yy / th) ** 1.5))
+    top_height = 340
+    top_gradient = Image.new("L", (WIDTH, top_height))
+    top_draw = ImageDraw.Draw(top_gradient)
+
+    for y in range(top_height):
+        top_draw.line(
+            [(0, y), (WIDTH, y)],
+            fill=int(150 * (1 - y / top_height) ** 1.5),
+        )
+
     canvas.paste(
-        Image.new("RGB", (WIDTH, th), (6, 8, 12)),
-        (0, 0), top_grad,
+        Image.new("RGB", (WIDTH, top_height), (6, 8, 12)),
+        (0, 0),
+        top_gradient,
     )
 
     canvas.save(output, "JPEG", quality=95)
 
 
 def judge_image_with_gemini(image_path, article, research, scene):
-    """Gemini evaluates the actual downloaded image against the full story."""
-    if not GEMINI_KEY:
-        return {"score": 50, "reason": "No Gemini key; image verification disabled."}
+    """Judge the actual image against the article and the exact scene."""
+    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+        return {"score": 0, "reason": "Gemini visual verification unavailable."}
 
     try:
         image = load_image_bytes(Path(image_path).read_bytes())
@@ -1110,16 +1233,14 @@ def judge_image_with_gemini(image_path, article, research, scene):
         prompt = f"""
 You are a STRICT image editor for THE CHRONO ARCHIVE.
 
-You have the COMPLETE ARTICLE CONTEXT and the specific scene this image is meant
-to illustrate. Judge the actual image, not its filename or search metadata.
+Judge the actual uploaded image. Do not trust its filename, search query,
+metadata or assumed identity.
 
-ARTICLE TITLE:
+ARTICLE:
 {article['title']}
-
-ARTICLE URL:
 {article['url']}
 
-FULL ARTICLE SUMMARY:
+ARTICLE SUMMARY:
 {research.get('article_summary', '')}
 
 EXACT WATCH IDENTITY:
@@ -1141,35 +1262,25 @@ SCENE VISUAL HINT:
 SCENE VIEW:
 {scene.get('view', '')}
 
-SEARCH QUERY USED:
-{scene.get('image_search', '')}
+Score from 0 to 100.
 
-Score the candidate from 0 to 100.
-
-100 = ideal image: exactly the correct watch/subject and excellent match to
-the particular scene, angle, visual detail and narration.
-
-90 = excellent, correct subject, strongly relevant.
-
-75 = clearly relevant and usable, with minor mismatches.
-
+100 = exact watch and ideal scene match.
+90 = correct subject and excellent scene match.
+75 = clearly correct and usable.
 50 = relevant topic but weak visual match.
-
-30 = watch image, but generic or uncertain subject.
-
-0 = unrelated, incorrect watch, wrong subject, misleading, unusable.
+30 = generic watch image with uncertain identity.
+0 = unrelated or incorrect.
 
 STRICT PENALTIES:
-- If the watch identity is clearly wrong: maximum score 15.
-- If a different brand/model is shown: maximum 10.
-- If it shows a generic watch with no evidence it is the article's watch: maximum 40.
-- If the image is unrelated to the narration: maximum 25.
-- If the scene requests a person/workshop/history but the image is a watch cutout: maximum 35.
-- If blurry, tiny, badly cropped, graphic, watermarked or low quality: maximum 35.
-- Never assume a watch is the correct model just because it looks similar.
-- Be conservative if you cannot identify the watch.
-- Don't reject an image solely because the requested angle differs slightly if it is
-  clearly the same exact watch and visually useful.
+- Clearly wrong watch identity: maximum 15.
+- Different brand/model: maximum 10.
+- Generic watch without evidence it is the article's watch: maximum 40.
+- Unrelated narration or scene: maximum 25.
+- Requested person/workshop/history but image is a watch cutout: maximum 35.
+- Blurry, tiny, badly cropped, graphic or watermarked: maximum 35.
+- Never assume a similar-looking watch is the exact model.
+- Be conservative when uncertain.
+- Do not reject a clearly correct watch only because its angle differs slightly.
 
 Return JSON only:
 {{
@@ -1181,13 +1292,18 @@ Return JSON only:
 }}
 """
 
-        verdict = gemini_json(prompt, temperature=0.1, timeout=40, images=[image])
+        verdict = gemini_json(
+            prompt,
+            temperature=0.1,
+            timeout=40,
+            images=[image],
+        )
+
         if not verdict:
             return {"score": 0, "reason": "Gemini visual check failed."}
 
         score = max(0, min(100, int(verdict.get("score", 0))))
 
-        # Fail-closed caps.
         if not verdict.get("correct_subject"):
             score = min(score, 15)
         if not verdict.get("scene_match"):
@@ -1196,11 +1312,13 @@ Return JSON only:
             score = min(score, 35)
 
         verdict["score"] = score
+
         log.info(
             "VISION SCORE: %d | %s",
             score,
             verdict.get("reason", ""),
         )
+
         return verdict
 
     except Exception as exc:
@@ -1209,7 +1327,7 @@ Return JSON only:
 
 
 # ============================================================
-# IMAGE PICKER — ARTICLE FIRST, WEB SEARCH, AI JUDGE
+# IMAGE PICKER
 # ============================================================
 
 def download_scene_image(
@@ -1221,16 +1339,8 @@ def download_scene_image(
     verified_cache,
     seed,
 ):
-    """
-    Scene image selection:
-    - Analyze complete article first (done before this function).
-    - Search article images and web images.
-    - Download many candidates.
-    - Ask Gemini to score every image.
-    - Pick highest-scoring relevant image.
-    """
-
     candidates = search_scene_images(article, research, scene)
+
     candidates.sort(
         key=lambda item: metadata_score(item, article, research, scene),
         reverse=True,
@@ -1240,15 +1350,20 @@ def download_scene_image(
     best_score = -1
     best_reason = ""
 
-    # Up to 25 candidate images get downloaded and judged per scene.
-    max_judged = min(25, len(candidates))
+    max_judged = min(MAX_JUDGED_PER_SCENE, len(candidates))
 
-    for idx, item in enumerate(candidates[:max_judged], 1):
+    for index, item in enumerate(candidates[:max_judged], 1):
         url = item.get("url", "")
         if not url or not is_photo_url(url):
             continue
 
-        if verified_cache.get(url, {}).get("score", 0) < 0:
+        # Skip images already checked and rejected.
+        cached = verified_cache.get(url)
+        if cached and cached.get("score", 0) < VISION_MIN_SCORE:
+            log.info(
+                "Skipping previously rejected image: %s",
+                url[:160],
+            )
             continue
 
         try:
@@ -1257,13 +1372,17 @@ def download_scene_image(
                 continue
 
             raw = response.content
-            src = load_image_bytes(raw)
-            if not is_usable_photo(src):
+            source_image = load_image_bytes(raw)
+
+            if not is_usable_photo(source_image):
                 continue
 
-            # Save a candidate preview to be judged by Gemini.
-            candidate_path = output.with_name(f"candidate_{seed}_{idx}.jpg")
-            src.convert("RGB").save(candidate_path, "JPEG", quality=92)
+            candidate_path = output.with_name(
+                f"candidate_{seed}_{index}.jpg"
+            )
+            source_image.convert("RGB").save(
+                candidate_path, "JPEG", quality=92
+            )
 
             verdict = judge_image_with_gemini(
                 candidate_path, article, research, scene
@@ -1280,7 +1399,7 @@ def download_scene_image(
 
             log.info(
                 "CANDIDATE %d/%d: score=%d %s",
-                idx, max_judged, score, reason,
+                index, max_judged, score, reason,
             )
 
             if url in used_urls:
@@ -1291,66 +1410,85 @@ def download_scene_image(
                 best = (url, raw)
                 best_reason = reason
 
-            # A nearly perfect candidate is enough.
             if best_score >= 96:
+                break
+
+            # If Gemini quota is exhausted, don't keep downloading images
+            # that cannot be verified.
+            if GEMINI_DISABLED_FOR_RUN:
+                log.error(
+                    "Gemini unavailable; stopping image verification."
+                )
                 break
 
         except Exception as exc:
             log.warning("Candidate download/judge failed: %s", exc)
-            continue
 
     if best and best_score >= VISION_MIN_SCORE:
         url, raw = best
-        src = load_image_bytes(raw)
-        compose_photo(src, output, variant=seed % 5)
+        compose_photo(load_image_bytes(raw), output, variant=seed % 5)
         used_urls.add(url)
+
         log.info(
-            "SELECTED IMAGE score=%d (%s)",
+            "SELECTED VERIFIED IMAGE score=%d (%s)",
             best_score, best_reason,
         )
         return url
 
     log.warning(
-        "No candidate passed visual verification (best=%d). Searching fallback article images.",
+        "No candidate passed visual verification (best=%d).",
         best_score,
     )
 
-    # Relaxed fallback: still must be judged as the correct subject.
-    article_candidates = article.get("images", [])
-    article_candidates.sort(
-        key=lambda item: metadata_score(item, article, research, scene),
-        reverse=True,
+    # Article images are also judged. They are never accepted automatically.
+    if not GEMINI_DISABLED_FOR_RUN:
+        article_candidates = sorted(
+            article.get("images", []),
+            key=lambda item: metadata_score(
+                item, article, research, scene
+            ),
+            reverse=True,
+        )
+
+        for index, item in enumerate(article_candidates[:12], 1):
+            url = item.get("url", "")
+            if not url or not is_photo_url(url):
+                continue
+
+            try:
+                response = SESSION.get(url, timeout=20)
+                if not response.ok or len(response.content) < 12000:
+                    continue
+
+                source_image = load_image_bytes(response.content)
+                if not is_usable_photo(source_image):
+                    continue
+
+                temp = output.with_name(f"fallback_{seed}_{index}.jpg")
+                source_image.convert("RGB").save(
+                    temp, "JPEG", quality=90
+                )
+
+                verdict = judge_image_with_gemini(
+                    temp, article, research, scene
+                )
+                temp.unlink(missing_ok=True)
+
+                if verdict.get("score", 0) >= VISION_MIN_SCORE:
+                    compose_photo(source_image, output, variant=seed % 5)
+                    used_urls.add(url)
+                    log.info(
+                        "Selected verified article fallback image: %s",
+                        url,
+                    )
+                    return url
+
+            except Exception as exc:
+                log.warning("Fallback image failed: %s", exc)
+
+    log.error(
+        "No verified image found for scene. Using designed backdrop."
     )
-
-    for item in article_candidates[:12]:
-        url = item.get("url", "")
-        if not url or not is_photo_url(url):
-            continue
-
-        try:
-            response = SESSION.get(url, timeout=20)
-            if not response.ok or len(response.content) < 12000:
-                continue
-
-            src = load_image_bytes(response.content)
-            if not is_usable_photo(src):
-                continue
-
-            temp = output.with_name(f"fallback_{seed}.jpg")
-            src.convert("RGB").save(temp, "JPEG", quality=90)
-            verdict = judge_image_with_gemini(temp, article, research, scene)
-            temp.unlink(missing_ok=True)
-
-            if verdict.get("score", 0) >= 60:
-                compose_photo(src, output, variant=seed % 5)
-                used_urls.add(url)
-                log.info("Selected article fallback image: %s", url)
-                return url
-
-        except Exception as exc:
-            log.warning("Fallback image failed: %s", exc)
-
-    log.error("No usable image found for scene. Using designed backdrop.")
     make_backdrop(output, seed)
     return ""
 
@@ -1371,30 +1509,38 @@ def tts_mp3(text, output):
     for voice in voices:
         for attempt in range(2):
             try:
-                cmd = [
+                command = [
                     "edge-tts",
                     "--voice", voice,
                     "--text", spoken,
                     "--write-media", str(output),
                 ]
-                if TTS_RATE:
-                    cmd.append(f"--rate={TTS_RATE}")
-                if TTS_PITCH:
-                    cmd.append(f"--pitch={TTS_PITCH}")
 
-                run(cmd, timeout=90)
+                if TTS_RATE:
+                    command.append(f"--rate={TTS_RATE}")
+                if TTS_PITCH:
+                    command.append(f"--pitch={TTS_PITCH}")
+
+                run(command, timeout=90)
+
                 if output.exists() and output.stat().st_size > 1000:
                     return
 
             except Exception as exc:
-                log.warning("TTS %s attempt %d: %s", voice, attempt + 1, exc)
+                log.warning(
+                    "TTS %s attempt %d: %s",
+                    voice, attempt + 1, exc,
+                )
                 time.sleep(2)
 
     log.error("TTS failed; creating silent audio fallback.")
+
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i",
-        "anullsrc=r=44100:cl=stereo", "-t", "6",
-        "-c:a", "libmp3lame", "-b:a", "128k", str(output),
+        "anullsrc=r=44100:cl=stereo",
+        "-t", "6",
+        "-c:a", "libmp3lame", "-b:a", "128k",
+        str(output),
     ], timeout=30)
 
 
@@ -1406,12 +1552,15 @@ def audio_duration(mp3):
         text=True,
         timeout=30,
     )
+
     match = re.search(
         r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)",
         result.stderr,
     )
+
     if not match:
         return 8.0
+
     return max(
         2.0,
         int(match.group(1)) * 3600
@@ -1423,13 +1572,15 @@ def audio_duration(mp3):
 def pick_local_music_track():
     if not MUSIC_DIR.exists():
         return None
+
     tracks = [
-        p for p in MUSIC_DIR.iterdir()
-        if p.is_file()
-        and p.suffix.lower() in {
+        path for path in MUSIC_DIR.iterdir()
+        if path.is_file()
+        and path.suffix.lower() in {
             ".mp3", ".wav", ".m4a", ".ogg", ".flac",
         }
     ]
+
     return random.choice(tracks) if tracks else None
 
 
@@ -1437,52 +1588,61 @@ def pick_local_music_track():
 # SUBTITLES
 # ============================================================
 
-def ass_time(sec):
-    sec = max(0.0, float(sec))
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    cs = int((sec - int(sec)) * 100)
-    return f"{h}:{m:02}:{s:02}.{cs:02}"
+def ass_time(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    whole_seconds = int(seconds % 60)
+    centiseconds = int((seconds - int(seconds)) * 100)
+
+    return (
+        f"{hours}:{minutes:02}:{whole_seconds:02}."
+        f"{centiseconds:02}"
+    )
 
 
 def caption_chunks(text, max_words=4):
     chunks, current = [], []
+
     for word in text.split():
         current.append(word)
         if len(current) >= max_words or re.search(r"[.,!?;:]$", word):
             chunks.append(" ".join(current))
             current = []
+
     if current:
         chunks.append(" ".join(current))
+
     return chunks or [text]
 
 
-def write_ass(text, dur, out_ass):
+def write_ass(text, duration, output):
     chunks = caption_chunks(text, max_words=4)
     total_words = max(1, len(text.split()))
     events = []
+    position = 0
 
-    pos = 0
     for chunk in chunks:
         count = len(chunk.split())
-        t0 = dur * pos / total_words
-        t1 = dur * (pos + count) / total_words
-        pos += count
+        start = duration * position / total_words
+        end = duration * (position + count) / total_words
+        position += count
 
         safe = (
             chunk.replace("\\", "\\\\")
             .replace("{", "\\{")
             .replace("}", "\\}")
         )
+
         events.append(
-            f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,"
-            f"{{\\fad(50,50)\\fscx95\\fscy95\\t(0,120,\\fscx100\\fscy100)}}{safe}"
+            f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,"
+            f"0,0,0,,{{\\fad(50,50)\\fscx95\\fscy95"
+            f"\\t(0,120,\\fscx100\\fscy100)}}{safe}"
         )
 
     events.append(
-        f"Dialogue: 0,{ass_time(0)},{ass_time(dur)},Brand,,0,0,0,,"
-        "THE CHRONO ARCHIVE"
+        f"Dialogue: 0,{ass_time(0)},{ass_time(duration)},Brand,,"
+        "0,0,0,,THE CHRONO ARCHIVE"
     )
 
     header = (
@@ -1494,17 +1654,21 @@ def write_ass(text, dur, out_ass):
         "\n[V4+ Styles]\n"
         "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
         "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,"
-        "ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,"
-        "MarginR,MarginV,Encoding\n"
+        "ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
+        "MarginL,MarginR,MarginV,Encoding\n"
         "Style: Caption,DejaVu Sans,66,&H00FFFFFF,&H0000FFFF,&H00101010,"
         "&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
         "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,"
         "&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
         "\n[Events]\n"
-        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,"
+        "Effect,Text\n"
     )
 
-    out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    output.write_text(
+        header + "\n".join(events) + "\n",
+        encoding="utf-8",
+    )
 
 
 # ============================================================
@@ -1512,41 +1676,50 @@ def write_ass(text, dur, out_ass):
 # ============================================================
 
 def render_scene_clip(
-    jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_track=None
+    jpg_path, mp3_path, ass_path, duration, output,
+    index, music_track=None,
 ):
-    total_frames = max(1, int(round(dur * FPS)))
-    denom = max(1, total_frames - 1)
+    total_frames = max(1, int(round(duration * FPS)))
+    denominator = max(1, total_frames - 1)
 
-    if idx % 2:
-        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
-        x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
+    if index % 2:
+        zoom_expression = f"1.0+0.045*(1-cos(PI*on/{denominator}))/2"
+        x_expression = (
+            f"(iw-iw/zoom)*(0.40+0.20*on/{denominator})"
+        )
     else:
-        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
-        x_expr = "(iw-iw/zoom)/2"
+        zoom_expression = f"1.045-0.045*(1-cos(PI*on/{denominator}))/2"
+        x_expression = "(iw-iw/zoom)/2"
 
-    y_expr = "(ih-ih/zoom)/2"
+    y_expression = "(ih-ih/zoom)/2"
 
-    vf = (
-        f"scale=4320:-2:flags=lanczos,"
-        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+    video_filter = (
+        "scale=4320:-2:flags=lanczos,"
+        f"zoompan=z='{zoom_expression}':"
+        f"x='{x_expression}':y='{y_expression}':"
         f"d={total_frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-        f"subtitles={ass_path.as_posix()},format=yuv420p,setsar=1"
+        f"subtitles={ass_path.as_posix()},"
+        "format=yuv420p,setsar=1"
     )
 
-    fade_out_start = max(0.0, dur - 0.9)
+    fade_out_start = max(0.0, duration - 0.9)
     gain = max(0.02, min(0.65, MUSIC_GAIN))
 
-    inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
+    inputs = [
+        "-loop", "1", "-i", str(jpg_path),
+        "-i", str(mp3_path),
+    ]
 
     if music_track:
         inputs.extend(["-stream_loop", "-1", "-i", str(music_track)])
+
         audio_filter = (
-            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            f"channel_layouts=stereo,volume=1.08[voice];"
+            "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
+            "channel_layouts=stereo,volume=1.08[voice];"
             f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            f"channel_layouts=stereo,atrim=0:{dur:.3f},"
+            f"channel_layouts=stereo,atrim=0:{duration:.3f},"
             f"asetpts=PTS-STARTPTS,volume={gain:.3f},"
-            f"afade=t=in:st=0:d=0.7,"
+            "afade=t=in:st=0:d=0.7,"
             f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
             f"[voice][music]amix=inputs=2:duration=first:normalize=0,"
             f"{LOUDNORM}[aout]"
@@ -1558,12 +1731,13 @@ def render_scene_clip(
             "0.020*sin(2*PI*246.94*t)+"
             "0.012*sin(2*PI*329.63*t)"
         )
+
         audio_filter = (
-            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            f"channel_layouts=stereo,volume=1.08[voice];"
-            f"aevalsrc='{chord}':s=44100:c=stereo:d={dur:.3f},"
+            "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
+            "channel_layouts=stereo,volume=1.08[voice];"
+            f"aevalsrc='{chord}':s=44100:c=stereo:d={duration:.3f},"
             f"lowpass=f=480,volume={gain},"
-            f"afade=t=in:st=0:d=0.7,"
+            "afade=t=in:st=0:d=0.7,"
             f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
             f"[voice][music]amix=inputs=2:duration=first:normalize=0,"
             f"{LOUDNORM}[aout]"
@@ -1572,18 +1746,18 @@ def render_scene_clip(
     run([
         "ffmpeg", "-y",
         *inputs,
-        "-filter_complex", f"{vf}[vout];{audio_filter}",
+        "-filter_complex", f"{video_filter}[vout];{audio_filter}",
         "-map", "[vout]",
         "-map", "[aout]",
-        "-t", f"{dur:.3f}",
+        "-t", f"{duration:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-shortest", str(out_mp4),
+        "-shortest", str(output),
     ], timeout=300)
 
 
-def concat_clips_with_xfade(clips, durations, out_mp4):
+def concat_clips_with_xfade(clips, durations, output):
     if not clips:
         raise RuntimeError("No scene clips to concatenate.")
 
@@ -1594,51 +1768,62 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            "-movflags", "+faststart", str(out_mp4),
+            "-movflags", "+faststart", str(output),
         ], timeout=240)
         return
 
     transitions = ["fade", "wipeleft", "smoothleft", "fade"]
     inputs = []
+
     for clip in clips:
         inputs.extend(["-i", str(clip)])
 
     parts = []
-    v_prev = "[0:v]"
-    a_prev = "[0:a]"
+    previous_video = "[0:v]"
+    previous_audio = "[0:a]"
     elapsed = durations[0]
 
-    for i in range(1, len(clips)):
-        d = min(XFADE_SEC, durations[i - 1] * 0.2, durations[i] * 0.2)
-        offset = max(0.0, elapsed - d)
-        v_next = f"[v{i}]"
-        a_next = f"[a{i}]"
-        transition = transitions[(i - 1) % len(transitions)]
-
-        parts.append(
-            f"{v_prev}[{i}:v]xfade=transition={transition}:"
-            f"duration={d:.3f}:offset={offset:.3f},format=yuv420p{v_next}"
-        )
-        parts.append(
-            f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_next}"
+    for index in range(1, len(clips)):
+        transition_duration = min(
+            XFADE_SEC,
+            durations[index - 1] * 0.2,
+            durations[index] * 0.2,
         )
 
-        v_prev = v_next
-        a_prev = a_next
-        elapsed = offset + durations[i]
+        offset = max(0.0, elapsed - transition_duration)
+        next_video = f"[v{index}]"
+        next_audio = f"[a{index}]"
+        transition = transitions[(index - 1) % len(transitions)]
 
-    parts.append(f"{a_prev}{LOUDNORM}[aout]")
+        parts.append(
+            f"{previous_video}[{index}:v]"
+            f"xfade=transition={transition}:"
+            f"duration={transition_duration:.3f}:"
+            f"offset={offset:.3f},format=yuv420p{next_video}"
+        )
+
+        parts.append(
+            f"{previous_audio}[{index}:a]"
+            f"acrossfade=d={transition_duration:.3f}:"
+            f"c1=tri:c2=tri{next_audio}"
+        )
+
+        previous_video = next_video
+        previous_audio = next_audio
+        elapsed = offset + durations[index]
+
+    parts.append(f"{previous_audio}{LOUDNORM}[aout]")
 
     run([
         "ffmpeg", "-y",
         *inputs,
         "-filter_complex", ";".join(parts),
-        "-map", v_prev,
+        "-map", previous_video,
         "-map", "[aout]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-movflags", "+faststart", str(out_mp4),
+        "-movflags", "+faststart", str(output),
     ], timeout=360)
 
 
@@ -1659,7 +1844,10 @@ def upload_release_asset(file_path):
         "--repo", REPO, "--clobber",
     ], timeout=120)
 
-    return f"https://github.com/{REPO}/releases/download/latest-reel/{path.name}"
+    return (
+        f"https://github.com/{REPO}/releases/download/"
+        f"latest-reel/{path.name}"
+    )
 
 
 # ============================================================
@@ -1682,9 +1870,11 @@ def publish_reel_to_instagram(video_url, caption):
         },
         timeout=40,
     )
+
     if not create.ok:
         raise RuntimeError(
-            f"Instagram Reel container failed: {create.status_code} {create.text}"
+            f"Instagram Reel container failed: "
+            f"{create.status_code} {create.text}"
         )
 
     creation_id = create.json().get("id")
@@ -1693,27 +1883,38 @@ def publish_reel_to_instagram(video_url, caption):
 
     for _ in range(36):
         time.sleep(10)
+
         status = SESSION.get(
             f"{GRAPH_API_BASE}/{creation_id}",
-            params={"fields": "status_code", "access_token": IG_TOKEN},
+            params={
+                "fields": "status_code",
+                "access_token": IG_TOKEN,
+            },
             timeout=25,
         )
         status.raise_for_status()
+
         code = status.json().get("status_code")
 
         if code == "FINISHED":
             break
         if code == "ERROR":
-            raise RuntimeError(f"Instagram Reel processing error: {status.text}")
+            raise RuntimeError(
+                f"Instagram Reel processing error: {status.text}"
+            )
     else:
         raise RuntimeError("Instagram Reel processing timed out.")
 
     publish = SESSION.post(
         f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
-        data={"creation_id": creation_id, "access_token": IG_TOKEN},
+        data={
+            "creation_id": creation_id,
+            "access_token": IG_TOKEN,
+        },
         timeout=40,
     )
     publish.raise_for_status()
+
     log.info("PUBLISHED REEL: %s", publish.json())
 
 
@@ -1726,11 +1927,16 @@ def check_instagram_token():
     try:
         response = SESSION.get(
             f"{GRAPH_API_BASE}/{IG_USER_ID}",
-            params={"fields": "id", "access_token": IG_TOKEN},
+            params={
+                "fields": "id",
+                "access_token": IG_TOKEN,
+            },
             timeout=20,
         )
+
         if response.ok:
             return True
+
         message = response.text[:500]
 
     except Exception as exc:
@@ -1748,10 +1954,14 @@ def check_instagram_token():
 
 def choose_article(candidates, picked_urls, topic_query=""):
     used = load_used()
-    q = clean_text(topic_query).lower()
+    query = clean_text(topic_query).lower()
 
-    if q.startswith("http://") or q.startswith("https://"):
-        return {"title": "Selected article", "url": q, "summary": ""}
+    if query.startswith(("http://", "https://")):
+        return {
+            "title": "Selected article",
+            "url": query,
+            "summary": "",
+        }
 
     def score(candidate):
         blob = " ".join([
@@ -1760,33 +1970,42 @@ def choose_article(candidates, picked_urls, topic_query=""):
             candidate.get("url", ""),
         ]).lower()
 
-        s = 0
-        if q and q in blob:
-            s += 100
-        for term in re.findall(r"[a-z0-9]{2,}", q):
+        value = 0
+
+        if query and query in blob:
+            value += 100
+
+        for term in re.findall(r"[a-z0-9]{2,}", query):
             if term in blob:
-                s += 10
+                value += 10
 
         if candidate.get("url") in picked_urls:
-            s -= 10000
-        if candidate.get("url") in used:
-            s -= 30
+            value -= 10000
 
-        return s
+        if candidate.get("url") in used:
+            value -= 30
+
+        return value
 
     ranked = sorted(candidates, key=score, reverse=True)
 
-    if q:
+    if query:
         for candidate in ranked:
-            if candidate.get("url") not in picked_urls and score(candidate) > 0:
+            if (
+                candidate.get("url") not in picked_urls
+                and score(candidate) > 0
+            ):
                 return candidate
 
     fresh = [
-        c for c in ranked
-        if c.get("url") not in used and c.get("url") not in picked_urls
+        candidate for candidate in ranked
+        if candidate.get("url") not in used
+        and candidate.get("url") not in picked_urls
     ]
+
     available = fresh or [
-        c for c in ranked if c.get("url") not in picked_urls
+        candidate for candidate in ranked
+        if candidate.get("url") not in picked_urls
     ] or ranked
 
     if not available:
@@ -1799,17 +2018,13 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     candidate = choose_article(candidates, picked_urls, TOPIC_QUERY)
 
     article = scrape_article(candidate)
+
     if article.get("url"):
         picked_urls.add(article["url"])
         save_used(article["url"])
 
     if len(article.get("text", "")) < 200:
         log.warning("Article is short; proceeding with available content.")
-
-    # --------------------------------------------------------
-    # CRITICAL ORDER:
-    # READ FULL ARTICLE -> ANALYZE -> WRITE SCRIPT -> SEARCH IMAGES
-    # --------------------------------------------------------
 
     log.info("=" * 70)
     log.info("READING AND ANALYZING FULL ARTICLE")
@@ -1827,15 +2042,26 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
     log.info("ARTICLE ANALYSIS COMPLETE")
     log.info("SUBJECT: %s", research.get("primary_subject"))
-    log.info("WATCH: %s %s %s", research.get("brand"), research.get("model"), research.get("reference"))
+    log.info(
+        "WATCH: %s %s %s",
+        research.get("brand"),
+        research.get("model"),
+        research.get("reference"),
+    )
 
-    # The scriptwriter receives article text AND the full research result.
-    script = generate_script(article, research, topic_query=TOPIC_QUERY)
+    script = generate_script(
+        article,
+        research,
+        topic_query=TOPIC_QUERY,
+    )
 
     music_track = pick_local_music_track()
 
     run_id = hashlib.sha256(
-        f"{datetime.now(timezone.utc).isoformat()}-{batch_idx}-{article['url']}".encode()
+        (
+            f"{datetime.now(timezone.utc).isoformat()}-"
+            f"{batch_idx}-{article['url']}"
+        ).encode()
     ).hexdigest()[:10]
 
     scene_dir = WORK / run_id
@@ -1844,11 +2070,10 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     used_urls = set()
     verified_cache = {}
     scene_mp4s = []
-    scene_durs = []
+    scene_durations = []
 
-    for idx, scene in enumerate(script["scenes"][:5], 1):
+    for index, scene in enumerate(script["scenes"][:5], 1):
         voice = str(scene.get("voice") or "").strip()
-        view = clean_text(scene.get("view", "detail"))
         hint = clean_text(scene.get("photo_hint", ""))
         search_query = clean_text(scene.get("image_search", ""))
 
@@ -1856,22 +2081,20 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             voice = article["title"]
 
         log.info("=" * 60)
-        log.info("SCENE %d/5", idx)
+        log.info("SCENE %d/5", index)
         log.info("VOICE: %s", voice)
         log.info("VISUAL: %s", hint)
         log.info("SEARCH: %s", search_query)
         log.info("=" * 60)
 
-        mp3 = scene_dir / f"scene_{idx}.mp3"
-        jpg = scene_dir / f"scene_{idx}.jpg"
-        ass = scene_dir / f"scene_{idx}.ass"
-        mp4 = scene_dir / f"scene_{idx}.mp4"
+        mp3 = scene_dir / f"scene_{index}.mp3"
+        jpg = scene_dir / f"scene_{index}.jpg"
+        ass = scene_dir / f"scene_{index}.ass"
+        mp4 = scene_dir / f"scene_{index}.mp4"
 
-        # Generate voice first so scene duration is known.
         tts_mp3(voice, mp3)
-        dur = audio_duration(mp3)
+        duration = audio_duration(mp3)
 
-        # Independently search and judge images for this scene.
         download_scene_image(
             article,
             research,
@@ -1879,24 +2102,37 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             jpg,
             used_urls,
             verified_cache,
-            seed=idx + batch_idx,
+            seed=index + batch_idx,
         )
 
-        write_ass(voice, dur, ass)
+        write_ass(voice, duration, ass)
+
         render_scene_clip(
-            jpg, mp3, ass, dur, mp4, idx, music_track=music_track
+            jpg,
+            mp3,
+            ass,
+            duration,
+            mp4,
+            index,
+            music_track=music_track,
         )
 
         scene_mp4s.append(mp4)
-        scene_durs.append(dur)
+        scene_durations.append(duration)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     filename = f"{stamp}-b{batch_idx + 1}-chrono-reel.mp4"
     final_mp4 = REELS / filename
 
-    concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
+    concat_clips_with_xfade(
+        scene_mp4s,
+        scene_durations,
+        final_mp4,
+    )
 
-    caption = str(script.get("caption") or article["title"]).strip()
+    caption = str(
+        script.get("caption") or article["title"]
+    ).strip()
 
     metadata = {
         "mode": "reel",
@@ -1911,12 +2147,12 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
         "caption": caption,
         "scene_images": [
             {
-                "scene": i + 1,
-                "voice": script["scenes"][i].get("voice"),
-                "hint": script["scenes"][i].get("photo_hint"),
-                "image_search": script["scenes"][i].get("image_search"),
+                "scene": index + 1,
+                "voice": script["scenes"][index].get("voice"),
+                "hint": script["scenes"][index].get("photo_hint"),
+                "image_search": script["scenes"][index].get("image_search"),
             }
-            for i in range(len(script["scenes"]))
+            for index in range(len(script["scenes"]))
         ],
     }
 
@@ -1928,11 +2164,19 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
     if PUBLISH and IG_USER_ID and IG_TOKEN:
         hosted_url = upload_release_asset(final_mp4)
+
         if not hosted_url and PUBLIC_REEL_BASE_URL:
             hosted_url = f"{PUBLIC_REEL_BASE_URL}/{filename}"
+
         publish_reel_to_instagram(hosted_url, caption)
 
-    log.info("FINISHED REEL %d/%d: %s", batch_idx + 1, total_reels, final_mp4)
+    log.info(
+        "FINISHED REEL %d/%d: %s",
+        batch_idx + 1,
+        total_reels,
+        final_mp4,
+    )
+
     return final_mp4
 
 
@@ -1945,34 +2189,41 @@ def main():
     REELS.mkdir(parents=True, exist_ok=True)
 
     if not GEMINI_KEY:
-        log.warning("GEMINI_KEY missing: article analysis and visual judging unavailable.")
+        log.warning(
+            "GEMINI_KEY missing: article analysis and visual judging unavailable."
+        )
 
-    token_ok = check_instagram_token()
+    check_instagram_token()
 
     candidates = fetch_candidates()
+
     if not candidates:
         raise RuntimeError("No Hodinkee articles discovered.")
 
     picked_urls = set()
 
-    for i in range(REEL_COUNT):
+    for index in range(REEL_COUNT):
         log.info(
             "GENERATING REEL %d/%d — topic=%r",
-            i + 1, REEL_COUNT, TOPIC_QUERY,
+            index + 1,
+            REEL_COUNT,
+            TOPIC_QUERY,
         )
 
         build_single_reel(
             candidates,
             picked_urls,
-            batch_idx=i,
+            batch_idx=index,
             total_reels=REEL_COUNT,
         )
 
-        if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_TOKEN:
+        if (
+            index + 1 < REEL_COUNT
+            and PUBLISH
+            and IG_USER_ID
+            and IG_TOKEN
+        ):
             time.sleep(8)
-
-    if not token_ok:
-        log.error("Reels were generated, but Instagram publishing was disabled due to invalid token.")
 
 
 if __name__ == "__main__":
