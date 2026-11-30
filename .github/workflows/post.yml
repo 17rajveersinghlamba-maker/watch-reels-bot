@@ -56,6 +56,8 @@ jobs:
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           TTS_VOICE: en-US-AndrewNeural
+          TTS_RATE: "+3%"
+          TTS_PITCH: "-2Hz"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
           PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
