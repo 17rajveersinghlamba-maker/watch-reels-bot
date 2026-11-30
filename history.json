@@ -272,6 +272,150 @@
       "status": "failed",
       "error": "AI skipped story or returned too few scenes: The provided article lead only contains a generic promotional snippet about rare Patek Philippe and Audemars Piguet watches available at Avi & Co., which is too thin to support a comprehensive 45-65 second documentary video script without inventing facts or context.",
       "checked_utc": "2026-11-30T17:54:13.382779+00:00"
+    },
+    "e54a6a3885bf3e56da2f": {
+      "title": "Rolex Extends Longstanding Partnership with Davis Cup as Official Timekeeper - Sportscape Magazine",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is extremely thin, containing only a headline stating that Rolex extended its partnership with the Davis Cup as Official Timekeeper, with no further background, dates, details, or historical context to build a 50-second documentary script.",
+      "checked_utc": "2026-11-30T18:03:16.476476+00:00"
+    },
+    "a079442073f57be86acd": {
+      "title": "Omega and Swatch Just Launched a New MoonSwatch—and No Two Are the Same - Esquire",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline and lacks sufficient factual details to build a meaningful, verified watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:17.340605+00:00"
+    },
+    "a07e682cf9211244df3b": {
+      "title": "Omega could lose James Bond after a 30-year partnership - logos-pres.md",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is extremely thin, only containing a headline ('Omega could lose James Bond after a 30-year partnership logos-pres.md') with no extracted body details, dates, or specific facts to construct a complete, accurate 50-second documentary script.",
+      "checked_utc": "2026-11-30T18:03:18.302328+00:00"
+    },
+    "b39eb5bd0e12303c99d0": {
+      "title": "Man Stops To Watch Roadside Dispute In MP, Shot Dead In Sudden Firing - Asianet Newsable",
+      "status": "failed",
+      "error": "AI skipped story: The article is a news report about a tragic crime and a roadside dispute in Madhya Pradesh, containing no connection to horology, watchmaking, or watches.",
+      "checked_utc": "2026-11-30T18:03:19.244843+00:00"
+    },
+    "0bfa30435af052d4545b": {
+      "title": "Vehicles and four Rolex watches seized from crime group - RTE.ie",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is too thin and only contains a headline without sufficient factual details to build a meaningful, verified watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:20.558607+00:00"
+    },
+    "e93c8955fb8ec08034ac": {
+      "title": "Christie’s Presents Important Watches During New York Luxury Week - Citywealth",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is just a headline fragment with no substantive watch details, history, models, or facts to build a script upon.",
+      "checked_utc": "2026-11-30T18:03:24.914787+00:00"
+    },
+    "125bc54e327e021475a0": {
+      "title": "Casio’s Japan-made sushi-themed G-Shock watches with colorful dials now available in more markets - Notebookcheck",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is too thin and lacks specific details, model names, pricing, or historical context to build a meaningful, fact-based documentary script.",
+      "checked_utc": "2026-11-30T18:03:25.739947+00:00"
+    },
+    "68b5e138059318bfb09f": {
+      "title": "Omega x Swatch unveils MoonSwatch Silver Snowflake with Snoopy - Notebookcheck",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is extremely thin and only contains a headline without any verifiable details, specs, dates, or context about the Omega x Swatch MoonSwatch Silver Snowflake with Snoopy.",
+      "checked_utc": "2026-11-30T18:03:26.673704+00:00"
+    },
+    "1f79bff1e3bbc1d6918a": {
+      "title": "News: Akhor Opens its First Geneva Boutique and Celebrates with Two Exclusive Stone Dial Editions - Monochrome Watches",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline summary and lacks sufficient verified facts, details, quotes, or historical context to build a meaningful 50-65 second watch documentary.",
+      "checked_utc": "2026-11-30T18:03:27.472911+00:00"
+    },
+    "383b802727f0df677dc2": {
+      "title": "Swatch x Omega MoonSwatch Silver Snowflake gives every watch its own unique laser-engraved snowflake - Stuff",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is just a headline snippet and contains insufficient factual detail to construct a full documentary script.",
+      "checked_utc": "2026-11-30T18:03:28.287052+00:00"
+    },
+    "4ad228a5ee1f6b36fa4a": {
+      "title": "Watches of Switzerland Group hosts watchmaking careers panel at GPHG exhibition - Retail Jeweller",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline and lacks sufficient factual details to build a meaningful, verified watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:29.566200+00:00"
+    },
+    "6fda3569ac71c44416e3": {
+      "title": "Certina CEO Dieter Pachner on the business of building tough watches - Gentleman's Journal",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is just a headline and lacks sufficient factual details to build a complete watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:30.357438+00:00"
+    },
+    "9c26b79b8ec02da6c73e": {
+      "title": "Gardaí in Munster seize vehicles, cash and four Rolex watches from organised crime group - Irish Examiner",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is too thin and only contains a headline without sufficient historical context, specific watch models, or details to build a meaningful 60-second documentary script.",
+      "checked_utc": "2026-11-30T18:03:31.354603+00:00"
+    },
+    "93632e3e8e0dc9db7f3b": {
+      "title": "The Fossil Group and Michael Kors extend their watchmaking partnership through 2032 - Luxus Plus",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is too thin (only a headline) and does not contain enough detailed historical context, quotes, or specifications to build a meaningful 50-65 second watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:35.563894+00:00"
+    },
+    "c5f968b81af4d888e031": {
+      "title": "Bangalore Watch Company Introduces Indias First Wristwatch with a Locket - The Tribune",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline snippet (\"Bangalore Watch Company Introduces Indias First Wristwatch with a Locket The Tribune\") with no extracted article body, making it impossible to verify specific facts, features, or details about the watch.",
+      "checked_utc": "2026-11-30T18:03:36.577698+00:00"
+    },
+    "c2a98035b584bf58b9d5": {
+      "title": "Waltham Watch Company launches Field & Marine Dual Time watch, updating its 1919 bayonet crown - The Northwest Florida Daily News",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a single headline without enough detailed historical facts, specifications, or context to build a meaningful, accurate 60-second documentary script.",
+      "checked_utc": "2026-11-30T18:03:37.367384+00:00"
+    },
+    "3b2cb36592434cea54ae": {
+      "title": "Gucci watchmaking division cuts 30 jobs in Switzerland - Fashion United",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is extremely thin and only contains a headline without sufficient historical context, quotes, or details to build a meaningful 60-second documentary script.",
+      "checked_utc": "2026-11-30T18:03:38.198325+00:00"
+    },
+    "69d0414ce6bc8a148832": {
+      "title": "Winners of the 2026 GPHG showcased at the inaugural London exhibit, held exclusively at Watches of Switzerland Knightsbridge - The Watches of Switzerland Group PLC",
+      "status": "failed",
+      "error": "AI skipped story: The source text is extremely thin, containing only a single sentence fragment about the 2026 GPHG winners at Watches of Switzerland Knightsbridge without any specific watch models, winning details, or substantive background to build a 50-second narrative.",
+      "checked_utc": "2026-11-30T18:03:39.060231+00:00"
+    },
+    "cadc3a914f8130aed43a": {
+      "title": "Why the hottest watches right now are ones you probably haven’t heard of - The Australian",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text only contains the headline and lacks any substantive details, specific watch models, or historical facts needed to construct a meaningful documentary script.",
+      "checked_utc": "2026-11-30T18:03:40.067296+00:00"
+    },
+    "3317f541cc1a3caa78fd": {
+      "title": "CORDER’S COLUMN: Swiss watchmakers are winning - WatchPro",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is too thin and only contains a headline without sufficient historical context, facts, or specific watch details to build a meaningful 50-65 second documentary script.",
+      "checked_utc": "2026-11-30T18:03:50.002462+00:00"
+    },
+    "d1b1000577fdc5529bfb": {
+      "title": "From a moving Merlion to a watch 10 years in the making: 12 highlights from IAMWATCH 2026 - CNA Luxury",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline and lacks sufficient factual details, body text, or specific watch information to build a coherent 50-65 second documentary script.",
+      "checked_utc": "2026-11-30T18:03:50.850834+00:00"
+    },
+    "178628f9c28e58428fe0": {
+      "title": "Ananya Birla gets a ₹50,000 ‘Made in India’ luxury watch from Farah Khan: All about the Jaipur Watch Company piece - Livemint",
+      "status": "failed",
+      "error": "AI skipped story: The article text is only a headline snippet and does not provide enough verifiable facts, specifications, or context to build a complete watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:51.868741+00:00"
+    },
+    "ff0043a19e505bf5f2d0": {
+      "title": "Rookie Yana Wilson already won a Rolex, now she's eyeing $4 million and a new house - Yahoo Sports",
+      "status": "failed",
+      "error": "AI skipped story: The provided article text is only a headline and lacks sufficient factual details to build a meaningful watch documentary script.",
+      "checked_utc": "2026-11-30T18:03:52.685112+00:00"
+    },
+    "bd16bb2a7caeeb524469": {
+      "title": "Man charged after drugs, cash and Rolex watch seized in Dovecot - Merseyside Police",
+      "status": "failed",
+      "error": "AI skipped story: The provided article contains only a single headline about a police seizure in Dovecot with no specific watch details, history, or context to build a meaningful story.",
+      "checked_utc": "2026-11-30T18:03:53.645397+00:00"
     }
   }
 }
