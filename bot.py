@@ -133,7 +133,7 @@ def check_dependencies():
 
     for executable in ("ffmpeg", "ffprobe", "yt-dlp"):
         try:
-            run_command([executable, "-version"], timeout=30)
+            run_command([executable, "--version"], timeout=30)
         except Exception as e:
             raise RuntimeError(
                 f"Required program missing: {executable}"
