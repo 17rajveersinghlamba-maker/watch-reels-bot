@@ -74,6 +74,11 @@ BAD_IMAGE_TERMS = (
     "more-stories", "sidebar",
 )
 
+SKIP_STORY_TERMS = (
+    "podcast", "business-of-watches", "business of watches", "talking watches",
+    "newsletter", "gift-guide", "gift guide", "giveaway", "sweepstakes", "hodinkee-radio",
+)
+
 NON_RASTER_EXTS = (
     ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
     ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
@@ -417,6 +422,10 @@ def choose_article(candidates, picked_urls, topic_query=""):
                 log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
                 return c
 
+    candidates = [
+        c for c in candidates
+        if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
+    ] or candidates
     fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
     unpicked = [c for c in candidates if c.get("url") not in picked_urls]
     pool = fresh or unpicked or candidates
@@ -1393,7 +1402,30 @@ def build_grid_post(idx, total, used_titles, used_models):
     log.info("DONE GRID (%d/%d): %s", idx + 1, total, out)
 
 
-def main():
+def check_instagram_token():
+    """Return False (and disable publishing) if Instagram rejects the token."""
+    global PUBLISH
+    if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN):
+        return True
+    try:
+        r = SESSION.get(
+            f"{GRAPH_API_BASE}/{IG_USER_ID}",
+            params={"fields": "id", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        )
+        if r.ok:
+            return True
+        msg = r.text[:300]
+    except Exception as exc:
+        log.warning("Instagram token check skipped: %s", exc)
+        return True
+    log.error("Instagram token rejected: %s", msg)
+    print(f"::error title=Instagram token invalid::Replace the IG_TOKEN secret. {msg}", flush=True)
+    PUBLISH = False
+    return False
+
+
+def _run():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
 
@@ -1414,6 +1446,14 @@ def main():
         build_single_reel(candidates, picked_urls, batch_idx=i, total_reels=REEL_COUNT)
         if i + 1 < REEL_COUNT and PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN:
             time.sleep(5)
+
+
+def main():
+    token_ok = check_instagram_token()
+    _run()
+    if not token_ok:
+        log.error("Rendered the post but did NOT publish: fix IG_TOKEN, then download the file from the run artifacts.")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
