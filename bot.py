@@ -2,20 +2,20 @@
 # THE CHRONO ARCHIVE — automated watch-documentary Reel factory
 # Python 3.11 | GitHub Actions | Gemini API | Google News RSS | Wikimedia Commons | Edge TTS | FFmpeg
 
-import os
-import re
-import json
-import time
-import random
-import logging
-import hashlib
-import subprocess
 import html
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import subprocess
+import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import quote, urlparse
 from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -27,7 +27,8 @@ REELS = ROOT / "reels"
 HISTORY_FILE = ROOT / "history.json"
 
 API_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+FALLBACK_MODELS = [MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
 
 MAX_REELS = int(os.getenv("MAX_STORIES_PER_RUN", "1"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "24"))
@@ -52,7 +53,6 @@ NEWS_QUERIES = [
     "new mechanical watch release",
 ]
 
-# Commons fallback searches are still subject-specific first.
 VISUAL_FALLBACKS = [
     "mechanical watch movement macro",
     "watchmaker repairing mechanical watch",
@@ -69,7 +69,7 @@ RETRY_FAILED_STORIES = True
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "TheChronoArchive/2.0 (automated documentary research; GitHub repository)"
+    "User-Agent": "TheChronoArchive/2.1 (automated documentary research; GitHub repository)"
 })
 
 logging.basicConfig(
@@ -192,7 +192,7 @@ def is_watch_related(item):
         "audemars", "breguet", "iwc", "zenith", "longines", "tag heuer",
         "breitling", "richard mille", "f.p. journe", "jaeger-lecoultre",
         "hublot", "panerai", "sinn", "nomos", "orient", "citizen",
-        "g-shock", "swatch", "watches"
+        "g-shock", "swatch"
     ]
 
     if not any(term in text for term in strong_terms):
@@ -238,8 +238,6 @@ def collect_candidates(history):
         unique[key] = item
 
     candidates = list(unique.values())
-
-    # Favor recency but keep enough variety for alternate story attempts.
     candidates.sort(key=lambda x: x.get("published", ""), reverse=True)
     return candidates[:MAX_CANDIDATES]
 
@@ -307,7 +305,6 @@ def extract_article(item):
             parser.feed(response.text)
             text = parser.get_text()
 
-            # Remove common cookie/navigation clutter.
             text = re.sub(
                 r"(accept cookies|cookie policy|subscribe now|sign in|log in)",
                 " ",
@@ -335,83 +332,79 @@ def extract_article(item):
 
 def research_story(item):
     article = extract_article(item)
-
     research = {
         "lead": item,
         "article": article,
     }
-
     log.info(
         "Research: %s | full article extracted=%s | chars=%d",
         item["title"],
         article["article_extracted"],
         len(article["article_text"]),
     )
-
     return research
 
 
 # ============================== GEMINI ==================================
 
 def gemini(prompt, temperature=None, retries=3):
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{MODEL}:generateContent"
-    )
+    models = list(dict.fromkeys(FALLBACK_MODELS))
+    last_err = None
 
-    payload = {
-        "contents": [{
-            "role": "user",
-            "parts": [{"text": prompt}]
-        }],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "maxOutputTokens": 8192,
-        },
-    }
+    for model_name in models:
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent"
+        )
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "maxOutputTokens": 8192,
+            },
+        }
+        if temperature is not None and "flash-lite" not in model_name:
+            payload["generationConfig"]["temperature"] = temperature
 
-    # Avoid deprecated sampling parameters on newer Flash-Lite endpoints.
-    if temperature is not None and MODEL not in (
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite"
-    ):
-        payload["generationConfig"]["temperature"] = temperature
-
-    for attempt in range(retries):
-        try:
-            response = SESSION.post(
-                endpoint,
-                params={"key": API_KEY},
-                json=payload,
-                timeout=120,
-            )
-
-            if response.status_code in (429, 500, 502, 503, 504):
-                log.warning("Gemini temporary error %s: retry %d", response.status_code, attempt + 1)
-                time.sleep(3 * (attempt + 1))
-                continue
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Gemini {response.status_code}: {response.text[:1800]}"
+        for attempt in range(retries):
+            try:
+                response = SESSION.post(
+                    endpoint,
+                    params={"key": API_KEY},
+                    json=payload,
+                    timeout=120,
                 )
 
-            data = response.json()
-            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            result_text = "".join(part.get("text", "") for part in parts).strip()
+                if response.status_code in (429, 500, 502, 503, 504):
+                    log.warning("Gemini %s temporary error %s: retry %d", model_name, response.status_code, attempt + 1)
+                    time.sleep(3 * (attempt + 1))
+                    continue
 
-            result_text = re.sub(r"^```(?:json)?\s*", "", result_text, flags=re.I)
-            result_text = re.sub(r"\s*```$", "", result_text)
+                if response.status_code == 404:
+                    log.warning("Gemini model %s not found; trying next model", model_name)
+                    break
 
-            return json.loads(result_text)
+                if not response.ok:
+                    raise RuntimeError(f"Gemini {model_name} {response.status_code}: {response.text[:1800]}")
 
-        except Exception as exc:
-            if attempt == retries - 1:
-                raise
-            log.warning("Gemini attempt %d failed: %s", attempt + 1, exc)
-            time.sleep(3 * (attempt + 1))
+                data = response.json()
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                result_text = "".join(part.get("text", "") for part in parts).strip()
+                result_text = re.sub(r"^```(?:json)?\s*", "", result_text, flags=re.I)
+                result_text = re.sub(r"\s*```$", "", result_text)
+                return json.loads(result_text)
 
-    raise RuntimeError("Gemini retries exhausted")
+            except Exception as exc:
+                last_err = exc
+                if attempt == retries - 1:
+                    break
+                log.warning("Gemini %s attempt %d failed: %s", model_name, attempt + 1, exc)
+                time.sleep(3 * (attempt + 1))
+
+    raise RuntimeError(f"Gemini retries exhausted: {last_err}")
 
 
 SCRIPT_PROMPT = """
@@ -493,7 +486,6 @@ def create_script(research):
 
 def commons_search(query):
     endpoint = "https://commons.wikimedia.org/w/api.php"
-
     params = {
         "action": "query",
         "format": "json",
@@ -511,7 +503,6 @@ def commons_search(query):
 
     pages = response.json().get("query", {}).get("pages", {})
     results = []
-
     query_words = tokenize(query)
 
     for page in pages.values():
@@ -552,40 +543,22 @@ def commons_search(query):
 
 def image_search_queries(query):
     q = query.strip()
-    return [
-        q,
-        q + " close up",
-        q + " detail",
-    ]
+    return [q, q + " close up", q + " detail"]
 
 
 def download_image(query, outfile, used_urls):
-    """
-    Attempts relevant Commons results first, then alternative search phrasings.
-    Avoids reusing the same file during the same reel.
-    """
-
-    attempts = image_search_queries(query)
-
-    for attempt_query in attempts:
+    for attempt_query in image_search_queries(query):
         try:
-            choices = commons_search(attempt_query)
-            choices = [
-                c for c in choices
-                if c["url"] not in used_urls
-            ]
-
+            choices = [c for c in commons_search(attempt_query) if c["url"] not in used_urls]
             if not choices:
                 log.info("No unused Commons results: %s", attempt_query)
                 continue
 
-            # Weighted preference for relevant title/description matches.
             top = choices[:min(8, len(choices))]
             if any(c["score"] > 0 for c in top):
                 top = [c for c in top if c["score"] > 0] or top
 
             choice = random.choice(top[:min(4, len(top))])
-
             response = SESSION.get(choice["url"], timeout=45)
             response.raise_for_status()
 
@@ -594,14 +567,7 @@ def download_image(query, outfile, used_urls):
 
             outfile.write_bytes(response.content)
             used_urls.add(choice["url"])
-
-            log.info(
-                "IMAGE: %s | %s | license=%s",
-                attempt_query,
-                choice["title"],
-                choice["license"],
-            )
-
+            log.info("IMAGE: %s | %s | license=%s", attempt_query, choice["title"], choice["license"])
             return choice
 
         except Exception as exc:
@@ -611,12 +577,10 @@ def download_image(query, outfile, used_urls):
 
 
 def download_visual_with_fallback(query, outfile, used_urls):
-    # Try the scene's specific visual first.
     image = download_image(query, outfile, used_urls)
     if image:
         return image
 
-    # Then search watch-specific cinematic visuals.
     for fallback in VISUAL_FALLBACKS:
         image = download_image(fallback, outfile, used_urls)
         if image:
@@ -645,7 +609,6 @@ def media_duration(path):
         "-of", "default=noprint_wrappers=1:nokey=1",
         str(path),
     ], timeout=45).stdout.strip()
-
     return float(output)
 
 
@@ -660,7 +623,7 @@ def ass_timestamp(seconds):
     return f"{hours}:{minutes:02}:{secs:02}.{centiseconds:02}"
 
 
-def caption_chunks(text, max_words=5):
+def caption_chunks(text, max_words=4):
     words = text.split()
     chunks = []
     for index in range(0, len(words), max_words):
@@ -679,16 +642,12 @@ PlayResY: 1920
 WrapStyle: 2
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Caption,Arial,68,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,80,80,330,1
+Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,80,80,330,1
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
-
-    # Estimate word timings from scene audio duration.
-    # Chunk durations are weighted by word count, so captions change throughout.
     current_word = 0
     lines = []
-
     for chunk in chunks:
         count = len(chunk.split())
         start = duration * (current_word / total_words)
@@ -697,7 +656,6 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 
         safe = chunk.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
         safe = safe.replace("\n", "\\N")
-
         lines.append(
             f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},"
             f"Caption,,0,0,0,,{safe}"
@@ -709,25 +667,19 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 # ============================== VIDEO ===================================
 
 def render_shot(image_path, duration, output_path, seed):
-    """
-    One moving cinematic image shot.
-    The still is animated with a slow zoom/pan; separate shots are concatenated
-    to create actual cuts within each narration scene.
-    """
-
-    frames = max(1, int(FPS * duration))
-    zoom_direction = seed % 2
-
-    if zoom_direction == 0:
-        zoom = "min(zoom+0.00055,1.12)"
-    else:
-        zoom = "max(zoom-0.00025,1.0)"
+    # Smooth crop pan/zoom on a high-res vertical canvas avoids zoompan stall on 1080x1920
+    cw, ch = 1260, 2240
+    dx = 120 if seed % 2 == 0 else -120
+    dy = -160 if seed % 2 == 0 else 160
+    x0 = (cw - WIDTH) // 2 - dx // 2
+    y0 = (ch - HEIGHT) // 2 - dy // 2
+    denom = max(0.1, float(duration))
 
     vf = (
-        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={WIDTH}:{HEIGHT},"
-        f"zoompan=z='{zoom}':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-        "setsar=1"
+        f"scale={cw}:{ch}:force_original_aspect_ratio=increase,"
+        f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2,"
+        f"crop={WIDTH}:{HEIGHT}:'{x0}+({dx})*(t/{denom:.3f})':'{y0}+({dy})*(t/{denom:.3f})',"
+        f"fps={FPS},format=yuv420p,setsar=1"
     )
 
     run([
@@ -745,7 +697,7 @@ def render_shot(image_path, duration, output_path, seed):
     ], timeout=180)
 
 
-def concat_video_files(files, output, reencode=True):
+def concat_video_files(files, output, reencode=True, keep_audio=False):
     list_file = output.with_suffix(".concat.txt")
     list_file.write_text(
         "".join(f"file '{str(p).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in files),
@@ -753,6 +705,7 @@ def concat_video_files(files, output, reencode=True):
     )
 
     if reencode:
+        audio_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"] if keep_audio else ["-an"]
         run([
             "ffmpeg", "-y",
             "-f", "concat", "-safe", "0",
@@ -761,7 +714,8 @@ def concat_video_files(files, output, reencode=True):
             "-preset", "veryfast",
             "-crf", "22",
             "-pix_fmt", "yuv420p",
-            "-an",
+            *audio_args,
+            "-movflags", "+faststart",
             str(output),
         ], timeout=300)
     else:
@@ -785,13 +739,9 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
     if not isinstance(queries, list):
         queries = []
 
-    queries = [str(q).strip() for q in queries if str(q).strip()]
-    queries = queries[:SHOTS_PER_SCENE]
-
+    queries = [str(q).strip() for q in queries if str(q).strip()][:SHOTS_PER_SCENE]
     while len(queries) < SHOTS_PER_SCENE:
-        queries.append(
-            queries[-1] if queries else "mechanical wristwatch macro detail"
-        )
+        queries.append(queries[-1] if queries else "mechanical wristwatch macro detail")
 
     log.info("SCENE %d: %s", index, voice_text)
 
@@ -799,7 +749,6 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
     tts(voice_text, audio_file)
     audio_duration = media_duration(audio_file)
 
-    # Use three shots with varying duration, cut within the narration.
     shot_total = min(3, max(2, len(queries)))
     shot_durations = [audio_duration / shot_total] * shot_total
     shots = []
@@ -825,13 +774,12 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
         shots.append(shot_file)
 
     silent_scene = story_dir / f"scene_{index}_silent.mp4"
-    concat_video_files(shots, silent_scene, reencode=True)
+    concat_video_files(shots, silent_scene, reencode=True, keep_audio=False)
 
     caption_file = story_dir / f"scene_{index}.ass"
     write_ass(voice_text, audio_duration, caption_file)
 
     final_scene = story_dir / f"scene_{index}_final.mp4"
-
     subtitle_filter = f"subtitles={caption_file.as_posix()}"
     run([
         "ffmpeg", "-y",
@@ -847,6 +795,8 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "192k",
+        "-ar", "44100",
+        "-ac", "2",
         "-shortest",
         str(final_scene),
     ], timeout=240)
@@ -872,7 +822,6 @@ def process_story(item, history):
         raise RuntimeError(f"AI returned only {len(scenes)} scenes; minimum is {SCENES_MIN}")
 
     scenes = scenes[:SCENES_MAX]
-
     story_dir = WORK / item["key"]
     story_dir.mkdir(parents=True, exist_ok=True)
 
@@ -882,13 +831,7 @@ def process_story(item, history):
     total_duration = 0
 
     for index, scene in enumerate(scenes, 1):
-        scene_file, scene_duration = render_scene(
-            scene,
-            index,
-            story_dir,
-            used_urls,
-            credits
-        )
+        scene_file, scene_duration = render_scene(scene, index, story_dir, used_urls, credits)
         scene_files.append(scene_file)
         total_duration += scene_duration
 
@@ -906,9 +849,8 @@ def process_story(item, history):
     )
 
     final_video = REELS / output_name
-    concat_video_files(scene_files, final_video, reencode=True)
+    concat_video_files(scene_files, final_video, reencode=True, keep_audio=True)
 
-    # Ensure output is a real playable MP4 with a positive duration.
     if not final_video.exists() or final_video.stat().st_size < 100000:
         raise RuntimeError("Output MP4 missing or suspiciously small")
 
@@ -1016,7 +958,6 @@ def main():
 
     log.info("RUN FINISHED: %d reels made | %d stories failed", len(successful), len(failures))
 
-    # Actions must turn red when nothing was produced.
     if not successful:
         log.error("ZERO MP4 FILES CREATED. Failing workflow intentionally.")
         raise SystemExit(1)
