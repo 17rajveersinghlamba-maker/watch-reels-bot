@@ -3,7 +3,7 @@ import random
 import subprocess
 import time
 import math
-import hashlib
+import base64
 import requests
 from PIL import Image, ImageDraw
 
@@ -11,9 +11,9 @@ IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 IG_TOKEN = os.environ.get("IG_TOKEN", "").strip()
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v26.0").strip()
 GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VERSION}"
-CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
-CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "").strip()
-CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
 
 FACTS = (
     "Inside a mechanical watch, the balance wheel oscillates back and forth, dividing time into tiny, repeatable intervals without a battery.",
@@ -90,7 +90,7 @@ def render_video(script):
 
 
 def upload_video(video_path="reel.mp4"):
-    # Upload directly to Cloudinary using a signed server-side upload.
-    missing = [name for name, value in (
-        ("CLOUDINARY_CLOUD_NAME", CLOUDINARY_CLOUD_NAME),
-        ("CLOUDINARY_API_KEY", CLOUDINARY_API_KEY),
+    # Store the generated MP4 in the public GitHub repository, using the
+    # workflow's built-in token. No third-party hosting account is needed.
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        raise RuntimeError("Missing GitHub Actions GITHUB_TOKEN or GITHUB_REPOSITORY environment variable")
