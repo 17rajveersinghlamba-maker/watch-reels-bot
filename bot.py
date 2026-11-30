@@ -45,7 +45,7 @@ _env_models = [
 ]
 _single_model = os.getenv("GEMINI_MODEL", "").strip()
 
-MODELS = (
+MODELS = list(dict.fromkeys(
     ([_single_model] if _single_model else [])
     + _env_models
     + [
@@ -54,9 +54,7 @@ MODELS = (
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     ]
-)
-# Deduplicate preserving order
-MODELS = list(dict.fromkeys(MODELS))
+))
 
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
@@ -95,7 +93,7 @@ LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
-MAX_JUDGED_PER_SCENE = 20
+MAX_JUDGED_PER_SCENE = max(1, int(os.getenv("MAX_VISION_JUDGES", "3")))
 VISION_MIN_SCORE = 72
 
 BAD_IMAGE_TERMS = (
@@ -168,6 +166,7 @@ AD_CONTAINER_TERMS = (
 )
 
 GEMINI_DISABLED_FOR_RUN = False
+UNAVAILABLE_MODELS = set()
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -212,7 +211,6 @@ def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
     value = re.sub(r"\s+", " ", value).strip()
-    # Fix missing space in scraped titles like "IntroducingHanhart"
     value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
     return re.sub(r"\s+", " ", value).strip()
 
@@ -300,7 +298,6 @@ def is_boilerplate_or_ad_text(text):
 
 
 def clean_article_text(text):
-    """Remove boilerplate and advertising while preserving article paragraphs."""
     paragraphs = []
 
     for paragraph in str(text or "").splitlines():
@@ -322,7 +319,6 @@ def clean_article_text(text):
 # ============================================================
 
 def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
-    """Gemini JSON helper that tries available models without killing image fallback."""
     global GEMINI_DISABLED_FOR_RUN
 
     if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
@@ -336,7 +332,6 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
             image.convert("RGB").save(
                 buf, format="JPEG", quality=85
             )
-
             parts.append({
                 "inline_data": {
                     "mime_type": "image/jpeg",
@@ -346,9 +341,12 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                 }
             })
 
-    quota_hits = 0
+    active_models = [m for m in MODELS if m not in UNAVAILABLE_MODELS]
+    if not active_models:
+        GEMINI_DISABLED_FOR_RUN = True
+        return None
 
-    for model in MODELS:
+    for model in active_models:
         for attempt in range(2):
             try:
                 response = SESSION.post(
@@ -371,18 +369,20 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                 )
 
                 if response.status_code == 404:
-                    log.warning(
-                        "Gemini model unavailable: %s", model
-                    )
+                    log.warning("Gemini model unavailable: %s", model)
+                    UNAVAILABLE_MODELS.add(model)
                     break
 
                 if response.status_code == 429:
-                    quota_hits += 1
-                    log.warning(
-                        "Gemini quota/rate limit on %s: %s",
-                        model,
-                        response.text[:300],
-                    )
+                    body = response.text[:400]
+                    log.warning("Gemini quota/rate limit on %s: %s", model, body)
+                    if "quota" in body.lower() or "limit:" in body.lower():
+                        GEMINI_DISABLED_FOR_RUN = True
+                        log.warning("Disabling Gemini for remainder of run due to quota limit.")
+                        return None
+                    if attempt == 0:
+                        time.sleep(2)
+                        continue
                     break
 
                 if response.status_code in (500, 502, 503, 504):
@@ -400,7 +400,7 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                         "Gemini API error %s on %s: %s",
                         response.status_code,
                         model,
-                        response.text[:500],
+                        response.text[:600],
                     )
                     break
 
@@ -427,40 +427,23 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                 end = raw.rfind("}")
 
                 if start < 0 or end < 0:
-                    log.warning(
-                        "Gemini returned no JSON for %s", model
-                    )
+                    log.warning("Gemini returned no JSON for %s", model)
                     break
 
                 try:
                     return json.loads(raw[start:end + 1])
                 except json.JSONDecodeError as exc:
-                    log.warning(
-                        "Invalid Gemini JSON from %s: %s",
-                        model,
-                        exc,
-                    )
+                    log.warning("Invalid Gemini JSON from %s: %s", model, exc)
                     break
 
             except requests.exceptions.Timeout:
-                log.warning(
-                    "Gemini timeout: %s attempt %d",
-                    model,
-                    attempt + 1,
-                )
+                log.warning("Gemini timeout: %s attempt %d", model, attempt + 1)
 
             except Exception as exc:
-                log.warning(
-                    "Gemini request failed (%s): %s",
-                    model,
-                    exc,
-                )
+                log.warning("Gemini request failed (%s): %s", model, exc)
 
             if attempt == 0:
                 time.sleep(1)
-
-    if quota_hits >= len(MODELS):
-        GEMINI_DISABLED_FOR_RUN = True
 
     return None
 
@@ -893,6 +876,7 @@ def scrape_article(candidate):
 
 WATCH_BRANDS = (
     "Hanhart",
+    "Anoma",
     "Rolex", "Patek Philippe", "Audemars Piguet",
     "Vacheron Constantin", "Omega", "Cartier",
     "Tudor", "Seiko", "Grand Seiko", "Citizen",
@@ -919,11 +903,9 @@ def _find_brands(text):
 
 
 def deterministic_research(article):
-    """Extract conservative facts without inventing watch specifications."""
     text = clean_article_text(article.get("text", ""))
     title = clean_text(article.get("title", ""))
 
-    # Prioritize title and opening paragraphs so side/related brands don't hijack the lead
     lead_text = "\n".join([title] + text.splitlines()[:4])
     title_and_lead_brands = _find_brands(lead_text)
     all_brands = _find_brands(f"{title}\n{text}")
@@ -947,7 +929,7 @@ def deterministic_research(article):
         "auction", "lot", "reference", "dial",
         "movement", "case", "caliber", "calibre",
         "chronograph", "flyback", "perpetual", "tourbillon",
-        "hanhart", "rolex", "patek", "omega", "cartier",
+        "hanhart", "anoma", "rolex", "patek", "omega", "cartier",
         "tudor", "seiko", "vacheron", "audemars",
         "christie's", "sotheby's", "phillips",
         "estimate", "sold", "hammer price",
@@ -1237,7 +1219,6 @@ Return ONLY JSON:
 
 
 def fallback_script(article, research=None):
-    """Five-scene factual fallback that never narrates advertising or boilerplate."""
     research = research or deterministic_research(article)
 
     text = clean_article_text(article.get("text", ""))
@@ -1257,7 +1238,7 @@ def fallback_script(article, research=None):
         "watch", "watches", "timepiece", "auction",
         "lot", "reference", "dial", "movement",
         "case", "chronograph", "flyback", "caliber", "calibre",
-        "sold", "estimate", "hanhart", "rolex", "patek",
+        "sold", "estimate", "hanhart", "anoma", "rolex", "patek",
         "omega", "cartier", "tudor", "seiko",
         "christie's", "sotheby's", "phillips",
     )
@@ -1283,8 +1264,10 @@ def fallback_script(article, research=None):
         if item
     )
 
-    # Scene 1 is always a clean hook from the article title (never unrelated page text)
-    hook = limit_scene(title if title.endswith((".", "!", "?")) else f"{title}.", max_words=14)
+    hook = limit_scene(
+        title if title.endswith((".", "!", "?")) else f"{title}.",
+        max_words=14,
+    )
 
     body_pool = []
     for sentence in sentences:
@@ -1415,7 +1398,6 @@ def build_scene_query(article, research, scene):
 
 
 def build_scene_queries(article, research, scene):
-    """Prioritize exact identity searches and clean visual queries."""
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
     reference = clean_text(research.get("reference", ""))
@@ -1746,7 +1728,7 @@ def metadata_score(item, article, research, scene):
         score -= 100
 
     known_brands = (
-        "hanhart", "rolex", "cartier", "omega", "tudor",
+        "hanhart", "anoma", "rolex", "cartier", "omega", "tudor",
         "seiko", "citizen", "casio", "fossil",
         "tag heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
@@ -1783,7 +1765,10 @@ def is_mostly_white_cutout(image):
         Image.Resampling.BILINEAR,
     )
 
-    pixels = list(small.getdata())
+    if hasattr(small, "get_flattened_data"):
+        pixels = list(small.get_flattened_data())
+    else:
+        pixels = list(small.getdata())
 
     bright = sum(
         1
@@ -2139,7 +2124,7 @@ def download_scene_image(
     best_score = -1
     best_reason = ""
     best_unverified = None
-    best_unverified_score = -1
+    best_unverified_score = -10**9
 
     max_judged = min(
         MAX_JUDGED_PER_SCENE,
@@ -2186,7 +2171,7 @@ def download_scene_image(
                 item, article, research, scene
             )
             if url in used_urls:
-                meta_pts -= 25
+                meta_pts -= 100
 
             if meta_pts > best_unverified_score:
                 best_unverified_score = meta_pts
@@ -2259,6 +2244,31 @@ def download_scene_image(
             best_reason,
         )
         return url
+
+    # Also check remaining candidates if none of the first few downloaded cleanly
+    if best_unverified is None:
+        for item in candidates[max_judged:]:
+            url = item.get("url", "")
+            if not url or not is_photo_url(url):
+                continue
+            try:
+                response = SESSION.get(url, timeout=15)
+                if not response.ok or len(response.content) < 12000:
+                    continue
+                raw = response.content
+                source_image = load_image_bytes(raw)
+                if not is_usable_photo(source_image):
+                    continue
+                meta_pts = metadata_score(item, article, research, scene)
+                if url in used_urls:
+                    meta_pts -= 100
+                if meta_pts > best_unverified_score:
+                    best_unverified_score = meta_pts
+                    best_unverified = (url, raw, item.get("search_query", ""))
+                    if url not in used_urls:
+                        break
+            except Exception:
+                continue
 
     if best_unverified:
         url, raw, origin = best_unverified
