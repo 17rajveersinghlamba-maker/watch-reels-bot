@@ -1,49 +1,10 @@
-name: THE CHRONO ARCHIVE
-
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: "0 12,18 * * *"
-
-permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: chrono-archive
-  cancel-in-progress: false
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install FFmpeg and fonts
-        run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
-
-      - name: Install Python packages
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests pillow edge-tts
-
-      - name: Prepare public Reel release URL if IG secrets are set
+- name: Prepare public Reel release URL if IG secrets are set
         id: ig_prep
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
         run: |
           if [ -n "$IG_USER_ID" ] && [ -n "$IG_ACCESS_TOKEN" ]; then
             gh release create latest-reel --repo "$REPO" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
@@ -57,18 +18,8 @@ jobs:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           TTS_VOICE: en-US-AndrewNeural
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
           PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python -u bot.py
-
-      - name: Upload Reel artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: chrono-archive-reel
-          path: |
-            reels/*.mp4
-            reels/*.json
-          if-no-files-found: ignore
