@@ -109,5 +109,115 @@
       "error": "Command failed with exit code 1:\nERROR: [youtube] 59_qBlIjBlw: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
     }
   },
-  "clips": []
+  "clips": [],
+  "stories": {
+    "e54a6a3885bf3e56da": {
+      "title": "Rolex Extends Longstanding Partnership with Davis Cup as Official Timekeeper - Sportscape Magazine",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:17.649827+00:00"
+    },
+    "bf6cee9b1751ae5b98": {
+      "title": "Blancpain Launches the Carrousel Incliné, a New Watch with a 30-Degree Flying Carrousel - Style Rave",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:17.726043+00:00"
+    },
+    "0bfa30435af052d454": {
+      "title": "Vehicles and four Rolex watches seized from crime group - RTE.ie",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:17.820462+00:00"
+    },
+    "4cee32fdb852654086": {
+      "title": "The Most Valuable Hot Wheels Cars Ever - Car and Driver",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:17.884400+00:00"
+    },
+    "9c26b79b8ec02da6c7": {
+      "title": "Gardaí in Munster seize vehicles, cash and four Rolex watches from organised crime group - Irish Examiner",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:17.950438+00:00"
+    },
+    "a85953f2e77e0cc166": {
+      "title": "34 Best Skeleton Watches in 2026: Every Budget from $275 to $395,000 - Wrist Enthusiast",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.052734+00:00"
+    },
+    "bd16bb2a7caeeb5244": {
+      "title": "Man charged after drugs, cash and Rolex watch seized in Dovecot - Merseyside Police",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.122367+00:00"
+    },
+    "ff0043a19e505bf5f2": {
+      "title": "Rookie Yana Wilson already won a Rolex, now she's eyeing $4 million and a new house - Yahoo Sports",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.189039+00:00"
+    },
+    "0aacafb3ce93f64893": {
+      "title": "Golfer and defender of Sydney Sweeney, Charley Hull, turned heads on the Rolex LPGA Awards green carpet - Fox News",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.256734+00:00"
+    },
+    "547624e8afb8bf6a5b": {
+      "title": "From 1-of-1 fashion to a tear-jerking speech, it was a special night at LPGA Rolex Awards - Yahoo Sports",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.300037+00:00"
+    },
+    "cadc3a914f8130aed4": {
+      "title": "Why the hottest watches right now are ones you probably haven’t heard of - The Australian",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.360138+00:00"
+    },
+    "29077988cad548c6f3": {
+      "title": "Guess which watch sold for more - Unpolished Watches",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.433272+00:00"
+    },
+    "b3e1199f2cd7d4beb1": {
+      "title": "Pete’s Pick of the Week: Vintage Tractors Shatters Auction Record - AgWeb",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.505131+00:00"
+    },
+    "0015e444ba0a3d5f03": {
+      "title": "Rare Patek Philippe and Audemars Piguet Watches Now Available at Avi & Co. - Lohud",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.560147+00:00"
+    },
+    "847d248e101f167edb": {
+      "title": "Diamond Cellar Opens a New Rolex Boutique at The Galleria in Houston - Haute Time",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.633380+00:00"
+    },
+    "abf4edfaa1acad4129": {
+      "title": "Batmobile Stalls at Auction, Fails to Meet Seller's Minimum Price - Manufacturing.net",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.706703+00:00"
+    },
+    "301c551951308a9676": {
+      "title": "Louis Cottier-designed Patek Philippe dual-time watch leads Christie’s New York sale - WatchPro",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.809318+00:00"
+    },
+    "6e3b8e733e07dcedee": {
+      "title": "December New York Watch Auctions Set To Break Records - Forbes",
+      "status": "failed",
+      "error": "Gemini 404: {\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+      "checked_utc": "2026-11-30T17:48:18.867835+00:00"
+    }
+  }
 }
