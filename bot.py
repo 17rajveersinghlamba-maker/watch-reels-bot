@@ -1,4 +1,3 @@
-#SKIBIDI
 import asyncio
 import json
 import math
@@ -339,7 +338,6 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
     img = Image.new("RGB", (W, H), (10, 12, 18))
     d = ImageDraw.Draw(img)
 
-    # Subtle animated blueprint grid
     grid_step = 90
     shift_x = int((t * 18) % grid_step)
     shift_y = int((t * 12) % grid_step)
@@ -356,7 +354,6 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
     warm = (242, 236, 222)
 
     if anim_type == "escapement":
-        # Oscillating balance wheel + pallet fork indicator
         osc = math.sin(t * 14.0)
         wheel_angle = osc * 42.0
         d.ellipse((cx - 310, cy - 310, cx + 310, cy + 310), outline=(42, 50, 66), width=3)
@@ -371,12 +368,10 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
         for sp in range(3):
             ang = math.radians(wheel_angle + sp * 120.0)
             d.line((cx, cy, cx + int(220 * math.cos(ang)), cy + int(220 * math.sin(ang))), fill=brass, width=8)
-        # Escape wheel stepping below
         step_angle = math.floor(t * 4.0) * 24.0 + min(1.0, (t * 4.0) % 1.0 * 4.0) * 24.0
         draw_gear(d, cx, cy + 250, 125, 102, 15, step_angle, (28, 32, 44), cyan, width=4)
 
     elif anim_type == "dial":
-        # Precision watch dial + sweeping seconds hand
         d.ellipse((cx - 270, cy - 270, cx + 270, cy + 270), fill=(16, 20, 29), outline=gold, width=10)
         d.ellipse((cx - 245, cy - 245, cx + 245, cy + 245), outline=(65, 74, 92), width=3)
         for m in range(60):
@@ -398,14 +393,12 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
         d.ellipse((cx - 14, cy - 14, cx + 14, cy + 14), fill=gold)
 
     elif anim_type == "pulse":
-        # Live beat frequency waveform
         wave_w = 820
         start_x = (W - wave_w) // 2
         d.rounded_rectangle((start_x - 30, cy - 210, start_x + wave_w + 30, cy + 210), radius=24, fill=(15, 19, 28), outline=(45, 55, 75), width=3)
         pts = []
         for px in range(0, wave_w + 1, 8):
             phase = (px / 110.0) - (t * 9.0)
-            # Sharp beat peaks
             env = math.exp(-((math.sin(phase * math.pi) ** 2) * 5.0))
             amp = 145.0 * (0.22 + 0.78 * env) * math.sin(phase * 14.0)
             pts.append((start_x + px, int(cy + amp)))
@@ -413,23 +406,19 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
             d.line(pts, fill=cyan, width=6)
 
     else:
-        # Interlocking mechanical gear train ("gears")
         draw_gear(d, cx - 115, cy - 75, 185, 154, 14, t * 48.0, (26, 30, 42), gold, width=5)
         draw_gear(d, cx + 145, cy + 70, 145, 118, 12, -(t * 48.0 * (14.0 / 12.0)) + 15.0, (22, 26, 38), cyan, width=4)
         draw_gear(d, cx - 80, cy + 195, 110, 88, 10, (t * 48.0 * (14.0 / 10.0)) + 8.0, (20, 24, 34), brass, width=4)
 
-    # Top header
     brand_font = get_font(34)
     sub_font = get_font(28)
     d.text((60, 68), "THE CHRONO ARCHIVE", font=brand_font, fill=gold)
     d.text((60, 116), f"0{scene_idx + 1} / EXPLAINER", font=sub_font, fill=(165, 176, 196))
 
-    # Progress bar across top
     bar_y = 172
     d.rectangle((60, bar_y, W - 60, bar_y + 6), fill=(32, 38, 52))
     d.rectangle((60, bar_y, 60 + int((W - 120) * progress), bar_y + 6), fill=gold)
 
-    # Stat pill badge
     stat_clean = (stat_text or "HOROLOGY").upper()[:20]
     stat_font = get_font(30)
     sbox = d.textbbox((0, 0), stat_clean, font=stat_font)
@@ -440,11 +429,9 @@ def render_animated_frame(t, duration, anim_type, stat_text, screen_text, scene_
     d.rounded_rectangle((pill_x, pill_y, pill_x + pill_w, pill_y + 56), radius=28, fill=(24, 30, 44), outline=gold, width=3)
     d.text((pill_x + 22, pill_y + 11), stat_clean, font=stat_font, fill=gold)
 
-    # Main kinetic screen text
     main_font = get_font(76)
     lines = textwrap.wrap((screen_text or "").upper(), width=18)[:3]
     y = 1350
-    # Animate entrance pop over first 0.25s
     pop = min(1.0, t / 0.22)
     y_offset = int((1.0 - pop) * 28)
 
@@ -489,7 +476,6 @@ def build_ambient_bed(duration, out_wav):
     n_samples = max(sr, int(duration * sr))
     t = np.arange(n_samples, dtype=np.float64) / sr
 
-    # Warm subtle low drone + faint mechanical tick pulse every 0.5s
     pad = 0.018 * np.sin(2.0 * np.pi * 65.41 * t) + 0.010 * np.sin(2.0 * np.pi * 98.0 * t)
     tick_phase = (t * 2.0) % 1.0
     tick_env = np.where(tick_phase < 0.015, np.exp(-tick_phase * 260.0), 0.0)
@@ -497,16 +483,6 @@ def build_ambient_bed(duration, out_wav):
 
     bed = np.clip(pad + ticks, -0.3, 0.3)
     pcm = (bed * 32767.0).astype(np.int16).tobytes()
-
-    cmd([
-        "ffmpeg", "-y",
-        "-f", "s16le",
-        "-ar", str(sr),
-        "-ac", "1",
-        "-i", "pipe:0",
-        "-c:a", "pcm_s16le",
-        out_wav,
-    ]) if False else None
 
     proc = subprocess.run(
         [
@@ -539,7 +515,6 @@ def render_scene_pipe(scene, idx):
     dur = audio_duration(voice_mp3) + 0.25
     build_ambient_bed(dur, bed_wav)
 
-    # Mix voice loud and clear with quiet ambient/tick bed
     cmd([
         "ffmpeg", "-y",
         "-i", voice_mp3,
@@ -568,7 +543,7 @@ def render_scene_pipe(scene, idx):
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-shortest",
+            "-t", f"{dur:.3f}",
             clip_mp4,
         ],
         stdin=subprocess.PIPE,
@@ -576,10 +551,19 @@ def render_scene_pipe(scene, idx):
 
     try:
         for f_idx in range(total_frames):
+            if proc.poll() is not None:
+                break
             frame_rgb = render_animated_frame(f_idx / FPS, dur, anim_type, stat_text, screen_text, idx)
-            proc.stdin.write(frame_rgb.tobytes())
+            try:
+                proc.stdin.write(frame_rgb.tobytes())
+            except BrokenPipeError:
+                break
     finally:
-        proc.stdin.close()
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
         ret = proc.wait()
         if ret != 0:
             raise subprocess.CalledProcessError(ret, "ffmpeg rawvideo pipe")
