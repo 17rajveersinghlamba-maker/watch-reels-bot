@@ -80,6 +80,11 @@ SKIP_STORY_TERMS = (
     "newsletter", "gift-guide", "gift guide", "giveaway", "sweepstakes", "hodinkee-radio",
 )
 
+ROUNDUP_TERMS = (
+    "roundup", "best watches", "watches we love", "week in watches",
+    "auction", "results from", "what's in my bag", "what we're wearing",
+)
+
 NON_RASTER_EXTS = (
     ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
     ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
@@ -179,29 +184,6 @@ def limit_scene(text, max_words=26):
     return cut.rstrip(",;:-") + "."
 
 
-def load_font(size, bold=False):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ]
-    )
-    for path in candidates:
-        if Path(path).exists():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
-
-
 def _font(path, size):
     if Path(path).exists():
         try:
@@ -216,6 +198,17 @@ def _fit(draw, text, path, maxw, start, floor=14):
     while s > floor and draw.textlength(text, font=_font(path, s)) > maxw:
         s -= 2
     return _font(path, s)
+
+
+def watch_subject_key(title="", url=""):
+    """Normalize a story title/URL into a watch key so repeat stories on the same watch are caught."""
+    raw = clean_text(title).lower()
+    raw = re.sub(r"\b(hands-on|hands on|review|introducing|first look|live pics|with|for|the|and|in|of|at|on|hodinkee)\b", " ", raw)
+    tokens = re.findall(r"[a-z0-9]+", raw)
+    if tokens:
+        return " ".join(tokens[:5])
+    path_tokens = [t for t in re.findall(r"[a-z0-9]+", urlparse(url or "").path.lower()) if not t.isdigit()]
+    return " ".join(path_tokens[-4:])
 
 
 class ArticleParser(HTMLParser):
@@ -358,22 +351,40 @@ class ArticleParser(HTMLParser):
             self.paragraph.append(data)
 
 
-def load_used():
+def load_used_entries():
     try:
         data = json.loads(USED_FILE.read_text(encoding="utf-8"))
-        return set(data) if isinstance(data, list) else set()
+        if isinstance(data, list):
+            urls = set()
+            keys = set()
+            entries = []
+            for item in data:
+                if isinstance(item, str):
+                    urls.add(item)
+                    entries.append({"url": item, "key": ""})
+                elif isinstance(item, dict):
+                    u = str(item.get("url") or "").strip()
+                    k = str(item.get("key") or "").strip()
+                    if u:
+                        urls.add(u)
+                    if k:
+                        keys.add(k)
+                    entries.append({"url": u, "key": k})
+            return urls, keys, entries
     except Exception:
-        return set()
+        pass
+    return set(), set(), []
 
 
-def save_used(url):
-    if not url:
+def save_used(url, title=""):
+    if not url and not title:
         return
     REELS.mkdir(parents=True, exist_ok=True)
-    used = load_used()
-    used.add(url)
+    _, _, entries = load_used_entries()
+    key = watch_subject_key(title=title, url=url)
+    entries.append({"url": url or "", "key": key})
     USED_FILE.write_text(
-        json.dumps(sorted(used)[-300:], indent=2),
+        json.dumps(entries[-400:], indent=2),
         encoding="utf-8",
     )
 
@@ -452,13 +463,43 @@ def scrape_article(candidate):
         }
 
 
+def _article_quality_score(article, topic_query=""):
+    title = (article.get("title") or "").lower()
+    text = (article.get("text") or "").strip()
+    imgs = article.get("images") or []
+    q = (topic_query or "").strip().lower()
+
+    score = 0
+    if len(text) >= MIN_ARTICLE_CHARS:
+        score += 25
+    else:
+        score -= 30
+
+    if len(imgs) >= 4:
+        score += 25
+    elif len(imgs) >= 2:
+        score += 12
+    else:
+        score -= 20
+
+    if any(t in title for t in SKIP_STORY_TERMS):
+        score -= 80
+    if q and q not in "roundup auction":
+        if any(t in title for t in ROUNDUP_TERMS) and q not in title:
+            score -= 25
+    elif any(t in title for t in ROUNDUP_TERMS):
+        score -= 15
+
+    return score
+
+
 def choose_article(candidates, picked_urls, topic_query=""):
-    used = load_used()
+    used_urls, used_keys, _ = load_used_entries()
     q = (topic_query or "").strip()
 
     if q:
         if q.startswith("http://") or q.startswith("https://"):
-            return {"title": "Selected Hodinkee Story", "url": q, "summary": ""}
+            return scrape_article({"title": "Selected Hodinkee Story", "url": q, "summary": ""})
 
         q_low = q.lower()
         terms = [t for t in re.findall(r"[a-z0-9]{2,}", q_low)]
@@ -473,40 +514,69 @@ def choose_article(candidates, picked_urls, topic_query=""):
                     s += 10
             if c.get("url") in picked_urls:
                 s -= 1000
-            elif c.get("url") in used:
-                s -= 15
+            elif c.get("url") in used_urls:
+                s -= 25
+            wkey = watch_subject_key(title=c.get("title", ""), url=c.get("url", ""))
+            if wkey and wkey in used_keys:
+                s -= 25
             return s
 
         ranked = sorted(candidates, key=match_score, reverse=True)
         for c in ranked:
             if c.get("url") not in picked_urls and match_score(c) > 0:
                 log.info("Matched topic '%s' -> %s", q, c.get("url"))
-                return c
+                return scrape_article(c)
 
         for c in ranked:
             if c.get("url") not in picked_urls:
                 log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
-                return c
+                return scrape_article(c)
 
-    candidates = [
+    filtered = [
         c for c in candidates
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
     ] or candidates
-    fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
-    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
-    pool = fresh or unpicked or candidates
+
+    def _is_already_used(c):
+        if c.get("url") in used_urls or c.get("url") in picked_urls:
+            return True
+        wkey = watch_subject_key(title=c.get("title", ""), url=c.get("url", ""))
+        return bool(wkey and wkey in used_keys)
+
+    fresh = [c for c in filtered if not _is_already_used(c)]
+    unpicked = [c for c in filtered if c.get("url") not in picked_urls]
+    pool = fresh or unpicked or filtered
     if not pool:
         raise RuntimeError("No Hodinkee articles were discovered.")
 
     pool = sorted(
         pool,
         key=lambda c: (
+            not any(rt in f"{c.get('title', '')} {c.get('url', '')}".lower() for rt in ROUNDUP_TERMS),
             bool(c.get("summary")),
             len(c.get("summary", "")),
         ),
         reverse=True,
-    )[:16]
-    return random.choice(pool)
+    )
+    shortlist = pool[:6]
+    random.shuffle(shortlist)
+
+    best_article = None
+    best_score = -10**9
+    for cand in shortlist:
+        art = scrape_article(cand)
+        sc = _article_quality_score(art, topic_query=q)
+        log.info(
+            "Article check: %r -> score=%d, images=%d, chars=%d",
+            art.get("title"), sc, len(art.get("images") or []), len(art.get("text") or ""),
+        )
+        if sc >= 35:
+            return art
+        if sc > best_score:
+            best_score = sc
+            best_article = art
+
+    return best_article or scrape_article(shortlist[0])
 
 
 def fallback_script(article, topic_query=""):
@@ -854,10 +924,73 @@ def _open_bytes(raw):
         return image.copy()
 
 
+def fetch_watch_fallback_images(title, hint, view):
+    """Search Wikimedia Commons and Openverse for extra photos of the specific watch."""
+    base = re.sub(r"[^a-zA-Z0-9\s-]", " ", title or "").strip()
+    words = [
+        w for w in base.split()
+        if w.lower() not in {"hands", "on", "review", "introducing", "with", "from", "the", "and", "for", "hodinkee"}
+    ]
+    core = " ".join(words[:5]).strip()
+    queries = []
+    if core and hint:
+        queries.append(f"{core} {hint}")
+    if core:
+        queries.append(f"{core} watch")
+    if hint:
+        queries.append(f"{hint} watch")
+
+    found, seen = [], set()
+    for q in queries[:3]:
+        try:
+            r = SESSION.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query", "generator": "search", "format": "json",
+                    "gsrsearch": q, "gsrnamespace": 6, "gsrlimit": 8,
+                    "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 1000,
+                },
+                headers={"Referer": "https://commons.wikimedia.org/"},
+                timeout=20,
+            )
+            if r.ok:
+                for p in (r.json().get("query") or {}).get("pages", {}).values():
+                    ii = (p.get("imageinfo") or [{}])[0]
+                    url = ii.get("thumburl") or ii.get("url") or ""
+                    if (
+                        url and url not in seen and is_photo_url(url)
+                        and ii.get("mime") in ("image/jpeg", "image/png")
+                        and (ii.get("width") or 0) >= 360 and (ii.get("height") or 0) >= 260
+                    ):
+                        seen.add(url)
+                        found.append({"url": url, "meta": f"{q} {p.get('title', '')}".lower(), "is_hero": False})
+        except Exception as exc:
+            log.warning("Commons watch search failed (%s): %s", q, exc)
+
+        try:
+            r = SESSION.get(
+                "https://api.openverse.org/v1/images/",
+                params={"q": q, "page_size": "6"},
+                timeout=20,
+            )
+            if r.ok:
+                for item in r.json().get("results") or []:
+                    url = item.get("url") or ""
+                    if (
+                        url and url not in seen and is_photo_url(url)
+                        and (item.get("width") or 0) >= 360 and (item.get("height") or 0) >= 260
+                    ):
+                        seen.add(url)
+                        found.append({"url": url, "meta": f"{q} {item.get('title', '')}".lower(), "is_hero": False})
+        except Exception as exc:
+            log.warning("Openverse watch search failed (%s): %s", q, exc)
+
+    return found[:12]
+
+
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
                          verified_cache, seed, use_counts=None):
-    """Pick a vision-verified article image; prefer unused + matching hint.
-       Reused photos get a different crop so each scene feels like a new shot."""
+    """Pick a vision-verified article image; fall back to watch-specific online images if needed."""
     if use_counts is None:
         use_counts = {}
     ranked = sorted(
@@ -867,44 +1000,54 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
     )
     pool = []
 
-    for item in ranked[:10]:
-        url = item.get("url", "")
-        if not url or not is_photo_url(url):
-            continue
-        if verified_cache.get(url) is False:
-            continue
-        try:
-            response = SESSION.get(url, timeout=25)
-            if not response.ok or len(response.content) < 12000:
+    def _scan(candidates, limit):
+        for item in candidates[:limit]:
+            url = item.get("url", "")
+            if not url or not is_photo_url(url):
                 continue
-            raw = response.content
-            src = _open_bytes(raw)
-            if not is_usable_photo(src):
+            if verified_cache.get(url) is False:
                 continue
+            try:
+                response = SESSION.get(url, timeout=25)
+                if not response.ok or len(response.content) < 12000:
+                    continue
+                raw = response.content
+                src = _open_bytes(raw)
+                if not is_usable_photo(src):
+                    continue
 
-            compose_photo(src, output, variant=use_counts.get(url, 0))
+                compose_photo(src, output, variant=use_counts.get(url, 0))
 
-            if url not in used_urls and verify_image_with_gemini(
-                output, title, voice_text, hint, strict_hint=True
-            ):
-                verified_cache[url] = True
-                used_urls.add(url)
-                use_counts[url] = use_counts.get(url, 0) + 1
-                log.info("Selected scene image (exact match): %s", url)
-                return
+                if url not in used_urls and verify_image_with_gemini(
+                    output, title, voice_text, hint, strict_hint=True
+                ):
+                    verified_cache[url] = True
+                    used_urls.add(url)
+                    use_counts[url] = use_counts.get(url, 0) + 1
+                    log.info("Selected scene image (exact match): %s", url)
+                    return True
 
-            is_subj = (
-                verified_cache[url]
-                if url in verified_cache
-                else verify_image_with_gemini(
-                    output, title, voice_text, hint, strict_hint=False
+                is_subj = (
+                    verified_cache[url]
+                    if url in verified_cache
+                    else verify_image_with_gemini(
+                        output, title, voice_text, hint, strict_hint=False
+                    )
                 )
-            )
-            verified_cache[url] = is_subj
-            if is_subj:
-                pool.append((url, raw))
-        except Exception as exc:
-            log.warning("Image candidate failed (%s): %s", url, exc)
+                verified_cache[url] = is_subj
+                if is_subj:
+                    pool.append((url, raw))
+            except Exception as exc:
+                log.warning("Image candidate failed (%s): %s", url, exc)
+        return False
+
+    if _scan(ranked, 10):
+        return
+
+    if not pool:
+        extra = fetch_watch_fallback_images(title, hint, view)
+        if extra:
+            _scan(extra, len(extra))
 
     if pool:
         fresh = [p for p in pool if p[0] not in used_urls]
@@ -912,10 +1055,10 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         compose_photo(_open_bytes(raw), output, variant=use_counts.get(url, 0))
         used_urls.add(url)
         use_counts[url] = use_counts.get(url, 0) + 1
-        log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
+        log.info("Selected verified watch image (shot %d): %s", use_counts[url], url)
         return
 
-    log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
+    log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -1372,11 +1515,10 @@ def publish_image_to_instagram(image_url, caption):
 # --- ORCHESTRATION ---
 
 def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
-    chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
-    article = scrape_article(chosen)
+    article = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
     if article.get("url"):
         picked_urls.add(article["url"])
-        save_used(article["url"])
+        save_used(article["url"], title=article.get("title") or "")
 
     script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
     music_track = pick_local_music_track()
