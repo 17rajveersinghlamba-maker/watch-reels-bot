@@ -1,29 +1,48 @@
 """
 THE CHRONO ARCHIVE — Research-First Horology Documentary Reels Bot
 ====================================================================
-Discovers real horology stories online (RSS feeds, Reddit watch communities,
-and Wikipedia/public articles), fetches and reads the full article text, scores
-story potential, verifies details across sources, writes a grounded ~100-140 word
-human documentary script from the actual article text, derives visual queries
-from the finished script scenes, renders stable 1080x1920 @ 30fps video with
-Edge TTS + optional local music, burns clean captions, and publishes via
-Instagram Graph API.
+Discovers real horology stories online (RSS feeds with pubDate parsing, Reddit
+watch communities with external-article fetching, and Wikipedia), checks actual
+claim/entity overlap before marking stories corroborated, scores freshness +
+narrative potential + novelty, builds story-arc scripts (100-140 words, ~45-65s)
+without canned AI filler, derives scene-specific visual queries after the script
+is set, tracks cross-run media history + licensing/attribution metadata, renders
+stable 1080x1920 @ 30fps straight-cut video with Edge TTS + optional local
+music, enforces a pre-publish safety gate, and publishes via Instagram Graph API.
 
 Free Tier & API Honesty Notes:
 - RSS feeds, Reddit public JSON endpoints, and Wikipedia REST/Action APIs are
-  free and require no paid keys, though sites may rate-limit, block user-agents,
-  or time out—handled with bounded retries and clean fallbacks.
+  free and require no paid API keys, though sites may rate-limit, block user-agents,
+  or time out—handled with bounded retries and Retry-After awareness.
 - Pexels API (PEXELS_API_KEY) and Pixabay API (PIXABAY_API_KEY) have free tiers
   with rate limits; Wikimedia Commons is free without an API key.
 - Edge TTS (edge-tts) is free via Microsoft Edge's public speech service;
   subject to occasional network/rate hiccups.
 - Optional GEMINI_KEY / GH_MODELS_TOKEN can refine phrasing if configured on
   free tiers, never required.
+- Music: Optional local files in MUSIC_DIR (default: assets/music). No synthesized
+  bass drone is generated; if no music file exists, voiceover runs cleanly.
+
+Environment Variables:
+- IG_USER_ID           : Instagram Professional/Creator account ID (required unless DRY_RUN=true)
+- IG_TOKEN             : Instagram / Meta Graph API access token (required unless DRY_RUN=true)
+- PEXELS_API_KEY       : Optional free Pexels API key for stock video footage
+- PIXABAY_API_KEY      : Optional free Pixabay API key for stock video footage
+- TOPIC                : Optional explicit topic override
+- GRAPH_VERSION        : Meta Graph API version (default: "v24.0")
+- VOICE_NAME           : Edge TTS voice (default: "en-US-ChristopherNeural")
+- DRY_RUN              : "true"/"1"/"yes" to render and validate without publishing to Instagram
+- OUTPUT_PATH          : Output MP4 path (default: "output_reel.mp4")
+- MUSIC_DIR            : Optional directory with royalty-free local music files (default: "assets/music")
+- HISTORY_FILE         : JSON file tracking seen stories, subjects, and used media (default: "work/archive_history.json")
+- GEMINI_KEY           : Optional Gemini API key (free tier if available; never required)
+- GH_MODELS_TOKEN      : Optional GitHub Models token (free tier if available; never required)
 """
 
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import hashlib
 import html
 import json
@@ -36,6 +55,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -50,7 +70,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1080, 1920
 FPS = 30
-MAX_TOTAL_RUNTIME_SEC = 540
+MAX_TOTAL_RUNTIME_SEC = 540  # Strict 9-minute cap inside 10-minute target
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
@@ -59,16 +79,17 @@ PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 GH_MODELS_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 
+EXPLICIT_TOPIC = os.getenv("TOPIC", "").strip()
 GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v24.0").strip()
 VOICE_NAME = os.getenv("VOICE_NAME", "en-US-ChristopherNeural").strip()
 DRY_RUN = os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
 
 OUTPUT_PATH = Path(os.getenv("OUTPUT_PATH", "output_reel.mp4").strip())
 MUSIC_DIR = Path(os.getenv("MUSIC_DIR", "assets/music").strip())
-SEEN_STORIES_FILE = Path(os.getenv("SEEN_STORIES_FILE", "work/seen_stories.json").strip())
+HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "work/archive_history.json").strip())
 
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/4.0; +https://github.com/17rajveersinghlamba-maker/watch-reels-bot)",
+    "User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/5.0; +https://github.com/17rajveersinghlamba-maker/watch-reels-bot)",
     "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8",
 }
 
@@ -83,29 +104,31 @@ HOROLOGY_RSS_FEEDS = [
 ]
 
 REDDIT_WATCH_FEEDS = [
+    "https://www.reddit.com/r/Watches/new.json?limit=20",
     "https://www.reddit.com/r/Watches/top.json?t=week&limit=20",
     "https://www.reddit.com/r/horology/top.json?t=month&limit=20",
     "https://www.reddit.com/r/watchmaking/hot.json?limit=15",
 ]
 
-# Last-resort emergency story ONLY if live internet discovery/reading completely fails
-EMERGENCY_VERIFIED_STORY: dict[str, Any] = {
-    "title": "Why the 1969 Quartz Crisis Reshaped Mechanical Watchmaking",
+# Grounded historical reference used ONLY when live discovery & verification yield zero candidates
+GROUNDED_HISTORICAL_FALLBACK: dict[str, Any] = {
+    "title": "How the 1969 Quartz Astron Reshaped Mechanical Watchmaking",
     "url": "https://en.wikipedia.org/wiki/Quartz_crisis",
     "source_name": "Wikipedia / Horological History",
+    "arc": "mistake",
+    "published_ts": None,
     "body": (
-        "In late 1969, Seiko introduced the Quartz Astron 35SQ, bringing battery-powered quartz accuracy "
-        "to a wristwatch at a fraction of mechanical costs. Throughout the 1970s and early 1980s, cheaper "
-        "quartz watches flooded the market and severely contracted the Swiss watch industry, forcing dozens "
-        "of traditional manufacturers out of business or into consolidation. Yet survival pushed remaining "
-        "Swiss makers to rethink mechanical watchmaking from the inside out: instead of competing on raw "
-        "timekeeping accuracy—which quartz easily wins—mechanical horology leaned into craft, finishing, "
-        "complications, and enduring mechanical character."
+        "On December 25, 1969, Seiko unveiled the Quartz Astron 35SQ in Tokyo, introducing a "
+        "battery-powered quartz wristwatch capable of keeping time within roughly five seconds a month. "
+        "As quartz movements became cheaper to manufacture in the 1970s, traditional Swiss watchmakers "
+        "faced a steep drop in volume and employment, with many historic firms closing or merging. "
+        "Yet the crisis forced surviving mechanical makers to stop competing on raw accuracy alone and "
+        "invest heavily in hand-finishing, complex calibers, and collector heritage."
     ),
     "facts": [
-        "Seiko launched the Quartz Astron 35SQ in 1969.",
-        "Cheap quartz movements triggered a massive shakeup across traditional Swiss watchmakers in the 1970s.",
-        "Mechanical watches survived and thrived by focusing on craftsmanship and complications rather than raw accuracy alone.",
+        "Seiko introduced the Quartz Astron 35SQ on December 25, 1969.",
+        "Inexpensive quartz movements pressured traditional Swiss watchmakers through the 1970s and early 1980s.",
+        "Mechanical watchmaking pivoted toward craftsmanship, finishing, and complications rather than beating quartz on accuracy.",
     ],
 }
 
@@ -120,6 +143,9 @@ BANNED_PHRASES = [
     "welcome back to",
     "without further ado",
     "at the end of the day",
+    "there's a story behind",
+    "that sounds too weird to be real",
+    "funny how a tiny mechanical or historical twist",
 ]
 
 STOPWORDS = {
@@ -129,6 +155,7 @@ STOPWORDS = {
     "such", "only", "very", "just", "than", "then", "when", "what", "which",
     "who", "how", "why", "can", "will", "would", "could", "should", "been",
     "being", "also", "even", "still", "one", "two", "three", "four", "five",
+    "watch", "watches", "horology", "time", "year", "years", "new", "first",
 }
 
 
@@ -143,14 +170,19 @@ class CandidateStory:
     source_name: str
     snippet: str = ""
     full_text: str = ""
-    score: float = 0.0
+    published_ts: float | None = None
     corroborated: bool = False
+    corroboration_note: str = ""
     verified_facts: list[str] = field(default_factory=list)
+    arc: str = "invention"
+    score: float = 0.0
+    is_fallback: bool = False
 
 
 @dataclass
 class StoryScene:
     scene_num: int
+    role: str  # "hook", "context", "mechanism", "consequence", "payoff"
     narration: str
     visual_queries: list[str] = field(default_factory=list)
     subtle_push_in: bool = False
@@ -164,6 +196,10 @@ class MediaAsset:
     kind: str  # "video" or "image"
     path: Path
     asset_id: str
+    provider: str
+    creator: str
+    license_name: str
+    source_page_url: str
     width: int
     height: int
     duration: float = 0.0
@@ -182,11 +218,13 @@ def log(msg: str) -> None:
 
 def check_budget(stage: str) -> None:
     if time.monotonic() - START_TIME > MAX_TOTAL_RUNTIME_SEC:
-        raise TimeoutError(f"Exceeded runtime cap during {stage}")
+        raise TimeoutError(f"Runtime limit exceeded during {stage}")
 
 
-def run_ffmpeg(args: list[str], timeout: int = 180) -> None:
-    subprocess.run(["ffmpeg", "-y", *args], check=True, timeout=timeout)
+def run_ffmpeg(args: list[str], timeout: int = 120) -> None:
+    remaining = max(15, int(MAX_TOTAL_RUNTIME_SEC - (time.monotonic() - START_TIME)))
+    effective_timeout = min(timeout, remaining)
+    subprocess.run(["ffmpeg", "-y", *args], check=True, timeout=effective_timeout)
 
 
 def ffprobe_json(path: Path) -> dict[str, Any]:
@@ -201,7 +239,7 @@ def ffprobe_json(path: Path) -> dict[str, Any]:
             "-show_streams",
             str(path),
         ],
-        timeout=30,
+        timeout=25,
     )
     return json.loads(out.decode("utf-8", errors="replace"))
 
@@ -240,58 +278,124 @@ def get_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFon
     return ImageFont.load_default()
 
 
-def _http_get_with_retry(url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None, timeout: int = 15, retries: int = 2) -> requests.Response:
-    merged_headers = dict(HTTP_HEADERS)
+def _http_get(
+    url: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 12,
+    retries: int = 2,
+) -> requests.Response:
+    merged = dict(HTTP_HEADERS)
     if headers:
-        merged_headers.update(headers)
-    last_err: Exception | None = None
+        merged.update(headers)
+    last_exc: Exception | None = None
     for attempt in range(retries + 1):
+        check_budget("http_get")
         try:
-            resp = requests.get(url, params=params, headers=merged_headers, timeout=timeout)
+            resp = requests.get(url, params=params, headers=merged, timeout=timeout)
+            if resp.status_code == 429 and attempt < retries:
+                ra = resp.headers.get("Retry-After", "2")
+                try:
+                    wait_sec = min(15.0, max(1.0, float(ra)))
+                except ValueError:
+                    wait_sec = 2.5
+                log(f"Rate limited (429) on {urlparse(url).netloc}; sleeping {wait_sec:.1f}s...")
+                time.sleep(wait_sec)
+                continue
             resp.raise_for_status()
             return resp
         except Exception as exc:
-            last_err = exc
+            last_exc = exc
             if attempt < retries:
                 time.sleep(1.0 * (attempt + 1))
-    assert last_err is not None
-    raise last_err
+    assert last_exc is not None
+    raise last_exc
 
 
 # ==============================================================================
-# DEDUPLICATION
+# PERSISTENT HISTORY (STORIES, SUBJECTS, FALLBACKS, AND MEDIA ASSETS)
 # ==============================================================================
 
-def _story_fingerprint(title: str, url: str) -> str:
+def _story_fp(title: str, url: str) -> str:
     norm_title = re.sub(r"\W+", " ", (title or "").lower()).strip()
     norm_url = (url or "").split("?")[0].strip().lower()
     return hashlib.sha256(f"{norm_title}|{norm_url}".encode("utf-8")).hexdigest()[:16]
 
 
-def load_seen_stories() -> set[str]:
-    if not SEEN_STORIES_FILE.exists():
-        return set()
-    try:
-        raw = json.loads(SEEN_STORIES_FILE.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return {str(x).strip() for x in raw if str(x).strip()}
-    except Exception as exc:
-        log(f"Could not load seen stories: {exc}")
-    return set()
+def _extract_subject_tokens(text: str) -> list[str]:
+    tokens = [
+        re.sub(r"[^a-z0-9-]", "", w.lower())
+        for w in re.findall(r"[A-Za-z0-9-]{3,}", text or "")
+    ]
+    return [t for t in tokens if len(t) >= 3 and t not in STOPWORDS][:10]
 
 
-def record_seen_story(title: str, url: str) -> None:
+def load_history() -> dict[str, Any]:
+    default_hist: dict[str, Any] = {
+        "seen_story_fps": [],
+        "recent_subjects": [],
+        "recent_media_ids": [],
+        "fallback_runs": 0,
+    }
+    if not HISTORY_FILE.exists():
+        return default_hist
     try:
-        SEEN_STORIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        seen = sorted(load_seen_stories() | {_story_fingerprint(title, url)})
-        SEEN_STORIES_FILE.write_text(json.dumps(seen[-300:], indent=2), encoding="utf-8")
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "seen_story_fps": list(data.get("seen_story_fps") or []),
+                "recent_subjects": list(data.get("recent_subjects") or []),
+                "recent_media_ids": list(data.get("recent_media_ids") or []),
+                "fallback_runs": int(data.get("fallback_runs") or 0),
+            }
     except Exception as exc:
-        log(f"Could not save seen story: {exc}")
+        log(f"Could not load archive history: {exc}")
+    return default_hist
+
+
+def save_history(hist: dict[str, Any]) -> None:
+    try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = {
+            "seen_story_fps": hist.get("seen_story_fps", [])[-400:],
+            "recent_subjects": hist.get("recent_subjects", [])[-120:],
+            "recent_media_ids": hist.get("recent_media_ids", [])[-250:],
+            "fallback_runs": int(hist.get("fallback_runs") or 0),
+        }
+        HISTORY_FILE.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+    except Exception as exc:
+        log(f"Could not persist archive history: {exc}")
 
 
 # ==============================================================================
-# STEP 1: ACTUAL INTERNET RESEARCH (RSS + REDDIT + WIKIPEDIA)
+# STEP 1: DISCOVER REAL STORIES WITH PUBLICATION DATES
 # ==============================================================================
+
+def _parse_date_to_ts(raw_date: str | float | int | None) -> float | None:
+    if raw_date is None:
+        return None
+    if isinstance(raw_date, (int, float)):
+        val = float(raw_date)
+        return val if val > 1_000_000_000 else None
+    s = str(raw_date).strip()
+    if not s:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        iso_s = s.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
 
 def _clean_html(raw: str) -> str:
     no_scripts = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw or "", flags=re.S | re.I)
@@ -312,7 +416,7 @@ def _is_watch_story(title: str, text: str) -> bool:
     ]
     noise_terms = [
         "apple watch", "smartwatch", "fitness tracker", "smart ring",
-        "giveaway", "sponsored post", "discount code", "affiliate",
+        "giveaway", "sponsored post", "promo code",
     ]
     if any(n in blob for n in noise_terms) and not any(
         w in blob for w in ("calibre", "caliber", "escapement", "tourbillon", "chronograph", "mechanical", "watchmaker")
@@ -321,58 +425,69 @@ def _is_watch_story(title: str, text: str) -> bool:
     return any(w in blob for w in watch_terms)
 
 
-def discover_rss_candidates() -> list[CandidateStory]:
-    found: list[CandidateStory] = []
+def discover_rss_stories() -> list[CandidateStory]:
+    stories: list[CandidateStory] = []
     for feed_url in HOROLOGY_RSS_FEEDS:
-        check_budget("rss_scan")
+        check_budget("rss_discovery")
         host = urlparse(feed_url).netloc
         try:
-            resp = _http_get_with_retry(feed_url, timeout=12, retries=1)
+            resp = _http_get(feed_url, timeout=11, retries=1)
             root = ET.fromstring(resp.content)
             count = 0
             for elem in root.iter():
-                tag_name = elem.tag.split("}")[-1].lower()
-                if tag_name in ("item", "entry"):
+                tag = elem.tag.split("}")[-1].lower()
+                if tag in ("item", "entry"):
                     title = ""
                     summary = ""
+                    full_content = ""
                     link = ""
-                    content_full = ""
+                    pub_ts: float | None = None
                     for child in elem:
                         ctag = child.tag.split("}")[-1].lower()
                         if ctag == "title" and not title:
                             title = _clean_html(child.text or "")
                         elif ctag in ("description", "summary") and not summary:
                             summary = _clean_html(child.text or "")
-                        elif ctag == "encoded" and not content_full:
-                            content_full = _clean_html(child.text or "")
+                        elif ctag == "encoded" and not full_content:
+                            full_content = _clean_html(child.text or "")
                         elif ctag == "link" and not link:
                             link = (child.text or child.attrib.get("href") or "").strip()
-                    if title and link.startswith("http") and _is_watch_story(title, f"{summary} {content_full}"):
-                        found.append(
+                        elif ctag in ("pubdate", "published", "updated", "date") and pub_ts is None:
+                            pub_ts = _parse_date_to_ts(child.text)
+                    if title and link.startswith("http") and _is_watch_story(title, f"{summary} {full_content}"):
+                        stories.append(
                             CandidateStory(
                                 title=title[:150],
                                 url=link,
                                 source_name=f"RSS:{host}",
-                                snippet=summary[:400],
-                                full_text=content_full if len(content_full) > len(summary) else "",
+                                snippet=summary[:420],
+                                full_text=full_content if len(full_content) > len(summary) else "",
+                                published_ts=pub_ts,
                             )
                         )
                         count += 1
                     if count >= 6:
                         break
-            log(f"RSS {host}: collected {count} candidate stories.")
+            log(f"RSS {host}: found {count} stories.")
         except Exception as exc:
-            log(f"RSS {host} unavailable: {exc}")
-    return found
+            log(f"RSS {host} skipped: {exc}")
+    return stories
 
 
-def discover_reddit_candidates() -> list[CandidateStory]:
-    found: list[CandidateStory] = []
+def discover_reddit_stories() -> list[CandidateStory]:
+    """
+    Discovers horology threads on Reddit. Note: when a Reddit post links to an
+    external article, we set story.url to that external URL and keep full_text
+    empty so the reader ALWAYS fetches the actual linked article rather than
+    treating Reddit discussion text as the source article.
+    """
+    stories: list[CandidateStory] = []
     for r_url in REDDIT_WATCH_FEEDS:
-        check_budget("reddit_scan")
-        sub = urlparse(r_url).path.split("/")[2] if len(urlparse(r_url).path.split("/")) > 2 else "reddit"
+        check_budget("reddit_discovery")
+        parts = urlparse(r_url).path.split("/")
+        sub = parts[2] if len(parts) > 2 else "reddit"
         try:
-            resp = _http_get_with_retry(r_url, timeout=12, retries=1)
+            resp = _http_get(r_url, timeout=11, retries=1)
             children = resp.json().get("data", {}).get("children", [])
             count = 0
             for ch in children:
@@ -381,288 +496,382 @@ def discover_reddit_candidates() -> list[CandidateStory]:
                     continue
                 title = _clean_html(post.get("title") or "")
                 selftext = _clean_html(post.get("selftext") or "")
-                external_url = (post.get("url") or "").strip()
+                ext_url = (post.get("url") or "").strip()
                 permalink = f"https://www.reddit.com{post.get('permalink', '')}"
-                score = int(post.get("score") or 0)
-                if len(title) < 18 or score < 15:
+                created_ts = _parse_date_to_ts(post.get("created_utc"))
+                ups = int(post.get("score") or 0)
+                if len(title) < 18 or ups < 10:
                     continue
-                if not _is_watch_story(title, f"{selftext[:250]} {external_url}"):
+                if not _is_watch_story(title, f"{selftext[:250]} {ext_url}"):
                     continue
-                target_url = external_url if external_url.startswith("http") and "reddit.com" not in external_url else permalink
-                found.append(
+
+                is_external_article = ext_url.startswith("http") and "reddit.com" not in ext_url and "redd.it" not in ext_url
+                target_url = ext_url if is_external_article else permalink
+                # Only use Reddit self-text as full_text when there is NO external article URL
+                initial_body = "" if is_external_article else (selftext if len(selftext) >= 220 else "")
+                stories.append(
                     CandidateStory(
                         title=title[:150],
                         url=target_url,
                         source_name=f"r/{sub}",
-                        snippet=selftext[:400],
-                        full_text=selftext if len(selftext) >= 220 else "",
+                        snippet=selftext[:350],
+                        full_text=initial_body,
+                        published_ts=created_ts,
                     )
                 )
                 count += 1
                 if count >= 5:
                     break
-            log(f"Reddit r/{sub}: collected {count} discussion leads.")
+            log(f"Reddit r/{sub}: found {count} leads.")
         except Exception as exc:
-            log(f"Reddit {sub} unavailable: {exc}")
-    return found
+            log(f"Reddit {sub} skipped: {exc}")
+    return stories
 
 
-def discover_wikipedia_horology_candidates() -> list[CandidateStory]:
-    """Discovers real historical/technical watchmaking articles via Wikipedia search."""
-    search_queries = [
+def discover_wikipedia_stories() -> list[CandidateStory]:
+    queries = [
         "mechanical watch escapement history",
-        "famous watchmaking controversy auction",
-        "watch complication moonphase tourbillon",
+        "watchmaking controversy auction",
+        "watch complication tourbillon moonphase",
         "military wristwatch history",
-        "watchmaker independent movement",
+        "independent watchmaker movement",
     ]
-    found: list[CandidateStory] = []
-    q = random.choice(search_queries)
+    out: list[CandidateStory] = []
+    q = random.choice(queries)
     try:
-        resp = _http_get_with_retry(
+        resp = _http_get(
             "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "list": "search",
-                "srsearch": q,
-                "srlimit": 6,
-                "format": "json",
-            },
-            timeout=12,
+            params={"action": "query", "list": "search", "srsearch": q, "srlimit": 6, "format": "json"},
+            timeout=11,
             retries=1,
         )
         for item in resp.json().get("query", {}).get("search", []):
             title = _clean_html(item.get("title") or "")
             snippet = _clean_html(item.get("snippet") or "")
+            ts = _parse_date_to_ts(item.get("timestamp"))
             if title and _is_watch_story(title, snippet):
-                wiki_url = f"https://en.wikipedia.org/wiki/{requests.utils.quote(title.replace(' ', '_'))}"
-                found.append(
+                url = f"https://en.wikipedia.org/wiki/{requests.utils.quote(title.replace(' ', '_'))}"
+                out.append(
                     CandidateStory(
                         title=title[:150],
-                        url=wiki_url,
+                        url=url,
                         source_name="Wikipedia",
                         snippet=snippet,
+                        published_ts=ts,
                     )
                 )
     except Exception as exc:
-        log(f"Wikipedia discovery failed: {exc}")
-    return found
+        log(f"Wikipedia discovery skipped: {exc}")
+    return out
 
 
 # ==============================================================================
-# STEP 2: READ ACTUAL ARTICLES & VERIFY FACTS
+# STEP 2: READ ACTUAL ARTICLES & REAL CLAIM/ENTITY CORROBORATION
 # ==============================================================================
 
-def _extract_article_paragraphs(html_text: str) -> str:
-    # Prefer content inside <article> or <main> if present
-    article_match = re.search(r"<article[^>]*>(.*?)</article>", html_text, flags=re.S | re.I)
-    scope = article_match.group(1) if article_match else html_text
-    paras = re.findall(r"<p[^>]*>(.*?)</p>", scope, flags=re.S | re.I)
-    cleaned_paras: list[str] = []
-    for p in paras:
+def _extract_article_text(html_text: str) -> str:
+    art_match = re.search(r"<article[^>]*>(.*?)</article>", html_text, flags=re.S | re.I)
+    scope = art_match.group(1) if art_match else html_text
+    paragraphs = re.findall(r"<p[^>]*>(.*?)</p>", scope, flags=re.S | re.I)
+    good: list[str] = []
+    for p in paragraphs:
         txt = _clean_html(p)
-        if len(txt) >= 55 and not any(
-            skip in txt.lower()
-            for skip in ("cookie", "subscribe", "newsletter", "privacy policy", "terms of use", "all rights reserved")
+        if len(txt) >= 50 and not any(
+            bad in txt.lower()
+            for bad in ("cookie policy", "subscribe now", "newsletter", "all rights reserved", "sign in to")
         ):
-            cleaned_paras.append(txt)
-    return "\n\n".join(cleaned_paras)
+            good.append(txt)
+    return "\n\n".join(good)
 
 
-def _fetch_wikipedia_extract(title: str) -> str:
-    clean_t = title.split(":")[0].strip()
+def _fetch_wikipedia_page_text(query: str) -> tuple[str, str] | None:
     try:
-        resp = _http_get_with_retry(
+        s_resp = _http_get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query, "srlimit": 2, "format": "json"},
+            timeout=11,
+            retries=1,
+        )
+        hits = s_resp.json().get("query", {}).get("search", [])
+        if not hits:
+            return None
+        page_title = hits[0]["title"]
+        p_resp = _http_get(
             "https://en.wikipedia.org/w/api.php",
             params={
                 "action": "query",
                 "prop": "extracts",
                 "explaintext": 1,
-                "exintro": 0,
                 "exchars": 3600,
-                "titles": clean_t,
+                "titles": page_title,
                 "format": "json",
             },
-            timeout=12,
+            timeout=11,
             retries=1,
         )
-        pages = resp.json().get("query", {}).get("pages", {})
-        for page in pages.values():
-            ext = _clean_html(page.get("extract") or "")
-            if len(ext) >= 250:
-                return ext
+        pages = p_resp.json().get("query", {}).get("pages", {})
+        for pg in pages.values():
+            ext = _clean_html(pg.get("extract") or "")
+            if len(ext) >= 220:
+                return ext, page_title
     except Exception:
         pass
-    return ""
+    return None
 
 
-def read_and_verify_story(story: CandidateStory) -> bool:
-    """Fetches actual article content, verifies horology substance, and extracts real facts."""
-    check_budget("read_story")
+def _extract_claim_anchors(text: str) -> set[str]:
+    """Extracts specific named entities, years, and technical terms for claim matching."""
+    anchors: set[str] = set()
+    for yr in re.findall(r"\b(?:1[789]\d{2}|20[0-2]\d)\b", text):
+        anchors.add(yr)
+    for cap in re.findall(r"\b[A-Z][a-zA-Z0-9-]{2,}\b", text):
+        low = cap.lower()
+        if low not in STOPWORDS:
+            anchors.add(low)
+    return anchors
+
+
+def read_and_corroborate_story(story: CandidateStory) -> bool:
+    """
+    Fetches the actual article body and checks whether specific entities/years/claims
+    from the story are actually corroborated by a second independent text source.
+    """
+    check_budget("read_and_verify")
+
     if len(story.full_text) < 250:
         if "en.wikipedia.org/wiki/" in story.url:
-            slug = story.url.split("/wiki/")[-1].replace("_", " ")
-            story.full_text = _fetch_wikipedia_extract(requests.utils.unquote(slug))
+            slug = requests.utils.unquote(story.url.split("/wiki/")[-1].replace("_", " "))
+            fetched = _fetch_wikipedia_page_text(slug)
+            if fetched:
+                story.full_text = fetched[0]
         else:
             try:
-                resp = _http_get_with_retry(story.url, timeout=14, retries=1)
+                resp = _http_get(story.url, timeout=13, retries=1)
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "json" in ctype:
-                    data = resp.json()
-                    story.full_text = _clean_html(json.dumps(data))[:3500]
+                    story.full_text = _clean_html(json.dumps(resp.json()))[:3500]
                 else:
-                    story.full_text = _extract_article_paragraphs(resp.text)[:3800]
+                    story.full_text = _extract_article_text(resp.text)[:3800]
             except Exception as exc:
-                log(f"Could not fetch full article '{story.title[:50]}': {exc}")
-
-    # Cross-check key terms against a secondary lookup (Wikipedia or corroborating text)
-    keywords = [
-        w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", story.title)
-        if w.lower() not in STOPWORDS
-    ][:4]
-    if keywords:
-        wiki_support = _fetch_wikipedia_extract(" ".join(keywords[:3]))
-        if wiki_support:
-            story.corroborated = True
-            if len(story.full_text) < 250:
-                story.full_text = wiki_support
+                log(f"Article fetch failed for '{story.title[:45]}': {exc}")
 
     if len(story.full_text) < 220 or not _is_watch_story(story.title, story.full_text):
         return False
 
-    # Extract concrete sentences containing specific details (years, numbers, names, mechanisms)
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", story.full_text) if 45 <= len(s.strip()) <= 240]
-    grounded: list[str] = []
-    for s in sentences:
-        if re.search(r"(\b1[789]\d{2}\b|\b20[0-2]\d\b|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:mm|hz|vph|m|meters|metres|dollars|chf|swiss|jewels|seconds|minutes|hours)?\b)", s, flags=re.I):
-            grounded.append(s)
-        if len(grounded) >= 5:
-            break
-    if len(grounded) < 2:
-        grounded = sentences[:4]
+    # Build specific anchors from title + lead facts and check actual overlap in a second source
+    lead_sample = f"{story.title}. {story.full_text[:900]}"
+    story_anchors = _extract_claim_anchors(lead_sample)
+    key_terms = [
+        w for w in re.findall(r"[A-Za-z0-9-]{3,}", story.title)
+        if w.lower() not in STOPWORDS
+    ][:4]
 
-    story.verified_facts = grounded
+    story.corroborated = False
+    story.corroboration_note = "single-source article"
+    if key_terms:
+        wiki_res = _fetch_wikipedia_page_text(" ".join(key_terms[:3]))
+        if wiki_res:
+            wiki_text, wiki_title = wiki_res
+            wiki_anchors = _extract_claim_anchors(wiki_text[:2000])
+            overlap = sorted(story_anchors & wiki_anchors)
+            # Require at least 2 matching specific anchors (entities/years/terms) to claim corroboration
+            if len(overlap) >= 2:
+                story.corroborated = True
+                story.corroboration_note = f"corroborated with Wikipedia '{wiki_title}' on {overlap[:4]}"
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", story.full_text) if 45 <= len(s.strip()) <= 230]
+    fact_sentences: list[str] = []
+    for s in sentences:
+        if re.search(
+            r"(\b1[789]\d{2}\b|\b20[0-2]\d\b|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:mm|hz|vph|m|meters|metres|dollars|usd|chf|swiss|jewels|seconds|minutes|hours)?\b)",
+            s,
+            flags=re.I,
+        ):
+            fact_sentences.append(s)
+        if len(fact_sentences) >= 5:
+            break
+    if len(fact_sentences) < 2:
+        fact_sentences = sentences[:4]
+
+    story.verified_facts = fact_sentences
     return len(story.verified_facts) >= 2
 
 
 # ==============================================================================
-# STEP 3: SCORE & SELECT THE BEST STORY
+# STEP 3: FRESHNESS + STORY SCORING + NARRATIVE ARC CLASSIFICATION
 # ==============================================================================
 
-def score_story(story: CandidateStory) -> float:
+def _freshness_score(pub_ts: float | None, now_ts: float) -> float:
+    """Returns 0.0 to 25.0 favoring stories from the last 24-72 hours."""
+    if pub_ts is None or pub_ts <= 0:
+        return 6.0
+    age_hours = max(0.0, (now_ts - pub_ts) / 3600.0)
+    if age_hours <= 24.0:
+        return 25.0
+    if age_hours <= 72.0:
+        return 21.0
+    if age_hours <= 168.0:
+        return 14.0
+    if age_hours <= 720.0:
+        return 7.0
+    return 2.0
+
+
+def _detect_story_arc(story: CandidateStory) -> str:
     blob = f"{story.title} {story.full_text[:1200]}".lower()
-    score = 0.0
-    if story.corroborated:
-        score += 3.0
-    if len(story.full_text) >= 700:
-        score += 2.0
-    elif len(story.full_text) >= 350:
-        score += 1.0
-
-    # Reward drama, mysteries, controversies, engineering quirks, and human stakes
-    high_value_hooks = [
-        "mystery", "controversy", "lawsuit", "failed", "secret", "rare",
-        "first", "invented", "auction", "record", "dispute", "prototype",
-        "escapement", "tourbillon", "chronograph", "moonphase", "quartz",
-        "independent", "watchmaker", "vintage", "military", "submerged",
-        "accuracy", "complication", "patent", "mistake", "unexpected",
-    ]
-    for term in high_value_hooks:
-        if term in blob:
-            score += 0.85
-
-    # Slight preference for concise, punchy story titles
-    word_len = len(story.title.split())
-    if 5 <= word_len <= 14:
-        score += 1.0
-    return round(score, 2)
+    if any(k in blob for k in ("mistake", "failed", "recall", "flaw", "bug", "error", "broke", "wrong")):
+        return "mistake"
+    if any(k in blob for k in ("dispute", "controversy", "lawsuit", "fake", "forged", "auction", "debate", "claim")):
+        return "controversy"
+    if any(k in blob for k in ("gamble", "bet", "risk", "pivot", "acquired", "overhaul", "launched")):
+        return "gamble"
+    if any(k in blob for k in ("strange", "bizarre", "unusual", "quirk", "weird", "mystery", "hidden")):
+        return "bizarre"
+    return "invention"
 
 
-def discover_best_story(seen_ids: set[str]) -> CandidateStory:
-    """Discovers candidates online, reads full articles, verifies facts, and picks the strongest story."""
-    candidates: list[CandidateStory] = []
+def score_candidate_story(story: CandidateStory, history: dict[str, Any], now_ts: float) -> float:
+    """
+    Weighted scoring:
+    - Freshness (up to 25)
+    - Narrative tension / intrigue (up to 25)
+    - Concrete verifiable facts (up to 20)
+    - Human / industry / collector stakes (up to 15)
+    - Visual footage potential (up to 10)
+    - Subject novelty vs recent posts (up to 5, with penalties for repeats/fluff)
+    """
+    blob = f"{story.title} {story.full_text[:1500]}".lower()
+
+    fresh = _freshness_score(story.published_ts, now_ts)
+
+    tension_terms = ["controversy", "mystery", "dispute", "failed", "secret", "breakthrough", "challenge", "unusual", "risk", "clash"]
+    narrative = min(25.0, 8.0 + 3.4 * sum(1 for t in tension_terms if t in blob))
+
+    fact_count = len(story.verified_facts)
+    corrob_bonus = 4.0 if story.corroborated else 0.0
+    facts_pts = min(20.0, fact_count * 3.5 + corrob_bonus)
+
+    stakes_terms = ["watchmaker", "collector", "brand", "industry", "market", "price", "value", "accuracy", "history", "founder"]
+    stakes = min(15.0, 4.0 + 2.2 * sum(1 for s in stakes_terms if s in blob))
+
+    visual_terms = ["movement", "dial", "escapement", "chronograph", "tourbillon", "case", "bezel", "strap", "workshop", "moon"]
+    visual_pts = min(10.0, 4.0 + 1.5 * sum(1 for v in visual_terms if v in blob))
+
+    recent_subj = set(history.get("recent_subjects") or [])
+    story_subj = set(_extract_subject_tokens(f"{story.title} {story.full_text[:400]}"))
+    overlap_count = len(story_subj & recent_subj)
+    novelty = max(0.0, 5.0 - overlap_count * 1.5)
+
+    penalty = 0.0
+    if len(story.full_text) < 400:
+        penalty += 6.0
+    if overlap_count >= 3:
+        penalty += 8.0
+    if any(pr in blob for pr in ("press release", "announces new color", "now available in three colors")):
+        penalty += 5.0
+
+    total = fresh + narrative + facts_pts + stakes + visual_pts + novelty - penalty
+    return round(max(0.0, total), 2)
+
+
+def select_best_story(history: dict[str, Any]) -> CandidateStory:
+    seen_fps = set(history.get("seen_story_fps") or [])
+    now_ts = time.time()
+
+    raw_candidates: list[CandidateStory] = []
     for attempt in range(2):
-        check_budget("story_discovery")
-        candidates.extend(discover_rss_candidates())
-        candidates.extend(discover_reddit_candidates())
-        if len(candidates) < 4:
-            candidates.extend(discover_wikipedia_horology_candidates())
-        if candidates:
+        check_budget("discover_candidates")
+        raw_candidates.extend(discover_rss_stories())
+        raw_candidates.extend(discover_reddit_stories())
+        if len(raw_candidates) < 4:
+            raw_candidates.extend(discover_wikipedia_stories())
+        if raw_candidates:
             break
         if attempt == 0:
-            log("Retrying online discovery after brief pause...")
-            time.sleep(2.0)
+            time.sleep(1.5)
 
-    # Deduplicate by URL/title fingerprint
-    unique_candidates: list[CandidateStory] = []
-    batch_seen: set[str] = set()
-    for c in candidates:
-        fp = _story_fingerprint(c.title, c.url)
-        if fp in seen_ids or fp in batch_seen:
+    # Deduplicate by story fingerprint and rank recent items ahead of un-dated ones before reading
+    deduped: list[CandidateStory] = []
+    seen_in_run: set[str] = set()
+    for c in raw_candidates:
+        fp = _story_fp(c.title, c.url)
+        if fp in seen_fps or fp in seen_in_run:
             continue
-        batch_seen.add(fp)
-        unique_candidates.append(c)
+        seen_in_run.add(fp)
+        deduped.append(c)
 
-    random.shuffle(unique_candidates)
-    verified_stories: list[CandidateStory] = []
+    deduped.sort(key=lambda s: (s.published_ts or 0.0, len(s.snippet)), reverse=True)
 
-    for cand in unique_candidates[:10]:
-        check_budget("verify_candidates")
-        if read_and_verify_story(cand):
-            cand.score = score_story(cand)
-            verified_stories.append(cand)
-            log(f"Verified story (score={cand.score}, src={cand.source_name}): {cand.title}")
-        if len(verified_stories) >= 4:
+    verified: list[CandidateStory] = []
+    for cand in deduped[:12]:
+        check_budget("verify_story_pool")
+        if read_and_corroborate_story(cand):
+            cand.arc = _detect_story_arc(cand)
+            cand.score = score_candidate_story(cand, history, now_ts)
+            verified.append(cand)
+            log(
+                f"Candidate verified | score={cand.score} | arc={cand.arc} | "
+                f"corroborated={cand.corroborated} ({cand.corroboration_note}) | {cand.title}"
+            )
+        if len(verified) >= 5:
             break
 
-    if verified_stories:
-        verified_stories.sort(key=lambda s: s.score, reverse=True)
-        winner = verified_stories[0]
-        log(f"Selected story: '{winner.title}' from {winner.source_name} ({winner.url})")
-        return winner
+    if verified:
+        verified.sort(key=lambda s: s.score, reverse=True)
+        chosen = verified[0]
+        log(f"Chosen story: '{chosen.title}' (score={chosen.score}, url={chosen.url})")
+        return chosen
 
-    log("Live discovery/verification returned no unvisited story; using grounded historical fallback.")
+    fallback_fp = _story_fp(GROUNDED_HISTORICAL_FALLBACK["title"], GROUNDED_HISTORICAL_FALLBACK["url"])
+    if fallback_fp in seen_fps:
+        log("Note: fallback historical story was previously used; proceeding only because live sources returned no verified candidate.")
+
+    log("Live discovery returned no verified candidate; using grounded historical reference.")
     return CandidateStory(
-        title=EMERGENCY_VERIFIED_STORY["title"],
-        url=EMERGENCY_VERIFIED_STORY["url"],
-        source_name=EMERGENCY_VERIFIED_STORY["source_name"],
-        snippet=EMERGENCY_VERIFIED_STORY["body"][:260],
-        full_text=EMERGENCY_VERIFIED_STORY["body"],
-        score=5.0,
+        title=GROUNDED_HISTORICAL_FALLBACK["title"],
+        url=GROUNDED_HISTORICAL_FALLBACK["url"],
+        source_name=GROUNDED_HISTORICAL_FALLBACK["source_name"],
+        snippet=GROUNDED_HISTORICAL_FALLBACK["body"][:260],
+        full_text=GROUNDED_HISTORICAL_FALLBACK["body"],
+        published_ts=GROUNDED_HISTORICAL_FALLBACK["published_ts"],
         corroborated=True,
-        verified_facts=list(EMERGENCY_VERIFIED_STORY["facts"]),
+        corroboration_note="curated historical reference",
+        verified_facts=list(GROUNDED_HISTORICAL_FALLBACK["facts"]),
+        arc=GROUNDED_HISTORICAL_FALLBACK["arc"],
+        score=12.0,
+        is_fallback=True,
     )
 
 
 # ==============================================================================
-# STEP 4: WRITE SCRIPT FROM THE VERIFIED STORY
+# STEP 4: STORY-ARC SCRIPTWRITING (NO GENERIC TEMPLATE OR AI FILLER)
 # ==============================================================================
 
-def _strip_banned_and_clean(text: str) -> str:
-    out = re.sub(r"\s+", " ", (text or "")).strip()
-    for phrase in BANNED_PHRASES:
-        out = re.sub(re.escape(phrase), "", out, flags=re.IGNORECASE).strip(" ,.-:")
-    return out
+def _clean_line(s: str) -> str:
+    txt = re.sub(r"\s+", " ", (s or "")).strip()
+    low = txt.lower()
+    for bad in BANNED_PHRASES:
+        if bad in low:
+            txt = re.sub(re.escape(bad), "", txt, flags=re.IGNORECASE).strip(" ,.-:")
+    return txt
 
 
-def _maybe_polish_story_script(story: CandidateStory, baseline_scenes: list[str]) -> list[str] | None:
-    """Optional free-tier LLM phrasing polish strictly bound to the read article."""
-    facts_block = "\n".join(f"- {f}" for f in story.verified_facts[:5])
+def _llm_story_editor(story: CandidateStory, arc_beats: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
+    """Optional free-tier LLM story editor bound strictly to verified facts."""
+    facts_str = "\n".join(f"- {f}" for f in story.verified_facts[:5])
+    beat_skeleton = "\n".join(f"- {role}: {draft}" for role, draft in arc_beats)
     prompt = (
-        "You are a sharp horology journalist writing a 50-second Instagram Reel script (105-135 words total) "
-        "based ONLY on the story and facts below.\n"
-        f"Story title: {story.title}\n"
+        "You are a sharp horology journalist editing a 45-60 second Instagram Reel (105-135 spoken words total).\n"
+        f"Story: {story.title}\n"
+        f"Narrative arc: {story.arc}\n"
         f"Source: {story.source_name}\n"
-        f"Verified facts:\n{facts_block}\n"
-        f"Article excerpt: {story.full_text[:1100]}\n\n"
-        "Rules:\n"
-        "- Return ONLY JSON: {\"scenes\": [\"scene 1\", \"scene 2\", \"scene 3\", \"scene 4\"]}\n"
-        "- Scene 1 must hook the viewer in 1-2 seconds with intrigue, irony, or a sharp tension.\n"
-        "- Include real details from the story; never invent prices, quotes, or facts not supported above.\n"
-        "- Sound like a smart, funny watch nerd telling a friend—dry wit is great, never cheesy.\n"
-        "- Do NOT use listicle cliches ('here are three things', 'point number one', 'let's dive into', "
-        "'in conclusion', 'save this for your next rabbit hole').\n"
-        "- Use punctuation (commas, dashes, ellipses) so text-to-speech breathes naturally."
+        f"Verified facts:\n{facts_str}\n"
+        f"Draft beats:\n{beat_skeleton}\n\n"
+        "Rewrite into 4 tight spoken sections matching the story arc. "
+        "Sound like a smart, funny, slightly irreverent watch writer talking to a friend—use real details "
+        "from the facts above, never invent prices/quotes/claims, never use listicle cliches or generic "
+        "AI filler phrases, and use punctuation for natural spoken pauses.\n"
+        "Return ONLY valid JSON: {\"scenes\": [{\"role\": \"hook\", \"narration\": \"...\"}, ...]}"
     )
 
     if GEMINI_KEY:
@@ -673,23 +882,27 @@ def _maybe_polish_story_script(story: CandidateStory, baseline_scenes: list[str]
                     params={"key": GEMINI_KEY},
                     json={
                         "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
+                        "generationConfig": {"temperature": 0.75, "responseMimeType": "application/json"},
                     },
-                    timeout=35,
+                    timeout=30,
                 )
                 if r.status_code == 200:
                     raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
                     s, e = raw.find("{"), raw.rfind("}")
                     if s != -1 and e > s:
-                        sc = json.loads(raw[s : e + 1]).get("scenes")
-                        if isinstance(sc, list) and len(sc) >= 3:
-                            lines = [_strip_banned_and_clean(str(x)) for x in sc if _strip_banned_and_clean(str(x))]
-                            wc = sum(len(x.split()) for x in lines)
-                            if 90 <= wc <= 155:
-                                log(f"Script shaped via Gemini [{model}] ({wc} words).")
-                                return lines
+                        sc_list = json.loads(raw[s : e + 1]).get("scenes")
+                        if isinstance(sc_list, list) and len(sc_list) >= 3:
+                            out = [
+                                (str(x.get("role") or "detail").strip(), _clean_line(str(x.get("narration") or "")))
+                                for x in sc_list
+                                if _clean_line(str(x.get("narration") or ""))
+                            ]
+                            wc = sum(len(n.split()) for _, n in out)
+                            if 95 <= wc <= 150:
+                                log(f"Story edited via Gemini [{model}] ({wc} words).")
+                                return out
             except Exception as exc:
-                log(f"Gemini [{model}] optional polish skipped: {exc}")
+                log(f"Gemini [{model}] optional edit skipped: {exc}")
 
     if GH_MODELS_TOKEN:
         for model in ("openai/gpt-4o-mini", "openai/gpt-4.1-mini"):
@@ -703,100 +916,157 @@ def _maybe_polish_story_script(story: CandidateStory, baseline_scenes: list[str]
                     },
                     json={
                         "model": model,
-                        "temperature": 0.7,
+                        "temperature": 0.75,
                         "messages": [{"role": "user", "content": prompt}],
                     },
-                    timeout=35,
+                    timeout=30,
                 )
                 if r.status_code == 200:
                     raw = r.json()["choices"][0]["message"]["content"]
                     s, e = raw.find("{"), raw.rfind("}")
                     if s != -1 and e > s:
-                        sc = json.loads(raw[s : e + 1]).get("scenes")
-                        if isinstance(sc, list) and len(sc) >= 3:
-                            lines = [_strip_banned_and_clean(str(x)) for x in sc if _strip_banned_and_clean(str(x))]
-                            wc = sum(len(x.split()) for x in lines)
-                            if 90 <= wc <= 155:
-                                log(f"Script shaped via GitHub Models [{model}] ({wc} words).")
-                                return lines
+                        sc_list = json.loads(raw[s : e + 1]).get("scenes")
+                        if isinstance(sc_list, list) and len(sc_list) >= 3:
+                            out = [
+                                (str(x.get("role") or "detail").strip(), _clean_line(str(x.get("narration") or "")))
+                                for x in sc_list
+                                if _clean_line(str(x.get("narration") or ""))
+                            ]
+                            wc = sum(len(n.split()) for _, n in out)
+                            if 95 <= wc <= 150:
+                                log(f"Story edited via GitHub Models [{model}] ({wc} words).")
+                                return out
             except Exception as exc:
-                log(f"GitHub Models [{model}] optional polish skipped: {exc}")
+                log(f"GitHub Models [{model}] optional edit skipped: {exc}")
 
-    return baseline_scenes
+    return None
 
 
-def write_story_script(story: CandidateStory) -> list[StoryScene]:
-    """Writes a 100-140 word (~45-65s) documentary narration grounded strictly in the read story."""
+def _fit_word_budget(lines: list[tuple[str, str]], target_min: int = 100, target_max: int = 140) -> list[tuple[str, str]]:
+    """Ensures spoken word count lands squarely in 100-140 words without padding fluff."""
+    total = sum(len(n.split()) for _, n in lines)
+    if total > target_max:
+        trimmed: list[tuple[str, str]] = []
+        running = 0
+        for role, txt in lines:
+            words = txt.split()
+            if running + len(words) <= target_max:
+                trimmed.append((role, txt))
+                running += len(words)
+            else:
+                keep = max(0, target_max - running)
+                if keep >= 8:
+                    short_txt = " ".join(words[:keep]).rstrip(",;:- ")
+                    if not short_txt.endswith((".", "!", "?")):
+                        short_txt += "."
+                    trimmed.append((role, short_txt))
+                    running += keep
+                break
+        return trimmed if trimmed else lines
+    return lines
+
+
+def build_story_script(story: CandidateStory) -> list[StoryScene]:
+    """Builds a story-arc script (100-140 words) tailored to what went down in the story."""
     facts = story.verified_facts or [story.snippet or story.title]
-    fact_1 = re.sub(r"\s+", " ", facts[0]).strip()
-    fact_2 = re.sub(r"\s+", " ", facts[1] if len(facts) > 1 else story.snippet or fact_1).strip()
-    fact_3 = re.sub(r"\s+", " ", facts[2] if len(facts) > 2 else fact_1).strip()
+    f0 = re.sub(r"\s+", " ", facts[0]).strip()
+    f1 = re.sub(r"\s+", " ", facts[1] if len(facts) > 1 else story.snippet or f0).strip()
+    f2 = re.sub(r"\s+", " ", facts[2] if len(facts) > 2 else f0).strip()
 
-    # Trim overly long extracted sentences cleanly to sentence boundary
-    def _trim_sentence(s: str, max_chars: int = 165) -> str:
-        if len(s) <= max_chars:
+    def _cap_clause(s: str, limit: int = 150) -> str:
+        if len(s) <= limit:
             return s
-        cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(",;:- ")
-        return cut + "."
+        part = s[:limit].rsplit(" ", 1)[0].rstrip(",;:- ")
+        return part + "."
 
-    f1 = _trim_sentence(fact_1, 165)
-    f2 = _trim_sentence(fact_2, 165)
-    f3 = _trim_sentence(fact_3, 155)
+    c0, c1, c2 = _cap_clause(f0, 145), _cap_clause(f1, 145), _cap_clause(f2, 135)
+    short_subj = story.title[:70].rsplit(" ", 1)[0].strip() if len(story.title) > 70 else story.title
 
-    short_title = re.sub(r"\s+", " ", story.title).strip()
-    if len(short_title) > 75:
-        short_title = short_title[:75].rsplit(" ", 1)[0].strip()
+    if story.arc == "mistake":
+        arc_draft = [
+            ("hook", f"A single slip-up on {short_subj} turned a routine watch plan into a textbook cautionary tale."),
+            ("mistake", f"{c0} When parts, tolerances, or assumptions miss the mark on paper, the movement notices immediately."),
+            ("consequence", f"{c1} Collectors and watchmakers still point to the fallout because nothing exposes engineering like a flaw."),
+            ("payoff", f"{c2} Turns out the mistakes we argue about usually teach more than the spotless catalog launches."),
+        ]
+    elif story.arc == "controversy":
+        arc_draft = [
+            ("hook", f"Mention {short_subj} in a room full of watch nerds, and watch the polite conversation evaporate."),
+            ("dispute", f"{c0} Different sides read the same details very differently, and nobody concedes easily."),
+            ("evidence", f"{c1} {c2}"),
+            ("payoff", "Half the fun of collecting is realizing certainty is rare—and opinions are practically free."),
+        ]
+    elif story.arc == "gamble":
+        arc_draft = [
+            ("hook", f"Betting big on {short_subj} looked reckless right up until the numbers—or the market—proved otherwise."),
+            ("stakes", f"{c0} Big swings in watchmaking carry real cost, from tooling to brand reputation."),
+            ("outcome", f"{c1} {c2}"),
+            ("payoff", "Safe watches pay the bills, sure, yet the gambles are the ones people remember ten years later."),
+        ]
+    elif story.arc == "bizarre":
+        arc_draft = [
+            ("hook", f"At first glance, {short_subj} sounds like a dare someone lost at a watchmaker's bench."),
+            ("context", f"{c0} Behind the oddball surface sits real historical context most spec sheets skip."),
+            ("explanation", f"{c1} {c2}"),
+            ("payoff", "Weird ideas only survive in horology if there's real substance hiding under the novelty."),
+        ]
+    else:
+        arc_draft = [
+            ("hook", f"Solving {short_subj} required fighting physics that refuses to cut watchmakers any slack."),
+            ("problem", f"{c0} Every gear ratio, spring, and tolerance pushes back when you chase precision on the wrist."),
+            ("breakthrough", f"{c1} {c2}"),
+            ("payoff", "A quartz chip keeps time for pennies, yet mechanical problem-solving still hooks people for life."),
+        ]
 
-    baseline_lines = [
-        f"There's a story behind {short_title} that sounds too weird to be real... until you check the record. "
-        f"Because {story.source_name} isn't making this up.",
-        f"{f1} It's the kind of detail watch brochures gloss over, yet it changes how the whole piece reads.",
-        f"{f2} {f3}",
-        "Funny how a tiny mechanical or historical twist can turn an ordinary timepiece into a story people argue about for decades. "
-        "That's the real hook of horology.",
-    ]
+    edited = _llm_story_editor(story, arc_draft) or arc_draft
+    fitted = _fit_word_budget(edited, target_min=100, target_max=140)
 
-    final_lines = _maybe_polish_story_script(story, baseline_lines) or baseline_lines
+    # Top up gently from verified facts if under 100 words
+    wc = sum(len(t.split()) for _, t in fitted)
+    if wc < 100 and len(fitted) >= 2:
+        extra = f" Reported via {story.source_name}, the details show how small mechanical choices echo across the whole hobby."
+        role_last, txt_last = fitted[-1]
+        fitted[-1] = (role_last, f"{txt_last}{extra}")
 
-    # Keep total spoken word count comfortably around 100-140 words
     scenes: list[StoryScene] = []
-    for idx, raw_line in enumerate(final_lines[:5]):
-        line = _strip_banned_and_clean(raw_line)
-        if not line:
+    for idx, (role, narration) in enumerate(fitted[:5]):
+        clean = _clean_line(narration)
+        if not clean:
             continue
         scenes.append(
             StoryScene(
                 scene_num=idx + 1,
-                narration=line,
-                # Only use a gentle slow push-in on opening hook and closing beat
-                subtle_push_in=(idx in (0, len(final_lines[:5]) - 1)),
+                role=role,
+                narration=clean,
+                # Only use a slow linear push-in on the opening hook or final payoff shot
+                subtle_push_in=(idx == 0 or idx == len(fitted[:5]) - 1),
             )
         )
 
-    total_words = sum(len(sc.narration.split()) for sc in scenes)
-    log(f"Script ready: {len(scenes)} scenes, {total_words} spoken words.")
+    final_wc = sum(len(s.narration.split()) for s in scenes)
+    log(f"Script ready: arc={story.arc}, scenes={len(scenes)}, words={final_wc}")
     return scenes
 
 
-def build_reel_caption(story: CandidateStory, scenes: list[StoryScene]) -> str:
-    first_sent = scenes[0].narration.split(".")[0].strip() if scenes else story.title
+def build_caption(story: CandidateStory, scenes: list[StoryScene]) -> str:
+    opener = scenes[0].narration if scenes else story.title
     tags = "#horology #watches #watchmaking #watchcollector #watchhistory #thechronoarchive"
-    return f"{story.title}\n\n{first_sent}.\n\n{tags}"
+    return f"{story.title}\n\n{opener}\n\n{tags}"
 
 
 # ==============================================================================
 # VOICEOVER & TIMING (EDGE TTS + NATURAL PUNCTUATION PACING)
 # ==============================================================================
 
-async def _synth_edge_tts(text: str, out_file: Path, voice: str) -> None:
+async def _edge_tts_synth(text: str, out_mp3: Path, voice: str) -> None:
     comm = edge_tts.Communicate(text=text, voice=voice, rate="-3%")
-    await comm.save(str(out_file))
+    await comm.save(str(out_mp3))
 
 
-def _estimate_word_timings(narration: str, duration: float) -> list[tuple[str, float, float]]:
+def _estimate_scene_word_timings(narration: str, duration: float) -> list[tuple[str, float, float]]:
     tokens = [t for t in narration.split() if t.strip()]
     if not tokens:
-        return [("Watchmaking", 0.0, duration)]
+        return [("Horology", 0.0, duration)]
 
     weights: list[float] = []
     for tok in tokens:
@@ -804,11 +1074,11 @@ def _estimate_word_timings(narration: str, duration: float) -> list[tuple[str, f
         syl = max(1, len(re.findall(r"[aeiouyAEIOUY]+", letters)))
         w = float(syl) + 0.25
         if tok.endswith((",", ";", "—", "–")):
-            w += 0.7
+            w += 0.75
         elif tok.endswith((".", "!", "?")):
-            w += 1.0
+            w += 1.05
         elif "..." in tok:
-            w += 1.15
+            w += 1.2
         weights.append(w)
 
     total_w = sum(weights) or float(len(tokens))
@@ -824,94 +1094,101 @@ def _estimate_word_timings(narration: str, duration: float) -> list[tuple[str, f
     return out
 
 
-def generate_scene_voices(scenes: list[StoryScene], audio_dir: Path) -> None:
+def synthesize_voices(scenes: list[StoryScene], audio_dir: Path) -> None:
     audio_dir.mkdir(parents=True, exist_ok=True)
     for sc in scenes:
-        check_budget("voiceover")
+        check_budget("synthesize_voices")
         mp3_path = audio_dir / f"scene_{sc.scene_num:02d}.mp3"
         try:
-            asyncio.run(_synth_edge_tts(sc.narration, mp3_path, VOICE_NAME))
+            asyncio.run(_edge_tts_synth(sc.narration, mp3_path, VOICE_NAME))
         except Exception as exc:
             log(f"Edge TTS fallback voice on scene {sc.scene_num} ({exc})...")
             time.sleep(1.0)
-            asyncio.run(_synth_edge_tts(sc.narration, mp3_path, "en-US-GuyNeural"))
+            asyncio.run(_edge_tts_synth(sc.narration, mp3_path, "en-US-GuyNeural"))
 
         sc.audio_path = mp3_path
         sc.duration = get_media_duration(mp3_path)
-        sc.words = _estimate_word_timings(sc.narration, sc.duration)
+        sc.words = _estimate_scene_word_timings(sc.narration, sc.duration)
 
 
 # ==============================================================================
-# STEP 5: DERIVE VISUAL QUERIES FROM THE FINISHED SCRIPT & SOURCE FOOTAGE
+# STEP 5: SCENE-SPECIFIC VISUAL QUERIES (AFTER SCRIPT) + MEDIA HISTORY & LICENSING
 # ==============================================================================
 
-def derive_queries_from_narration(narration: str, story_title: str) -> list[str]:
-    """Generates 2-4 specific visual search terms directly from what each scene says."""
-    text = f"{narration} {story_title}".lower()
+def queries_for_scene(scene: StoryScene) -> list[str]:
+    """
+    Generates 2-4 visual queries strictly from that scene's narration & role—
+    never letting the overall story title force the same watch query onto every scene.
+    """
+    low = scene.narration.lower()
     queries: list[str] = []
 
-    concept_map: list[tuple[list[str], str]] = [
-        (["escapement", "pallet", "balance wheel", "hairspring", "oscillat"], "watch escapement movement macro"),
+    role_defaults: dict[str, list[str]] = {
+        "hook": ["luxury wristwatch macro dark", "mechanical watch dial close up", "watchmaker bench movement"],
+        "mistake": ["watchmaker loupe inspection", "mechanical gears close up", "vintage watch repair"],
+        "dispute": ["vintage watches collection", "watch dial macro", "watchmaker workbench"],
+        "evidence": ["watch movement macro", "clockwork gears metal", "analog watch dial"],
+        "stakes": ["watchmaking workshop bench", "luxury mechanical watch", "metal gears macro"],
+        "outcome": ["classic wristwatch dial", "mechanical watch movement", "watch hands close up"],
+        "context": ["vintage timepiece dial", "watchmaking tools bench", "historical clock mechanism"],
+        "explanation": ["watch escapement balance wheel", "mechanical movement gears", "precision metal parts"],
+        "problem": ["watch gears close up", "mainspring barrel watch", "watchmaker hands movement"],
+        "breakthrough": ["mechanical watch movement", "watch dial close up", "fine watchmaking"],
+        "consequence": ["watchmaker workshop", "vintage wristwatch", "clockwork gears"],
+        "payoff": ["luxury mechanical watch dark", "classic analog wristwatch", "watch movement macro"],
+    }
+
+    topic_triggers: list[tuple[list[str], str]] = [
+        (["escapement", "pallet", "balance wheel", "hairspring", "oscillat"], "watch escapement balance wheel"),
         (["gear", "gears", "mainspring", "torque", "spring", "barrel", "calibre", "caliber"], "mechanical watch gears movement"),
         (["watchmaker", "bench", "workshop", "assembled", "finishing", "loupe", "tweezers"], "watchmaker hands assembling watch"),
-        (["chronograph", "pusher", "stopwatch", "tachymeter", "split"], "chronograph watch dial macro"),
-        (["moon", "lunar", "moonphase", "night", "stars"], "moon phase night sky"),
+        (["chronograph", "pusher", "stopwatch", "tachymeter"], "chronograph watch dial macro"),
+        (["moon", "lunar", "moonphase", "night", "stars"], "full moon night sky"),
         (["gmt", "time zone", "travel", "world"], "world map clock travel"),
-        (["dive", "diver", "water", "depth", "ocean", "pressure", "submerged"], "deep ocean water underwater"),
+        (["dive", "diver", "water", "depth", "ocean", "pressure"], "deep ocean water underwater"),
         (["quartz", "battery", "crystal", "electronic"], "quartz watch movement macro"),
-        (["auction", "collector", "vintage", "dial", "patina", "antique", "old"], "vintage watch dial close up"),
-        (["rolex", "omega", "seiko", "patek", "cartier", "luxury", "gold", "steel"], "luxury mechanical watch close up"),
+        (["auction", "collector", "vintage", "dial", "patina", "antique"], "vintage watch dial close up"),
+        (["rolex", "omega", "seiko", "patek", "cartier", "gold", "steel"], "luxury mechanical watch close up"),
     ]
 
-    for triggers, q in concept_map:
-        if any(tr in text for tr in triggers) and q not in queries:
+    for triggers, q in topic_triggers:
+        if any(tr in low for tr in triggers) and q not in queries:
             queries.append(q)
-        if len(queries) >= 4:
-            break
-
-    # Extract meaningful content words from the scene narration itself if still < 3 queries
-    content_words = [
-        re.sub(r"[^a-z]", "", w.lower())
-        for w in narration.split()
-    ]
-    content_words = [w for w in content_words if len(w) >= 4 and w not in STOPWORDS]
-    if content_words and len(queries) < 3:
-        phrase = " ".join(content_words[:3])
-        if phrase not in queries:
-            queries.append(f"{phrase} watch")
-
-    for fallback_q in ("mechanical watch movement", "luxury watch macro", "watchmaker workbench"):
         if len(queries) >= 3:
             break
-        if fallback_q not in queries:
-            queries.append(fallback_q)
+
+    for dq in role_defaults.get(scene.role, ["mechanical watch movement", "watch dial close up", "watchmaker bench"]):
+        if len(queries) >= 4:
+            break
+        if dq not in queries:
+            queries.append(dq)
 
     return queries[:4]
 
 
-def populate_visual_queries_from_script(scenes: list[StoryScene], story_title: str) -> None:
+def assign_scene_visual_queries(scenes: list[StoryScene]) -> None:
     for sc in scenes:
-        sc.visual_queries = derive_queries_from_narration(sc.narration, story_title)
-        log(f"Scene {sc.scene_num} visual queries: {sc.visual_queries}")
+        sc.visual_queries = queries_for_scene(sc)
+        log(f"Scene {sc.scene_num} ({sc.role}) queries: {sc.visual_queries}")
 
 
-def _fetch_pexels_clip(query: str, used_ids: set[str], out_dir: Path, idx: int) -> MediaAsset | None:
+def _search_pexels(query: str, blocked_ids: set[str], out_dir: Path, scene_num: int) -> MediaAsset | None:
     if not PEXELS_API_KEY:
         return None
     try:
-        resp = _http_get_with_retry(
+        resp = _http_get(
             "https://api.pexels.com/videos/search",
-            params={"query": query, "per_page": 7, "size": "medium"},
+            params={"query": query, "per_page": 8, "size": "medium"},
             headers={"Authorization": PEXELS_API_KEY},
-            timeout=15,
+            timeout=12,
             retries=1,
         )
         for vid in resp.json().get("videos", []):
             vid_id = f"pexels:{vid.get('id')}"
-            if vid_id in used_ids:
+            if vid_id in blocked_ids:
                 continue
             dur = float(vid.get("duration") or 0)
-            if dur < 3.0 or dur > 50.0:
+            if dur < 3.0 or dur > 45.0:
                 continue
             files = [
                 vf for vf in vid.get("video_files", [])
@@ -919,10 +1196,10 @@ def _fetch_pexels_clip(query: str, used_ids: set[str], out_dir: Path, idx: int) 
             ]
             files.sort(key=lambda x: abs(int(x.get("width") or 1280) - 1080))
             for vf in files[:2]:
-                dl = _http_get_with_retry(vf["link"], timeout=25, retries=1)
-                if len(dl.content) > 16 * 1024 * 1024:
+                dl = _http_get(vf["link"], timeout=22, retries=1)
+                if len(dl.content) > 15 * 1024 * 1024:
                     continue
-                path = out_dir / f"vid_{idx}_{vid.get('id')}.mp4"
+                path = out_dir / f"s{scene_num}_px_{vid.get('id')}.mp4"
                 path.write_bytes(dl.content)
                 info = ffprobe_json(path)
                 v_st = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
@@ -931,36 +1208,48 @@ def _fetch_pexels_clip(query: str, used_ids: set[str], out_dir: Path, idx: int) 
                     continue
                 vw = int(v_st[0].get("width") or 1080)
                 vh = int(v_st[0].get("height") or 1920)
-                used_ids.add(vid_id)
-                return MediaAsset("video", path, vid_id, vw, vh, get_media_duration(path))
+                user_name = ((vid.get("user") or {}).get("name") or "Pexels contributor").strip()
+                page_url = (vid.get("url") or "https://www.pexels.com").strip()
+                return MediaAsset(
+                    kind="video",
+                    path=path,
+                    asset_id=vid_id,
+                    provider="Pexels",
+                    creator=user_name,
+                    license_name="Pexels License (free commercial/editorial use)",
+                    source_page_url=page_url,
+                    width=vw,
+                    height=vh,
+                    duration=get_media_duration(path),
+                )
     except Exception as exc:
-        log(f"Pexels query '{query}' error: {exc}")
+        log(f"Pexels search failed for '{query}': {exc}")
     return None
 
 
-def _fetch_pixabay_clip(query: str, used_ids: set[str], out_dir: Path, idx: int) -> MediaAsset | None:
+def _search_pixabay(query: str, blocked_ids: set[str], out_dir: Path, scene_num: int) -> MediaAsset | None:
     if not PIXABAY_API_KEY:
         return None
     try:
-        resp = _http_get_with_retry(
+        resp = _http_get(
             "https://pixabay.com/api/videos/",
-            params={"key": PIXABAY_API_KEY, "q": query, "per_page": 7, "safesearch": "true"},
-            timeout=15,
+            params={"key": PIXABAY_API_KEY, "q": query, "per_page": 8, "safesearch": "true"},
+            timeout=12,
             retries=1,
         )
         for hit in resp.json().get("hits", []):
             pid = f"pixabay:{hit.get('id')}"
-            if pid in used_ids:
+            if pid in blocked_ids:
                 continue
             vids = hit.get("videos", {})
             chosen = vids.get("medium") or vids.get("large") or {}
             url = chosen.get("url")
             if not url:
                 continue
-            dl = _http_get_with_retry(url, timeout=25, retries=1)
-            if len(dl.content) > 16 * 1024 * 1024:
+            dl = _http_get(url, timeout=22, retries=1)
+            if len(dl.content) > 15 * 1024 * 1024:
                 continue
-            path = out_dir / f"pb_{idx}_{hit.get('id')}.mp4"
+            path = out_dir / f"s{scene_num}_pb_{hit.get('id')}.mp4"
             path.write_bytes(dl.content)
             info = ffprobe_json(path)
             v_st = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
@@ -969,16 +1258,28 @@ def _fetch_pixabay_clip(query: str, used_ids: set[str], out_dir: Path, idx: int)
                 continue
             vw = int(v_st[0].get("width") or 1280)
             vh = int(v_st[0].get("height") or 720)
-            used_ids.add(pid)
-            return MediaAsset("video", path, pid, vw, vh, get_media_duration(path))
+            user_name = (hit.get("user") or "Pixabay contributor").strip()
+            page_url = (hit.get("pageURL") or "https://pixabay.com").strip()
+            return MediaAsset(
+                kind="video",
+                path=path,
+                asset_id=pid,
+                provider="Pixabay",
+                creator=user_name,
+                license_name="Pixabay Content License",
+                source_page_url=page_url,
+                width=vw,
+                height=vh,
+                duration=get_media_duration(path),
+            )
     except Exception as exc:
-        log(f"Pixabay query '{query}' error: {exc}")
+        log(f"Pixabay search failed for '{query}': {exc}")
     return None
 
 
-def _fetch_wikimedia_still(query: str, used_ids: set[str], out_dir: Path, idx: int) -> MediaAsset | None:
+def _search_wikimedia_still(query: str, blocked_ids: set[str], out_dir: Path, scene_num: int) -> MediaAsset | None:
     try:
-        resp = _http_get_with_retry(
+        resp = _http_get(
             "https://commons.wikimedia.org/w/api.php",
             params={
                 "action": "query",
@@ -987,16 +1288,16 @@ def _fetch_wikimedia_still(query: str, used_ids: set[str], out_dir: Path, idx: i
                 "gsrnamespace": 6,
                 "gsrlimit": 5,
                 "prop": "imageinfo",
-                "iiprop": "url|size|mime",
+                "iiprop": "url|size|mime|extmetadata",
                 "format": "json",
             },
-            timeout=15,
+            timeout=12,
             retries=1,
         )
         pages = resp.json().get("query", {}).get("pages", {})
         for page_id, pdata in pages.items():
             wid = f"wikimedia:{page_id}"
-            if wid in used_ids:
+            if wid in blocked_ids:
                 continue
             infos = pdata.get("imageinfo") or []
             if not infos:
@@ -1008,24 +1309,40 @@ def _fetch_wikimedia_still(query: str, used_ids: set[str], out_dir: Path, idx: i
             ih = int(info.get("height") or 0)
             if mime not in ("image/jpeg", "image/png", "image/webp") or not url or iw < 600 or ih < 400:
                 continue
-            dl = _http_get_with_retry(url, timeout=20, retries=1)
-            if len(dl.content) > 12 * 1024 * 1024:
+
+            extmeta = info.get("extmetadata") or {}
+            artist_raw = _clean_html(((extmeta.get("Artist") or {}).get("value")) or "Wikimedia contributor")
+            lic_short = _clean_html(((extmeta.get("LicenseShortName") or {}).get("value")) or "CC / Public Domain (verify)")
+            desc_url = f"https://commons.wikimedia.org/?curid={page_id}"
+
+            dl = _http_get(url, timeout=18, retries=1)
+            if len(dl.content) > 10 * 1024 * 1024:
                 continue
             ext = ".png" if "png" in mime else ".jpg"
-            path = out_dir / f"wk_{idx}_{page_id}{ext}"
+            path = out_dir / f"s{scene_num}_wk_{page_id}{ext}"
             path.write_bytes(dl.content)
             with Image.open(path) as im:
                 im.verify()
             with Image.open(path) as im:
                 aw, ah = im.size
-            used_ids.add(wid)
-            return MediaAsset("image", path, wid, aw, ah, 0.0)
+            return MediaAsset(
+                kind="image",
+                path=path,
+                asset_id=wid,
+                provider="Wikimedia Commons",
+                creator=artist_raw[:80],
+                license_name=lic_short[:80],
+                source_page_url=desc_url,
+                width=aw,
+                height=ah,
+                duration=0.0,
+            )
     except Exception as exc:
-        log(f"Wikimedia image query '{query}' error: {exc}")
+        log(f"Wikimedia still failed for '{query}': {exc}")
     return None
 
 
-def _wrap_text(text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
+def _wrap_lines(text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:
     words = text.split()
     if not words:
         return []
@@ -1034,7 +1351,7 @@ def _wrap_text(text: str, font: ImageFont.ImageFont, max_width: int) -> list[str
     for w in words[1:]:
         test = f"{cur} {w}"
         box = ImageDraw.Draw(Image.new("RGB", (10, 10))).textbbox((0, 0), test, font=font)
-        if (box[2] - box[0]) <= max_width:
+        if (box[2] - box[0]) <= max_w:
             cur = test
         else:
             lines.append(cur)
@@ -1043,62 +1360,104 @@ def _wrap_text(text: str, font: ImageFont.ImageFont, max_width: int) -> list[str
     return lines
 
 
-def _build_minimal_editorial_card(headline: str, out_png: Path) -> None:
-    """Rare last-resort dark-charcoal + warm-ivory + restrained-gold card."""
-    img = Image.new("RGB", (W, H), (15, 16, 19))
+def _render_editorial_card(headline: str, out_png: Path) -> None:
+    img = Image.new("RGB", (W, H), (14, 15, 18))
     draw = ImageDraw.Draw(img)
-    draw.line((W // 2 - 70, 860, W // 2 + 70, 860), fill=(198, 162, 92), width=3)
-    h_font = get_font(56, bold=True)
-    y = 905
-    for line in _wrap_text(headline, h_font, W - 220)[:3]:
-        box = draw.textbbox((0, 0), line, font=h_font)
-        draw.text(((W - (box[2] - box[0])) // 2, y), line, font=h_font, fill=(244, 239, 228))
-        y += 74
+    draw.line((W // 2 - 75, 865, W // 2 + 75, 865), fill=(198, 162, 92), width=3)
+    font = get_font(54, bold=True)
+    y = 910
+    for line in _wrap_lines(headline, font, W - 220)[:3]:
+        box = draw.textbbox((0, 0), line, font=font)
+        draw.text(((W - (box[2] - box[0])) // 2, y), line, font=font, fill=(244, 239, 228))
+        y += 72
     img.save(out_png, quality=95)
 
 
-def gather_scene_assets(scenes: list[StoryScene], story: CandidateStory, media_dir: Path) -> list[MediaAsset]:
+def select_scene_media(
+    scenes: list[StoryScene],
+    story: CandidateStory,
+    history: dict[str, Any],
+    media_dir: Path,
+) -> list[MediaAsset]:
+    """
+    Selects distinct media per scene while respecting persistent cross-run asset history.
+    If all candidates were recently used, relaxes history only after exhausting fresh ones.
+    """
     media_dir.mkdir(parents=True, exist_ok=True)
-    used_ids: set[str] = set()
+    historical_ids = set(history.get("recent_media_ids") or [])
+    run_used_ids: set[str] = set()
     assets: list[MediaAsset] = []
 
     for sc in scenes:
-        check_budget("footage_search")
+        check_budget("select_media")
         asset: MediaAsset | None = None
 
+        # Pass 1: avoid both current-run duplicates AND recent historical assets
+        strict_blocked = historical_ids | run_used_ids
         for q in sc.visual_queries:
-            asset = _fetch_pexels_clip(q, used_ids, media_dir, sc.scene_num)
+            asset = _search_pexels(q, strict_blocked, media_dir, sc.scene_num)
             if asset:
-                log(f"Scene {sc.scene_num}: video from Pexels [{q}] ({asset.asset_id})")
                 break
-            asset = _fetch_pixabay_clip(q, used_ids, media_dir, sc.scene_num)
+            asset = _search_pixabay(q, strict_blocked, media_dir, sc.scene_num)
             if asset:
-                log(f"Scene {sc.scene_num}: video from Pixabay [{q}] ({asset.asset_id})")
                 break
 
+        # Pass 2: if history is saturated, still avoid reusing the same clip inside this Reel
         if not asset:
             for q in sc.visual_queries:
-                asset = _fetch_wikimedia_still(q, used_ids, media_dir, sc.scene_num)
+                asset = _search_pexels(q, run_used_ids, media_dir, sc.scene_num)
                 if asset:
-                    log(f"Scene {sc.scene_num}: still from Wikimedia [{q}] ({asset.asset_id})")
+                    break
+                asset = _search_pixabay(q, run_used_ids, media_dir, sc.scene_num)
+                if asset:
                     break
 
+        # Pass 3: Wikimedia Commons still photography
         if not asset:
-            card_png = media_dir / f"card_{sc.scene_num}.png"
-            _build_minimal_editorial_card(story.title, card_png)
-            log(f"Scene {sc.scene_num}: minimal editorial card fallback.")
-            asset = MediaAsset("image", card_png, f"card_{sc.scene_num}", W, H, 0.0)
+            for q in sc.visual_queries:
+                asset = _search_wikimedia_still(q, run_used_ids, media_dir, sc.scene_num)
+                if asset:
+                    break
 
+        # Pass 4: rare clean editorial card fallback
+        if not asset:
+            card_png = media_dir / f"editorial_{sc.scene_num}.png"
+            _render_editorial_card(story.title, card_png)
+            asset = MediaAsset(
+                kind="image",
+                path=card_png,
+                asset_id=f"card_{sc.scene_num}",
+                provider="Local Editorial Card",
+                creator="The Chrono Archive",
+                license_name="Original Editorial Graphic",
+                source_page_url="local://editorial-card",
+                width=W,
+                height=H,
+                duration=0.0,
+            )
+
+        run_used_ids.add(asset.asset_id)
         assets.append(asset)
+        log(
+            f"Scene {sc.scene_num} asset -> {asset.asset_id} ({asset.provider}) | "
+            f"creator='{asset.creator}' | license='{asset.license_name}' | url={asset.source_page_url}"
+        )
 
     return assets
 
 
+def log_attribution_manifest(story: CandidateStory, assets: list[MediaAsset]) -> None:
+    log("=== ATTRIBUTION & SOURCE RECORD ===")
+    log(f"Story Source: {story.source_name} | {story.url} | corroborated={story.corroborated}")
+    for idx, a in enumerate(assets, start=1):
+        log(f"  Scene {idx}: id={a.asset_id} | creator={a.creator} | license={a.license_name} | ref={a.source_page_url}")
+
+
 # ==============================================================================
-# CAPTIONS (NATURAL PHRASE CHUNKS, SAFE MARGINS, SELECTIVE KEYWORD HIGHLIGHT)
+# CAPTIONS (NATURAL PHRASE GROUPINGS, SAFE MARGINS, SELECTIVE WORD HIGHLIGHT)
 # ==============================================================================
 
-def _ass_ts(sec: float) -> str:
+def _fmt_ass_ts(sec: float) -> str:
     sec = max(0.0, sec)
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
@@ -1106,23 +1465,22 @@ def _ass_ts(sec: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def _pick_highlight_word(group: list[tuple[str, float, float]]) -> int:
-    best_idx = -1
+def _choose_highlight_index(phrase: list[tuple[str, float, float]]) -> int:
+    best_i = -1
     best_len = 0
-    for i, (tok, _, _) in enumerate(group):
+    for i, (tok, _, _) in enumerate(phrase):
         clean = re.sub(r"[^A-Za-z0-9-]", "", tok)
         if len(clean) >= 6 and clean.lower() not in STOPWORDS and len(clean) > best_len:
             best_len = len(clean)
-            best_idx = i
-    return best_idx
+            best_i = i
+    return best_i
 
 
-def write_editorial_captions_ass(scenes: list[StoryScene], out_ass: Path) -> None:
+def write_captions_ass(scenes: list[StoryScene], out_ass: Path) -> None:
     """
-    Writes clean, readable phrase-grouped captions in ASS format:
-    - Natural phrase groupings respecting commas/clauses/sentence ends
-    - Not all-caps; clean warm ivory with subtle gold accent on at most one key word per phrase
-    - Safe bottom margin for Instagram Reel UI
+    Natural phrase-grouped captions (never chopping arbitrary 3-word slices across
+    clauses), clean warm-ivory typography with subtle gold accent on at most one
+    key word per phrase, and generous safe margins for Instagram Reel UI.
     """
     header = """[Script Info]
 ScriptType: v4.00+
@@ -1133,7 +1491,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Editorial,DejaVu Sans,50,&H00E4EFF4,&H005CA2C6,&H00100E0B,&H7009090B,-1,0,0,0,100,100,0.4,0,1,3,1.5,2,115,115,340,1
+Style: DocCaption,DejaVu Sans,50,&H00E4EFF4,&H005CA2C6,&H00100E0B,&H7009090B,-1,0,0,0,100,100,0.4,0,1,3,1.5,2,115,115,345,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1142,35 +1500,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     cursor = 0.0
 
     for sc in scenes:
-        words = sc.words or _estimate_word_timings(sc.narration, sc.duration)
+        words = sc.words or _estimate_scene_word_timings(sc.narration, sc.duration)
         phrases: list[list[tuple[str, float, float]]] = []
         buf: list[tuple[str, float, float]] = []
 
-        for tok, w_s, w_e in words:
-            buf.append((tok, w_s, w_e))
-            clause_break = tok.endswith((",", ";", ".", "!", "?", "—", "–")) or tok.endswith("...")
-            line_chars = sum(len(x[0]) for x in buf) + max(0, len(buf) - 1)
-            if (clause_break and len(buf) >= 2) or len(buf) >= 7 or line_chars >= 38:
+        for tok, ws, we in words:
+            buf.append((tok, ws, we))
+            ends_clause = tok.endswith((",", ";", ".", "!", "?", "—", "–")) or tok.endswith("...")
+            char_count = sum(len(x[0]) for x in buf) + max(0, len(buf) - 1)
+            if (ends_clause and len(buf) >= 2) or len(buf) >= 7 or char_count >= 38:
                 phrases.append(buf)
                 buf = []
         if buf:
             phrases.append(buf)
 
-        for grp in phrases:
-            start_abs = cursor + grp[0][1]
-            end_abs = max(start_abs + 0.35, cursor + grp[-1][2])
-            hi_idx = _pick_highlight_word(grp)
+        for phrase in phrases:
+            start_abs = cursor + phrase[0][1]
+            end_abs = max(start_abs + 0.35, cursor + phrase[-1][2])
+            hi_idx = _choose_highlight_index(phrase)
 
-            rendered_tokens: list[str] = []
-            for idx_w, (tok, _, _) in enumerate(grp):
+            parts: list[str] = []
+            for idx_w, (tok, _, _) in enumerate(phrase):
                 safe = tok.replace("{", "").replace("}", "")
                 if idx_w == hi_idx:
-                    rendered_tokens.append(r"{\c&H005CA2C6&}" + safe + r"{\c&H00E4EFF4&}")
+                    parts.append(r"{\c&H005CA2C6&}" + safe + r"{\c&H00E4EFF4&}")
                 else:
-                    rendered_tokens.append(safe)
+                    parts.append(safe)
 
             lines.append(
-                f"Dialogue: 0,{_ass_ts(start_abs)},{_ass_ts(end_abs)},Editorial,,0,0,0,,{' '.join(rendered_tokens)}"
+                f"Dialogue: 0,{_fmt_ass_ts(start_abs)},{_fmt_ass_ts(end_abs)},DocCaption,,0,0,0,,{' '.join(parts)}"
             )
 
         cursor += sc.duration
@@ -1179,15 +1537,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # ==============================================================================
-# VIDEO ASSEMBLY (STABLE SHOTS, STRAIGHT CUTS, OPTIONAL MUSIC, SINGLE ENCODE)
+# VIDEO EDITING & AUDIO MIXING (STABLE SHOTS, REAL PUSH-IN WHEN ENABLED)
 # ==============================================================================
 
-def _stable_filter_for_scene(asset: MediaAsset, duration: float) -> str:
+def _scene_video_filter(scene: StoryScene, asset: MediaAsset) -> str:
     """
-    Zero swaying, zero bouncing, zero sinusoidal motion.
-    - Video clips: clean crop to 1080x1920 @ 30fps with subtle documentary color grade.
-    - Images: static by default; if subtle_push_in is True on an opening/closing beat,
-      a gentle 1.00 -> 1.04 linear push-in with no oscillation.
+    Stable documentary look:
+    - Zero swaying, bouncing, shaking, or sinusoidal drift.
+    - Video clips: clean scale + crop to 1080x1920 @ 30fps, subtle documentary grade.
+    - Still/card shots: static by default; if scene.subtle_push_in is True, animates
+      smoothly from zoom 1.00 to 1.04 over the scene duration with zero oscillation.
     """
     grade = "eq=contrast=1.05:brightness=-0.02:saturation=0.90,vignette=PI/6"
     if asset.kind == "video":
@@ -1196,25 +1555,27 @@ def _stable_filter_for_scene(asset: MediaAsset, duration: float) -> str:
             f"crop={W}:{H},fps={FPS},{grade},format=yuv420p"
         )
 
-    frames = max(30, int(round(duration * FPS)))
+    frames = max(30, int(round(scene.duration * FPS)))
+    denom = max(1, frames - 1)
+    zoom_expr = f"1.0+0.04*(on/{denom})" if scene.subtle_push_in else "1.0"
     return (
         f"scale=1620:2880:force_original_aspect_ratio=increase,"
         f"crop=1620:2880,"
-        f"zoompan=z='1.04':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
         f"d={frames}:s={W}x{H}:fps={FPS},{grade},format=yuv420p"
     )
 
 
-def _render_single_scene_clip(sc: StoryScene, asset: MediaAsset, out_mp4: Path) -> None:
-    dur = max(1.0, sc.duration)
-    vf = _stable_filter_for_scene(asset, dur)
+def _render_scene_video(scene: StoryScene, asset: MediaAsset, out_mp4: Path) -> None:
+    dur = max(1.0, scene.duration)
+    vf = _scene_video_filter(scene, asset)
 
     if asset.kind == "video":
         max_start = max(0.0, asset.duration - dur - 0.1)
-        start_at = random.uniform(0.0, max_start) if max_start > 0.25 else 0.0
+        start_sec = random.uniform(0.0, max_start) if max_start > 0.25 else 0.0
         run_ffmpeg(
             [
-                "-ss", f"{start_at:.3f}",
+                "-ss", f"{start_sec:.3f}",
                 "-stream_loop", "-1",
                 "-i", str(asset.path),
                 "-t", f"{dur:.3f}",
@@ -1226,7 +1587,7 @@ def _render_single_scene_clip(sc: StoryScene, asset: MediaAsset, out_mp4: Path) 
                 "-an",
                 str(out_mp4),
             ],
-            timeout=150,
+            timeout=120,
         )
     else:
         run_ffmpeg(
@@ -1242,11 +1603,11 @@ def _render_single_scene_clip(sc: StoryScene, asset: MediaAsset, out_mp4: Path) 
                 "-an",
                 str(out_mp4),
             ],
-            timeout=150,
+            timeout=120,
         )
 
 
-def _pick_optional_music() -> Path | None:
+def _find_local_music() -> Path | None:
     if not MUSIC_DIR.exists() or not MUSIC_DIR.is_dir():
         return None
     exts = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
@@ -1254,7 +1615,7 @@ def _pick_optional_music() -> Path | None:
     return random.choice(files) if files else None
 
 
-def render_documentary_reel(
+def render_final_reel(
     scenes: list[StoryScene],
     assets: list[MediaAsset],
     ass_path: Path,
@@ -1263,64 +1624,41 @@ def render_documentary_reel(
 ) -> Path:
     scene_clips: list[Path] = []
     for sc, asset in zip(scenes, assets):
-        check_budget("render_scenes")
-        clip_path = work_dir / f"scene_{sc.scene_num:02d}.mp4"
-        _render_single_scene_clip(sc, asset, clip_path)
-        scene_clips.append(clip_path)
+        check_budget("render_scene_clips")
+        clip_p = work_dir / f"scene_{sc.scene_num:02d}.mp4"
+        _render_scene_video(sc, asset, clip_p)
+        scene_clips.append(clip_p)
 
-    # Straight cuts concatenated cleanly
-    concat_vid_txt = work_dir / "concat_video.txt"
-    concat_vid_txt.write_text(
-        "\n".join(f"file '{p.resolve()}'" for p in scene_clips) + "\n",
-        encoding="utf-8",
-    )
-    joined_video = work_dir / "joined_video.mp4"
-    run_ffmpeg(
-        [
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(concat_vid_txt),
-            "-c", "copy",
-            str(joined_video),
-        ],
-        timeout=90,
-    )
+    vid_concat = work_dir / "concat_video.txt"
+    vid_concat.write_text("\n".join(f"file '{p.resolve()}'" for p in scene_clips) + "\n", encoding="utf-8")
+    joined_vid = work_dir / "joined_video.mp4"
+    run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(vid_concat), "-c", "copy", str(joined_vid)], timeout=90)
 
-    # Concatenate narration tracks in order
-    concat_aud_txt = work_dir / "concat_audio.txt"
-    concat_aud_txt.write_text(
+    aud_concat = work_dir / "concat_audio.txt"
+    aud_concat.write_text(
         "\n".join(f"file '{sc.audio_path.resolve()}'" for sc in scenes if sc.audio_path) + "\n",
         encoding="utf-8",
     )
     joined_voice = work_dir / "joined_voice.wav"
     run_ffmpeg(
-        [
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(concat_aud_txt),
-            "-c:a", "pcm_s16le",
-            "-ar", "44100",
-            "-ac", "1",
-            str(joined_voice),
-        ],
+        ["-f", "concat", "-safe", "0", "-i", str(aud_concat), "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "1", str(joined_voice)],
         timeout=90,
     )
 
     total_dur = get_media_duration(joined_voice)
     escaped_ass = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
-    music_path = _pick_optional_music()
-
-    check_budget("final_mux")
+    music_file = _find_local_music()
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
 
-    if music_path:
-        log(f"Mixing optional background music '{music_path.name}' at subtle 0.10 level.")
+    check_budget("final_encode")
+    if music_file:
+        log(f"Mixing local music '{music_file.name}' ducked to 0.10 under voiceover.")
         run_ffmpeg(
             [
-                "-i", str(joined_video),
+                "-i", str(joined_vid),
                 "-i", str(joined_voice),
                 "-stream_loop", "-1",
-                "-i", str(music_path),
+                "-i", str(music_file),
                 "-t", f"{total_dur:.3f}",
                 "-filter_complex",
                 f"[0:v]ass='{escaped_ass}',format=yuv420p[vout];"
@@ -1337,13 +1675,13 @@ def render_documentary_reel(
                 "-movflags", "+faststart",
                 str(final_mp4),
             ],
-            timeout=240,
+            timeout=180,
         )
     else:
-        log("No local music file in assets/music/; rendering clean voiceover without fake drone.")
+        log("No local music in assets/music/; rendering clean voiceover without synthetic drone.")
         run_ffmpeg(
             [
-                "-i", str(joined_video),
+                "-i", str(joined_vid),
                 "-i", str(joined_voice),
                 "-t", f"{total_dur:.3f}",
                 "-filter_complex",
@@ -1359,42 +1697,55 @@ def render_documentary_reel(
                 "-movflags", "+faststart",
                 str(final_mp4),
             ],
-            timeout=240,
+            timeout=180,
         )
 
     return final_mp4
 
 
 # ==============================================================================
-# VALIDATION & INSTAGRAM GRAPH API PUBLISHING
+# PUBLICATION SAFETY GATE, VALIDATION & INSTAGRAM GRAPH API PUBLISHING
 # ==============================================================================
 
-def validate_output_reel(path: Path) -> None:
-    if not path.exists() or path.stat().st_size < 250_000:
-        raise RuntimeError(f"Output Reel missing or too small: {path}")
+def verify_publication_safety_gate(story: CandidateStory, scenes: list[StoryScene], video_path: Path) -> None:
+    """Refuses to publish if sourcing is thin, script word count is off, or MP4 is invalid."""
+    if not story.verified_facts or len(story.verified_facts) < 2:
+        raise RuntimeError("Safety gate blocked publish: insufficient verified facts from source.")
 
-    info = ffprobe_json(path)
+    word_count = sum(len(s.narration.split()) for s in scenes)
+    if word_count < 85 or word_count > 165:
+        raise RuntimeError(f"Safety gate blocked publish: script word count ({word_count}) outside acceptable range.")
+
+    combined_script = " ".join(s.narration.lower() for s in scenes)
+    for bad in BANNED_PHRASES:
+        if bad in combined_script:
+            raise RuntimeError(f"Safety gate blocked publish: banned filler phrase detected ('{bad}').")
+
+    if not video_path.exists() or video_path.stat().st_size < 250_000:
+        raise RuntimeError(f"Safety gate blocked publish: output video missing or too small ({video_path}).")
+
+    info = ffprobe_json(video_path)
     streams = info.get("streams", [])
-    v_streams = [s for s in streams if s.get("codec_type") == "video"]
-    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
-    if not v_streams or not a_streams:
-        raise RuntimeError("Output Reel lacks valid video or audio streams")
+    v_st = [s for s in streams if s.get("codec_type") == "video"]
+    a_st = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_st or not a_st:
+        raise RuntimeError("Safety gate blocked publish: missing video or audio stream.")
 
-    vw = int(v_streams[0].get("width") or 0)
-    vh = int(v_streams[0].get("height") or 0)
-    vcodec = (v_streams[0].get("codec_name") or "").lower()
-    acodec = (a_streams[0].get("codec_name") or "").lower()
-    dur = get_media_duration(path)
+    vw = int(v_st[0].get("width") or 0)
+    vh = int(v_st[0].get("height") or 0)
+    vcodec = (v_st[0].get("codec_name") or "").lower()
+    acodec = (a_st[0].get("codec_name") or "").lower()
+    dur = get_media_duration(video_path)
 
     if (vw, vh) != (W, H) or vcodec != "h264" or acodec != "aac":
-        raise RuntimeError(f"Format mismatch: {vw}x{vh}, v={vcodec}, a={acodec}")
+        raise RuntimeError(f"Safety gate blocked publish: invalid media encoding ({vw}x{vh}, {vcodec}/{acodec}).")
     if dur < 15.0 or dur > 120.0:
-        raise RuntimeError(f"Unexpected duration: {dur:.1f}s")
+        raise RuntimeError(f"Safety gate blocked publish: duration out of bounds ({dur:.1f}s).")
 
-    log(f"Verified Reel output: {path} ({path.stat().st_size / (1024 * 1024):.2f} MB, {dur:.1f}s)")
+    log(f"Safety gate passed: {video_path} ({vw}x{vh}, {dur:.1f}s, {word_count} words).")
 
 
-def publish_reel(video_path: Path, caption: str) -> dict[str, Any]:
+def publish_to_instagram(video_path: Path, caption: str) -> dict[str, Any]:
     if not IG_USER_ID or not IG_TOKEN:
         raise RuntimeError("IG_USER_ID and IG_TOKEN are required when DRY_RUN is false.")
 
@@ -1420,7 +1771,7 @@ def publish_reel(video_path: Path, caption: str) -> dict[str, Any]:
     container_id = cdata.get("id")
     upload_url = cdata.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{container_id}"
     if not container_id:
-        raise RuntimeError(f"Missing container id: {cdata}")
+        raise RuntimeError(f"Missing container id from Instagram Graph API: {cdata}")
 
     with open(video_path, "rb") as fh:
         up_resp = requests.post(
@@ -1434,7 +1785,7 @@ def publish_reel(video_path: Path, caption: str) -> dict[str, Any]:
             data=fh,
             timeout=240,
         )
-    log(f"IG upload: {up_resp.status_code} {up_resp.text}")
+    log(f"IG resumable upload: {up_resp.status_code} {up_resp.text}")
     up_resp.raise_for_status()
 
     for i in range(30):
@@ -1447,11 +1798,11 @@ def publish_reel(video_path: Path, caption: str) -> dict[str, Any]:
         st_resp.raise_for_status()
         st = st_resp.json()
         code = st.get("status_code")
-        log(f"IG status check {i + 1}: {st}")
+        log(f"IG processing poll {i + 1}: {st}")
         if code == "FINISHED":
             break
         if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"IG container failed: {st}")
+            raise RuntimeError(f"Instagram processing failed: {st}")
         time.sleep(8)
     else:
         raise TimeoutError("Timed out waiting for Instagram media processing")
@@ -1461,7 +1812,7 @@ def publish_reel(video_path: Path, caption: str) -> dict[str, Any]:
         data={"creation_id": container_id, "access_token": IG_TOKEN},
         timeout=90,
     )
-    log(f"IG publish: {pub_resp.status_code} {pub_resp.text}")
+    log(f"IG media_publish: {pub_resp.status_code} {pub_resp.text}")
     pub_resp.raise_for_status()
     return pub_resp.json()
 
@@ -1475,45 +1826,89 @@ def main() -> None:
     if not DRY_RUN and (not IG_USER_ID or not IG_TOKEN):
         raise RuntimeError("Missing IG_USER_ID or IG_TOKEN.")
 
-    seen_ids = load_seen_stories()
-    story = discover_best_story(seen_ids)
-    scenes = write_story_script(story)
-    if len(scenes) < 3:
-        raise RuntimeError("Script produced fewer than 3 scenes.")
+    history = load_history()
 
-    populate_visual_queries_from_script(scenes, story.title)
-    caption = build_reel_caption(story, scenes)
+    if EXPLICIT_TOPIC:
+        clean_t = " ".join(EXPLICIT_TOPIC.split()).strip()
+        wiki_hit = _fetch_wikipedia_page_text(clean_t)
+        body = wiki_hit[0] if wiki_hit else f"Investigative notes on {clean_t} and its place in watchmaking."
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if len(s.strip()) > 35][:4] or [clean_t]
+        story = CandidateStory(
+            title=clean_t[:140],
+            url="explicit://topic",
+            source_name="Manual TOPIC Input",
+            snippet=body[:300],
+            full_text=body,
+            corroborated=bool(wiki_hit),
+            corroboration_note="explicit topic lookup" if wiki_hit else "single-input explicit topic",
+            verified_facts=sents,
+            arc=_detect_story_arc(CandidateStory(title=clean_t, url="explicit://topic", source_name="Manual", full_text=body)),
+            score=10.0,
+        )
+    else:
+        story = select_best_story(history)
+
+    scenes = build_story_script(story)
+    if len(scenes) < 3:
+        raise RuntimeError("Script generation produced fewer than 3 scenes.")
+
+    # Visual queries are derived ONLY after the story & script are finalized
+    assign_scene_visual_queries(scenes)
+    caption = build_caption(story, scenes)
 
     temp_dir = Path(tempfile.mkdtemp(prefix="chrono_doc_"))
     try:
         audio_dir = temp_dir / "audio"
         media_dir = temp_dir / "media"
-        ass_file = temp_dir / "subtitles.ass"
+        ass_path = temp_dir / "captions.ass"
         staged_mp4 = temp_dir / "staged_reel.mp4"
 
-        generate_scene_voices(scenes, audio_dir)
-        write_editorial_captions_ass(scenes, ass_file)
-        assets = gather_scene_assets(scenes, story, media_dir)
+        synthesize_voices(scenes, audio_dir)
+        write_captions_ass(scenes, ass_path)
+        assets = select_scene_media(scenes, story, history, media_dir)
+        log_attribution_manifest(story, assets)
 
-        render_documentary_reel(
+        render_final_reel(
             scenes=scenes,
             assets=assets,
-            ass_path=ass_file,
+            ass_path=ass_path,
             work_dir=temp_dir,
             final_mp4=staged_mp4,
         )
-        validate_output_reel(staged_mp4)
+
+        verify_publication_safety_gate(story, scenes, staged_mp4)
 
         OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(staged_mp4, OUTPUT_PATH)
-        validate_output_reel(OUTPUT_PATH)
+        verify_publication_safety_gate(story, scenes, OUTPUT_PATH)
+
+        # Update persistent history for seen stories, subjects, and used media assets
+        fp = _story_fp(story.title, story.url)
+        seen_fps = list(history.get("seen_story_fps") or [])
+        if fp not in seen_fps:
+            seen_fps.append(fp)
+        history["seen_story_fps"] = seen_fps
+
+        subj_list = list(history.get("recent_subjects") or [])
+        subj_list.extend(_extract_subject_tokens(f"{story.title} {story.full_text[:400]}"))
+        history["recent_subjects"] = subj_list
+
+        media_list = list(history.get("recent_media_ids") or [])
+        for a in assets:
+            if a.asset_id and not a.asset_id.startswith("card_"):
+                media_list.append(a.asset_id)
+        history["recent_media_ids"] = media_list
+
+        if story.is_fallback:
+            history["fallback_runs"] = int(history.get("fallback_runs") or 0) + 1
+
+        save_history(history)
 
         if DRY_RUN:
-            log(f"DRY_RUN enabled: saved validated Reel at {OUTPUT_PATH} without publishing.")
+            log(f"DRY_RUN enabled: validated Reel saved at {OUTPUT_PATH} without publishing.")
             return
 
-        result = publish_reel(OUTPUT_PATH, caption)
-        record_seen_story(story.title, story.url)
+        result = publish_to_instagram(OUTPUT_PATH, caption)
         log(f"Published Reel successfully. Media ID: {result.get('id')}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
