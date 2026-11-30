@@ -55,7 +55,7 @@ jobs:
       - name: Run bot
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          TTS_VOICE: en-US-ChristopherNeural
+          TTS_VOICE: en-US-AndrewNeural
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
