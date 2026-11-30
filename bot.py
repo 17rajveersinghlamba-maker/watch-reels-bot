@@ -6,6 +6,7 @@ Hodinkee article -> grounded 5-scene script -> AI vision image check
 -> GitHub Release asset -> Instagram Reels publish.
 """
 
+import base64
 import hashlib
 import html
 import json
@@ -46,7 +47,7 @@ TTS_VOICES = [
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip().strip('"').strip("'")
-GRAPH_API_BASE = os.getenv("GRAPH_API_BASE", "https://graph.instagram.com/v22.0").rstrip("/")
+GRAPH_API_BASE = os.getenv("GRAPH_API_BASE", "https://graph.facebook.com/v27.0").rstrip("/")
 PUBLIC_REEL_BASE_URL = os.getenv("PUBLIC_REEL_BASE_URL", "").strip().rstrip("/")
 GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
@@ -110,7 +111,9 @@ def clean_text(value):
 
 class ArticleParser(HTMLParser):
     SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "aside"}
-    RELATED_CONTAINERS = {"related", "recommended", "trending", "sidebar", "more-from", "promo", "newsletter"}
+    RELATED_CONTAINERS = {
+        "related", "recommended", "trending", "sidebar", "more-from", "promo", "newsletter"
+    }
 
     def __init__(self, base_url):
         super().__init__(convert_charrefs=True)
@@ -528,34 +531,41 @@ def image_score(item, hint, title, view):
     return score
 
 
-def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
-    """Ask Gemini vision if the image matches the article subject and scene narration."""
+def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, strict_hint=True):
+    """Return True if the image matches the article subject (and optionally the scene hint)."""
     if not GEMINI_KEY:
         return True
 
     mime = mimetypes.guess_type(str(img_path))[0] or "image/jpeg"
+    tmp_prev = img_path.with_name(f"{img_path.stem}_vision.jpg")
     try:
         with Image.open(img_path) as im:
             preview = im.copy()
             preview.thumbnail((768, 768))
-            tmp_prev = img_path.with_name(f"{img_path.stem}_vision.jpg")
             preview.convert("RGB").save(tmp_prev, "JPEG", quality=80)
-    except Exception:
-        return True
 
-    try:
-        img_bytes = tmp_prev.read_bytes()
-        import base64
-        b64 = base64.b64encode(img_bytes).decode("ascii")
+        b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
+
+        if strict_hint:
+            requirement = (
+                "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
+                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
+            )
+        else:
+            requirement = (
+                "Does this image show the ACTUAL watch/subject of the article (even from a different "
+                "angle/view than the narration) rather than an unrelated watch brand/model or random photo?"
+            )
+
         prompt = (
-            "You are checking visual correspondence for a watch Reel.\n"
+            "You are verifying visual correspondence for a watch Reel.\n"
             f"Article title: {article_title}\n"
             f"Scene narration: {voice_text}\n"
             f"Desired visual hint: {photo_hint}\n\n"
-            "Does this image show a watch or subject that genuinely fits the article and scene "
-            "without being an unrelated watch brand/model or random/off-topic image?\n"
-            "Reply with JSON only: {\"match\": true/false, \"reason\": \"short phrase\"}"
+            f"{requirement}\n"
+            'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
+
         for model in ["gemini-flash-latest", "gemini-flash-lite-latest"]:
             resp = SESSION.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -568,7 +578,7 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
                             {"inline_data": {"mime_type": mime, "data": b64}},
                         ],
                     }],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.15},
                 },
                 timeout=30,
             )
@@ -581,7 +591,10 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
             if start != -1 and end != -1:
                 verdict = json.loads(raw[start:end + 1])
                 matched = bool(verdict.get("match"))
-                log.info("Vision check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
+                log.info(
+                    "Vision check (%s, strict=%s): %s (%s)",
+                    model, strict_hint, matched, verdict.get("reason", ""),
+                )
                 return matched
     except Exception as exc:
         log.warning("Vision check skipped: %s", exc)
@@ -661,46 +674,73 @@ def compose_photo(source, output):
     background.save(output, "JPEG", quality=95)
 
 
-def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
+def download_scene_image(images, hint, title, view, voice_text, output, used_urls, verified_cache, seed):
+    """Pick a vision-verified image for the article subject; prefer unused + matching hint."""
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
-    fallback_composed = None
+    subject_verified_unused = None
+    subject_verified_any = None
 
-    for allow_reuse in (False, True):
-        for item in ranked[:10]:
-            url = item.get("url", "")
-            if not url or (url in used_urls and not allow_reuse):
+    for item in ranked[:7]:
+        url = item.get("url", "")
+        if not url:
+            continue
+        try:
+            response = SESSION.get(url, timeout=25)
+            if not response.ok or len(response.content) < 12000:
                 continue
+            temp = output.with_suffix(".download")
+            temp.write_bytes(response.content)
             try:
-                response = SESSION.get(url, timeout=25)
-                if not response.ok or len(response.content) < 12000:
-                    continue
-                temp = output.with_suffix(".download")
-                temp.write_bytes(response.content)
-                try:
-                    with Image.open(temp) as image:
-                        if is_usable_photo(image):
-                            compose_photo(image, output)
-                            if fallback_composed is None:
-                                fallback_composed = output.read_bytes()
-                            if verify_image_with_gemini(output, title, voice_text, hint):
-                                used_urls.add(url)
-                                log.info("Selected scene image: %s", url)
-                                return
-                finally:
-                    temp.unlink(missing_ok=True)
-            except Exception as exc:
-                log.warning("Image candidate failed: %s", exc)
+                with Image.open(temp) as image:
+                    if not is_usable_photo(image):
+                        continue
+                    compose_photo(image, output)
+                    composed_bytes = output.read_bytes()
 
-    if fallback_composed:
-        output.write_bytes(fallback_composed)
-        log.warning("Vision check fell back to best-scored image for scene %s.", seed)
+                    cached = verified_cache.get(url)
+                    if cached is False:
+                        continue
+
+                    if url not in used_urls and verify_image_with_gemini(
+                        output, title, voice_text, hint, strict_hint=True
+                    ):
+                        verified_cache[url] = True
+                        used_urls.add(url)
+                        log.info("Selected scene image (exact match): %s", url)
+                        return
+
+                    is_subj = cached if cached is True else verify_image_with_gemini(
+                        output, title, voice_text, hint, strict_hint=False
+                    )
+                    verified_cache[url] = is_subj
+                    if is_subj:
+                        if url not in used_urls and subject_verified_unused is None:
+                            subject_verified_unused = (url, composed_bytes)
+                        if subject_verified_any is None:
+                            subject_verified_any = (url, composed_bytes)
+            finally:
+                temp.unlink(missing_ok=True)
+        except Exception as exc:
+            log.warning("Image candidate failed: %s", exc)
+
+    if subject_verified_unused is not None:
+        url, composed_bytes = subject_verified_unused
+        output.write_bytes(composed_bytes)
+        used_urls.add(url)
+        log.info("Selected verified article subject image (unused): %s", url)
         return
 
-    log.warning("No usable article photo for scene %s; using editorial backdrop.", seed)
+    if subject_verified_any is not None:
+        url, composed_bytes = subject_verified_any
+        output.write_bytes(composed_bytes)
+        log.info("Reusing verified article subject image: %s", url)
+        return
+
+    log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -934,6 +974,7 @@ def main():
     scene_dir.mkdir(parents=True, exist_ok=True)
 
     used_urls = set()
+    verified_cache = {}
     scene_mp4s = []
     scene_durs = []
 
@@ -957,6 +998,7 @@ def main():
             voice_text,
             jpg,
             used_urls,
+            verified_cache,
             seed=idx,
         )
         write_ass(voice_text, dur, ass)
