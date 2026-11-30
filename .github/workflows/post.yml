@@ -1,4 +1,43 @@
-- name: Prepare public Reel release URL if IG secrets are set
+name: THE CHRONO ARCHIVE
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 12,18 * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: chrono-archive
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pillow edge-tts
+
+      - name: Prepare public Reel release URL if IG secrets are set
         id: ig_prep
         env:
           GH_TOKEN: ${{ github.token }}
@@ -23,3 +62,13 @@
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python -u bot.py
+
+      - name: Upload Reel artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chrono-archive-reel
+          path: |
+            reels/*.mp4
+            reels/*.json
+          if-no-files-found: ignore
