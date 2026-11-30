@@ -1,108 +1,70 @@
 name: THE CHRONO ARCHIVE
 
 on:
+  schedule:
+    - cron: "0 16 * * *"
   workflow_dispatch:
     inputs:
-      content_mode:
-        description: "reel or grid"
-        type: choice
-        options: [reel, grid]
-        default: reel
-      count:
-        description: "How many posts (1-10)"
-        type: string
+      reel_count:
+        description: "Number of Reels to generate (1-10)"
+        required: false
         default: "1"
       topic_query:
-        description: "Optional topic (reel: Hodinkee match, grid: theme)"
-        type: string
+        description: "Optional topic or article URL"
+        required: false
         default: ""
       publish:
-        description: "Post to Instagram"
-        type: boolean
-        default: true
-  schedule:
-    - cron: "0 12,18 * * *"
+        description: "Publish to Instagram (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
-  actions: write
-
-concurrency:
-  group: chrono-archive
-  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v7
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg and fonts
+      - name: Install system dependencies
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core gh
 
-      - name: Install Python packages
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests pillow edge-tts
 
-      - name: Prepare public release URL if IG secrets are set
-        id: ig_prep
+      - name: Run Chrono Archive bot
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
-        run: |
-          if [ -n "$IG_USER_ID" ] && [ -n "$IG_ACCESS_TOKEN" ]; then
-            gh release create latest-reel --repo "$REPO" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
-            echo "base_url=https://github.com/$REPO/releases/download/latest-reel" >> "$GITHUB_OUTPUT"
-          else
-            echo "base_url=" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Run bot
-        env:
-          CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
-          REEL_COUNT: ${{ github.event.inputs.count || '1' }}
-          TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
-          PUBLISH: ${{ github.event.inputs.publish || 'true' }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          TTS_VOICE: en-US-AndrewNeural
-          TTS_RATE: "+3%"
-          TTS_PITCH: "-2Hz"
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
-          GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
-          PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          REEL_COUNT: ${{ inputs.reel_count || '1' }}
+          TOPIC_QUERY: ${{ inputs.topic_query || '' }}
+          PUBLISH: ${{ inputs.publish || 'true' }}
         run: python -u bot.py
 
-      - name: Remember used articles (no repeats)
-        if: always()
+      - name: Commit updated reel history and outputs
         run: |
-          git config user.name "chrono-bot"
-          git config user.email "chrono-bot@users.noreply.github.com"
-          git add -f reels/used_articles.json || true
-          git diff --cached --quiet || (git commit -m "update used articles" && git push)
-
-      - name: Upload artifact
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: chrono-archive-output
-          path: |
-            reels/*.mp4
-            reels/*.jpg
-            reels/*.json
-          if-no-files-found: ignore
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A reels/ || true
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update reels and used articles [skip ci]"
+            git push
+          fi
