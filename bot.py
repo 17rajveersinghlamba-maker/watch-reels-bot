@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """THE CHRONO ARCHIVE — Watch-story Reel generator.
 
-Hodinkee article -> grounded 5-scene script -> scene image match (or web fallback)
--> neural TTS + subtle music bed -> editorial card render + crossfades
--> GitHub Release asset -> Instagram Reels publish.
+Supports:
+- Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
+- Batch generation of 1 to 10 Reels at once via REEL_COUNT
+- Conversational scripts + natural TTS + warm layered music bed
+- Scene-matched article photos with global web image fallback
+- Editorial card framing + crossfades + GitHub Release + Instagram Reels publish
 """
 
 import base64
@@ -29,14 +32,20 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "work"
 REELS = ROOT / "reels"
+MUSIC_DIR = ROOT / "music"
 USED_FILE = REELS / "used_articles.json"
 
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 
+REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1").strip() or "1")))
+TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
-TTS_RATE = os.getenv("TTS_RATE", "+3%").strip()
-TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz").strip()
+TTS_RATE = os.getenv("TTS_RATE", "+2%").strip()
+TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz").strip()
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.26").strip() or "0.26")
+
 TTS_VOICES = [
     TTS_VOICE,
     "en-US-AndrewNeural",
@@ -64,11 +73,11 @@ BAD_IMAGE_TERMS = (
 )
 
 HOOK_STYLES = [
-    "Lead with the most surprising verified fact in the article. Do not exaggerate it.",
-    "Open with a sharp collector question that the article can actually answer.",
-    "Start with the specific decision, engineering problem, or historical twist at the heart of the story.",
-    "Open with a counterintuitive detail, then explain why it matters to watch enthusiasts.",
-    "Start in the middle of the story with tension, not a generic introduction.",
+    "Drop a punchy collector tension or surprising article fact in the first 6 words—no throat-clearing.",
+    "Open like a sharp watch friend pointing out a detail everyone else walked past.",
+    "Start right on the weirdest or boldest design/engineering choice in the story.",
+    "Open with a quick 'wait a second' contrast from the article that makes people lean in.",
+    "Start mid-thought with real momentum—short, punchy, zero hype or buzzwords.",
 ]
 
 SESSION = requests.Session()
@@ -107,6 +116,14 @@ def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def prep_spoken_text(text):
+    """Shape punctuation and phrasing so neural TTS sounds natural and conversational."""
+    t = clean_text(text)
+    t = t.replace(" — ", ", ")
+    t = re.sub(r"\s+([,.!?])", r"\1", t)
+    return t.strip()
 
 
 class ArticleParser(HTMLParser):
@@ -302,7 +319,7 @@ def fetch_candidates():
         response.raise_for_status()
         parser = ArticleParser(response.url)
         parser.feed(response.text)
-        for link in parser.links[:30]:
+        for link in parser.links[:35]:
             if link not in seen:
                 seen.add(link)
                 candidates.append({
@@ -313,7 +330,7 @@ def fetch_candidates():
     except Exception as exc:
         log.warning("Latest-page discovery failed: %s", exc)
 
-    return candidates[:40]
+    return candidates[:50]
 
 
 def scrape_article(candidate):
@@ -343,12 +360,50 @@ def scrape_article(candidate):
         }
 
 
-def choose_article(candidates):
+def choose_article(candidates, picked_urls, topic_query=""):
     used = load_used()
-    fresh = [c for c in candidates if c.get("url") not in used]
-    pool = fresh or candidates
+    q = (topic_query or "").strip()
+
+    if q:
+        # Direct URL override
+        if q.startswith("http://") or q.startswith("https://"):
+            return {"title": "Selected Hodinkee Story", "url": q, "summary": ""}
+
+        q_low = q.lower()
+        terms = [t for t in re.findall(r"[a-z0-9]{2,}", q_low)]
+
+        def match_score(c):
+            blob = f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower()
+            s = 0
+            if q_low in blob:
+                s += 50
+            for t in terms:
+                if t in blob:
+                    s += 10
+            if c.get("url") in picked_urls:
+                s -= 1000
+            elif c.get("url") in used:
+                s -= 15
+            return s
+
+        ranked = sorted(candidates, key=match_score, reverse=True)
+        for c in ranked:
+            if c.get("url") not in picked_urls and match_score(c) > 0:
+                log.info("Matched topic '%s' -> %s", q, c.get("url"))
+                return c
+
+        # If no candidate matched directly, still return best unpicked candidate
+        for c in ranked:
+            if c.get("url") not in picked_urls:
+                log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
+                return c
+
+    fresh = [c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls]
+    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
+    pool = fresh or unpicked or candidates
     if not pool:
         raise RuntimeError("No Hodinkee articles were discovered.")
+
     pool = sorted(
         pool,
         key=lambda c: (
@@ -356,44 +411,45 @@ def choose_article(candidates):
             len(c.get("summary", "")),
         ),
         reverse=True,
-    )[:12]
+    )[:16]
     return random.choice(pool)
 
 
-def fallback_script(article):
+def fallback_script(article, topic_query=""):
     title = article["title"]
     excerpt = clean_text(article["text"])[:500]
     if not excerpt:
-        excerpt = "The article explores a watchmaking story worth a closer look."
+        excerpt = "The article digs into a watchmaking choice that most people miss."
+    focus_line = f" Focusing on {topic_query}." if topic_query else ""
     return {
         "title": title[:85],
         "caption": (
-            f"{title[:120]} — the detail behind the story. "
+            f"{title[:120]} — worth a closer look. "
             "#watches #horology #watchmaking #watchcollector"
         ),
         "scenes": [
             {
-                "voice": f"There's a detail in this story that deserves more attention. {title}.",
+                "voice": f"Wait a second—look closely at {title}.{focus_line} Something here isn't ordinary.",
                 "view": "front",
-                "photo_hint": title,
+                "photo_hint": f"{title} {topic_query}".strip(),
             },
             {
-                "voice": excerpt[:230],
+                "voice": excerpt[:210],
                 "view": "front",
-                "photo_hint": title + " dial design",
+                "photo_hint": f"{title} dial {topic_query}".strip(),
             },
             {
-                "voice": "And the interesting part is what this reveals about the decisions behind the watch.",
+                "voice": "What's cool is why they made that call—and what it changes on the wrist.",
                 "view": "back",
-                "photo_hint": title + " movement caseback",
+                "photo_hint": f"{title} caseback movement {topic_query}".strip(),
             },
             {
-                "voice": "That is what makes the story worth knowing: the details are doing more work than you might think.",
+                "voice": "Small design calls like this are usually what separate a forgettable watch from a keeper.",
                 "view": "detail",
-                "photo_hint": title + " watchmaking detail",
+                "photo_hint": f"{title} detail {topic_query}".strip(),
             },
             {
-                "voice": "Would this detail make you appreciate the watch more, or does it not change your opinion?",
+                "voice": "Would you wear this as-is, or is there one detail you'd change?",
                 "view": "front",
                 "photo_hint": title,
             },
@@ -401,42 +457,42 @@ def fallback_script(article):
     }
 
 
-def generate_script(article):
+def generate_script(article, topic_query="", batch_idx=0):
     if not GEMINI_KEY:
         log.warning("GEMINI_KEY missing; using grounded fallback script.")
-        return fallback_script(article)
+        return fallback_script(article, topic_query=topic_query)
 
     image_context = [
         clean_text(image.get("meta", ""))[:160]
         for image in article.get("images", [])[:12]
     ]
-    hook = random.choice(HOOK_STYLES)
-    prompt = f"""You are the lead writer for a premium watch-culture Instagram account.
-Create a high-retention vertical Reel script using ONLY the supplied article.
+    hook = HOOK_STYLES[(batch_idx + random.randint(0, len(HOOK_STYLES) - 1)) % len(HOOK_STYLES)]
+    focus_instruction = (
+        f"USER TOPIC FOCUS: Lean into '{topic_query}' where supported by the article.\n"
+        if topic_query else ""
+    )
 
-EDITORIAL GOAL:
-Make a watch enthusiast stop scrolling, learn something specific, and want to comment.
-Do not sound like an advertisement, press release, generic AI summary, or product listing.
+    prompt = f"""You are a sharp, knowledgeable watch enthusiast writing a spoken script for an Instagram Reel.
+Write like a real person talking to a fellow collector—natural, conversational, observant, never stiff or salesy.
 
-STRUCTURE:
-Exactly 5 scenes, 38-48 seconds spoken total (roughly 95-125 words).
-1. First 1-2 seconds: a specific curiosity gap or surprising article-backed fact.
-2. Explain the central story in plain language.
-3. Add the most interesting technical, historical, design, or human detail.
-4. Explain why collectors or watch fans should care.
-5. End with a natural, answerable question that invites opinions.
-
-RULES:
-- Every factual claim must be supported by the article text.
-- Never invent prices, specs, dates, materials, movement details, quotes, or availability.
-- Do not make up a watch brand/model if the article does not identify it.
-- Avoid filler such as "In the world of watches", "timeless elegance", or "game changer".
-- Use short spoken sentences and contractions. Vary sentence length.
-- No scene may repeat the previous scene's point.
-- Each photo_hint must describe a visible subject likely to match an article image.
+USE ONLY THE SUPPLIED ARTICLE:
+- Every fact, number, name, or detail must come straight from the article text.
+- Never invent prices, specs, dates, materials, movements, quotes, or availability.
+- Do not guess a watch brand or model if the article doesn't state it.
+{focus_instruction}
+HOW TO WRITE FOR SPOKEN AUDIO:
+- Exactly 5 scenes, ~36–46 seconds total spoken (roughly 95–120 words).
+- Scene 1 (Hook): Grab attention immediately with a real detail, tension, or surprise from the article. No "Hey guys", no "In the world of watches", no clickbait fluff.
+- Scene 2: Plain-spoken setup of what the story is actually about.
+- Scene 3: The sharpest technical, design, historical, or human detail from the piece.
+- Scene 4: Why watch people actually care—the collector takeaway.
+- Scene 5: A natural, specific question that invites a real comment.
+- Use contractions ("it's", "don't", "there's"), short sentences, and varied rhythm so it sounds spoken, not read.
+- Ban cliché AI/marketing phrases ("timeless elegance", "game changer", "testament to", "pinnacle", "elevates").
+- Each scene must move the story forward without repeating earlier points.
+- photo_hint must describe a concrete visual subject matching what's spoken in that scene.
 - view must be one of: front, back, detail, wrist, people, workshop.
-- Scene 1 must be compelling without misleading clickbait.
-- Caption: one concise hook sentence, source credit, then 3-5 relevant hashtags.
+- Caption: one crisp hook line, brief Hodinkee credit, and 3–5 relevant hashtags.
 - Return ONLY valid JSON:
 {{"title":"...", "caption":"...", "scenes":[{{"voice":"...", "view":"front", "photo_hint":"..."}}]}}
 
@@ -457,7 +513,7 @@ ARTICLE TEXT:
                         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                         "generationConfig": {
                             "responseMimeType": "application/json",
-                            "temperature": 0.75,
+                            "temperature": 0.85,
                         },
                     },
                     timeout=55,
@@ -479,7 +535,7 @@ ARTICLE TEXT:
                 if len(scenes) != 5:
                     raise ValueError("Gemini did not return exactly five scenes.")
                 for scene in scenes:
-                    scene["voice"] = clean_text(scene.get("voice"))
+                    scene["voice"] = prep_spoken_text(scene.get("voice"))
                     scene["photo_hint"] = clean_text(scene.get("photo_hint"))
                     view = str(scene.get("view", "detail")).lower()
                     scene["view"] = view if view in {
@@ -496,7 +552,7 @@ ARTICLE TEXT:
                 time.sleep(2)
 
     log.warning("All Gemini attempts failed; using fallback script.")
-    return fallback_script(article)
+    return fallback_script(article, topic_query=topic_query)
 
 
 def image_score(item, hint, title, view):
@@ -739,7 +795,6 @@ def _try_download_and_compose(url, title, voice_text, hint, output, check_vision
 
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
-    # 1. Try article images matching the scene first
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
@@ -754,7 +809,6 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             log.info("Selected article image: %s", url)
             return
 
-    # 2. Nothing in the article matched what the scene is talking about -> search anywhere on the web
     query = hint or f"{title} {voice_text[:80]}"
     log.info("No matching article image for scene %s; searching web for: %s", seed, query)
     for item in search_web_images(query, limit=6):
@@ -766,12 +820,12 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             log.info("Selected web fallback image: %s", url)
             return
 
-    # 3. Last resort: clean backdrop
     log.warning("No matching image found for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
 def tts_mp3(text, output):
+    spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
     voices = []
     for voice in TTS_VOICES:
@@ -781,7 +835,7 @@ def tts_mp3(text, output):
     for voice in voices:
         for attempt in range(2):
             try:
-                cmd = ["edge-tts", "--voice", voice, "--text", text, "--write-media", str(output)]
+                cmd = ["edge-tts", "--voice", voice, "--text", spoken, "--write-media", str(output)]
                 if TTS_RATE:
                     cmd.append(f"--rate={TTS_RATE}")
                 if TTS_PITCH:
@@ -809,6 +863,16 @@ def audio_duration(mp3):
     )
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
     return max(2.0, int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) if m else 8.0
+
+
+def pick_local_music_track():
+    if not MUSIC_DIR.exists():
+        return None
+    tracks = [
+        p for p in MUSIC_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+    ]
+    return random.choice(tracks) if tracks else None
 
 
 def ass_time(sec):
@@ -839,7 +903,7 @@ def write_ass(text, dur, out_ass):
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
-def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
+def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_track=None):
     total_frames = max(1, int(round(dur * FPS)))
     denom = max(1, total_frames - 1)
 
@@ -857,17 +921,36 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
         f"subtitles={ass_path.as_posix()},format=yuv420p,setsar=1"
     )
 
-    music_filter = (
-        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.0[voice];"
-        f"aevalsrc='0.035*sin(2*PI*110*t)+0.025*sin(2*PI*164.81*t)+0.020*sin(2*PI*220*t)+0.015*sin(2*PI*277.18*t)':"
-        f"s=44100:c=stereo:d={dur:.3f},afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.0, dur-0.8):.3f}:d=0.8[music];"
-        f"[voice][music]amix=inputs=2:duration=first:weights=1.0 0.28:normalize=0[aout]"
-    )
+    fade_out_st = max(0.0, dur - 0.9)
+    gain = max(0.05, min(0.65, MUSIC_GAIN))
+
+    if music_track:
+        inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path), "-stream_loop", "-1", "-i", str(music_track)]
+        music_filter = (
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
+            f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
+        )
+    else:
+        # Warm, slowly breathing fifth/ninth pad with gentle low-pass filter
+        inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
+        chord_expr = (
+            "(0.036*sin(2*PI*110*t)*(0.85+0.15*sin(2*PI*0.18*t))"
+            "+0.028*sin(2*PI*164.81*t)*(0.85+0.15*cos(2*PI*0.13*t))"
+            "+0.022*sin(2*PI*246.94*t)*(0.85+0.15*sin(2*PI*0.21*t))"
+            "+0.015*sin(2*PI*329.63*t))"
+        )
+        music_filter = (
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
+            f"aevalsrc='{chord_expr}':s=44100:c=stereo:d={dur:.3f},"
+            f"lowpass=f=480,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
+        )
 
     run([
         "ffmpeg", "-y",
-        "-loop", "1", "-i", str(jpg_path),
-        "-i", str(mp3_path),
+        *inputs,
         "-filter_complex", f"{vf}[vout];{music_filter}",
         "-map", "[vout]",
         "-map", "[aout]",
@@ -985,18 +1068,19 @@ def publish_reel_to_instagram(video_url, caption):
     log.info("PUBLISHED TO INSTAGRAM REELS: %s", pub_r.json())
 
 
-def main():
-    WORK.mkdir(parents=True, exist_ok=True)
-    REELS.mkdir(parents=True, exist_ok=True)
-
-    candidates = fetch_candidates()
-    chosen = choose_article(candidates)
+def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
+    chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
     article = scrape_article(chosen)
-    save_used(article.get("url"))
+    if article.get("url"):
+        picked_urls.add(article["url"])
+        save_used(article["url"])
 
-    script = generate_script(article)
+    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
+    music_track = pick_local_music_track()
 
-    run_id = hashlib.sha256(f"{datetime.now(timezone.utc).isoformat()}-{article['url']}".encode()).hexdigest()[:10]
+    run_id = hashlib.sha256(
+        f"{datetime.now(timezone.utc).isoformat()}-{batch_idx}-{article['url']}".encode()
+    ).hexdigest()[:10]
     scene_dir = WORK / run_id
     scene_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1024,14 +1108,15 @@ def main():
             voice_text,
             jpg,
             used_urls,
-            seed=idx,
+            seed=idx + batch_idx,
         )
         write_ass(voice_text, dur, ass)
-        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx)
+        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
         scene_mp4s.append(out_mp4)
         scene_durs.append(dur)
 
-    out_name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-hodinkee-reel.mp4"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
     final_mp4 = REELS / out_name
     concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
 
@@ -1039,6 +1124,9 @@ def main():
     (REELS / out_name.replace(".mp4", ".json")).write_text(
         json.dumps(
             {
+                "batch_index": batch_idx + 1,
+                "batch_total": total_reels,
+                "topic_query": TOPIC_QUERY,
                 "title": script.get("title"),
                 "caption": caption,
                 "article_url": article["url"],
@@ -1050,12 +1138,28 @@ def main():
     )
 
     if IG_USER_ID and IG_ACCESS_TOKEN:
-        hosted_url = upload_release_asset(final_mp4) or (f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else "")
+        hosted_url = upload_release_asset(final_mp4) or (
+            f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else ""
+        )
         publish_reel_to_instagram(hosted_url, caption)
     else:
         publish_reel_to_instagram("", caption)
 
-    log.info("DONE: %s", final_mp4)
+    log.info("DONE (%d/%d): %s", batch_idx + 1, total_reels, final_mp4)
+
+
+def main():
+    WORK.mkdir(parents=True, exist_ok=True)
+    REELS.mkdir(parents=True, exist_ok=True)
+
+    candidates = fetch_candidates()
+    picked_urls = set()
+
+    for i in range(REEL_COUNT):
+        log.info("Generating Reel %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
+        build_single_reel(candidates, picked_urls, batch_idx=i, total_reels=REEL_COUNT)
+        if i + 1 < REEL_COUNT and IG_USER_ID and IG_ACCESS_TOKEN:
+            time.sleep(5)
 
 
 if __name__ == "__main__":
