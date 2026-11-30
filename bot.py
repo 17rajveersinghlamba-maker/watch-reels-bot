@@ -22,8 +22,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 IG_TOKEN = os.environ.get("IG_TOKEN", "").strip()
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v24.0").strip()
-VOICE_NAME = os.environ.get("VOICE_NAME", "en-GB-RyanNeural").strip()
-VOICE_RATE = os.environ.get("VOICE_RATE", "-4%").strip()
+VOICE_NAME = os.environ.get("VOICE_NAME", "en-US-AndrewMultilingualNeural").strip()
+VOICE_RATE = os.environ.get("VOICE_RATE", "+0%").strip()
 EPISODE_PICK = os.environ.get("EPISODE_PICK", "").strip()
 VOICE_FILE = os.environ.get("VOICE_FILE", "").strip()
 TOPIC = os.environ.get("TOPIC", "").strip()
@@ -215,7 +215,7 @@ Rules:
 - Then explain what it is and why it matters or how it works in plain English, and end on a clean payoff line.
 - Use ONLY facts found in the SOURCE text or well-established general knowledge. Never invent specs, prices, dates or quotes. If unsure, speak generally.
 - If the topic is not about watches, watchmaking or horology, return {"skip": true}.
-- "visual" is one of: photo, gears, balance, dial, bezel, jewel, spring. Use "photo" (max 3 beats) when naming a specific watch, brand or person, and put a short specific search phrase in image_query (e.g. "Rolex Submariner"). Otherwise pick the animation that best fits the mechanism discussed. Do not use the same animation more than twice in a row.
+- "visual" is one of: photo, gears, balance, dial, bezel, jewel, spring. If the topic is one specific watch or brand, beat 1 MUST be a photo. Use "photo" (max 3 beats) when naming a specific watch, brand or person, and put a short specific search phrase in image_query (e.g. "Rolex Submariner"). Otherwise pick the animation that best fits the mechanism discussed. Do not use the same animation more than twice in a row.
 - "label" is 1-4 uppercase words shown on screen, or empty.
 - "caption" is one friendly sentence, no hashtags."""
 
@@ -352,6 +352,17 @@ def commons_image(query):
 
 
 def attach_photos(ep):
+    local = local_photos()
+    if local:
+        n = len(ep["beats"])
+        k = min(len(local), n)
+        idxs = [0] if k == 1 else sorted(set(round(i * (n - 1) / (k - 1)) for i in range(k)))
+        for img, i in zip(local, idxs):
+            say, cfg = ep["beats"][i]
+            ep["beats"][i] = (say, {"v": "photo", "_img": img, "label": cfg.get("label", "")})
+        ep["credits"] = []
+        print(f"      -> using {min(len(local), len(idxs))} photo(s) from media/", flush=True)
+        return
     credits = []
     for i, (say, cfg) in enumerate(ep["beats"]):
         if cfg.get("v") != "photo":
@@ -397,6 +408,53 @@ def photo_layer(cfg, lt, p):
     return out
 
 
+def photo_frame(cfg, lt, dur):
+    """Full-width real photo (never cropped to a square) over a blurred, darkened fill, slow push-in."""
+    p = min(1.0, max(0.0, lt / max(dur, 0.1)))
+    if "_fg" not in cfg:
+        im = cfg["_img"]
+        iw, ih = im.size
+        bh = int(min(1040, max(760, W * ih / iw)))
+        small = ImageOps.fit(im, (W // 6, H // 6), method=Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(6))
+        fill = small.resize((W, H), Image.Resampling.BICUBIC)
+        cfg["_fill"] = Image.blend(fill, Image.new("RGB", (W, H), (14, 9, 5)), 0.62)
+        cfg["_fg"] = ImageOps.fit(im, (int(W * 1.3), int(bh * 1.3)), method=Image.Resampling.LANCZOS)
+        cfg["_bh"] = bh
+    fg, bh = cfg["_fg"], cfg["_bh"]
+    z = 1.0 + 0.14 * p
+    cw, ch = int(fg.width / (1.3 * z)), int(fg.height / (1.3 * z))
+    ox = int((fg.width - cw) * (0.5 + 0.3 * (p - 0.5)))
+    oy = int((fg.height - ch) * 0.5)
+    img = fg.crop((ox, oy, ox + cw, oy + ch))
+    if (cw, ch) != (W, bh):
+        img = img.resize((W, bh), Image.Resampling.BILINEAR)
+    img = Image.blend(img, Image.new("RGB", (W, bh), (64, 38, 14)), 0.08)
+    frame = cfg["_fill"].copy()
+    y0 = 800 - bh // 2
+    frame.paste(img, (0, y0))
+    d = ImageDraw.Draw(frame)
+    d.line([(0, y0), (W, y0)], fill=(214, 168, 84), width=2)
+    d.line([(0, y0 + bh), (W, y0 + bh)], fill=(214, 168, 84), width=2)
+    if cfg.get("label"):
+        d.text((W / 2, y0 + bh + 48), cfg["label"], font=font(34), fill=(246, 216, 144), anchor="mm",
+               stroke_width=3, stroke_fill=(12, 8, 4))
+    return frame
+
+
+def local_photos():
+    """Real photos you drop into a media/ folder in the repo (your own, or press images you have rights to)."""
+    out = []
+    for ext in ("jpg", "jpeg", "png", "webp"):
+        for p in sorted(glob.glob(f"media/*.{ext}") + glob.glob(f"media/*.{ext.upper()}")):
+            try:
+                im = Image.open(p).convert("RGB")
+                if im.width >= 600 and im.height >= 400:
+                    out.append(im)
+            except Exception:
+                continue
+    return out[:8]
+
+
 def build_episode(ep_num, state):
     """Returns (episode, headline_used_or_None)."""
     if EPISODE_PICK.isdigit():
@@ -405,7 +463,8 @@ def build_episode(ep_num, state):
         ep = script_for(TOPIC, wiki_context(TOPIC) or TOPIC)
         if ep:
             return ep, None
-        print("      -> topic script failed, using a library episode", flush=True)
+        raise RuntimeError(f"Could not write a script for '{TOPIC}'. See the 'models API' lines above "
+                           "(workflow needs 'models: read' permission).")
     else:
         tries = 0
         for item in fetch_headlines():
@@ -443,11 +502,14 @@ async def _tts_one(text, path, voice):
 
 
 def synth_beat(text, path):
-    try:
-        return asyncio.run(_tts_one(text, path, VOICE_NAME))
-    except Exception as exc:
-        print(f"      -> voice fallback ({exc})", flush=True)
-        return asyncio.run(_tts_one(text, path, "en-US-GuyNeural"))
+    last = None
+    for v in (VOICE_NAME, "en-GB-RyanNeural", "en-US-GuyNeural"):
+        try:
+            return asyncio.run(_tts_one(text, path, v))
+        except Exception as exc:
+            last = exc
+            print(f"      -> voice {v} failed ({exc})", flush=True)
+    raise RuntimeError(f"All voices failed: {last}")
 
 
 def even_timings(text, dur):
@@ -939,7 +1001,7 @@ def draw_caption(draw, chunk, t):
     f = font(size)
     total = sum(f.getlength(w + " ") for w in words) - f.getlength(" ")
     x = W / 2 - total / 2
-    y = 1400
+    y = 1450
     for i, w in enumerate(words):
         col = (240, 196, 98) if i == cur else (252, 247, 238)
         draw.text((x, y), w, font=f, fill=col, anchor="lm", stroke_width=7, stroke_fill=(12, 8, 4))
@@ -972,19 +1034,19 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
     last_word_end = all_words[-1]["end"] if all_words else total
 
     music = "music.mp3" if os.path.isfile("music.mp3") else None
-    if not music:
-        build_music("music.wav", total)
-        music = "music.wav"
-
     bg = build_background()
     badge = f"EP. {ep_num}  |  {episode['tag']}"
-
-    music_in = ["-stream_loop", "-1", "-i", music] if music.endswith(".mp3") else ["-i", music]
-    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", "voice.mp3"] + music_in + [
-        "-filter_complex",
-        f"[1:a]volume=1.35[v];[2:a]volume=0.22,afade=t=in:d=1.2,afade=t=out:st={max(0.0, total - 1.8):.2f}:d=1.8[m];"
-        "[v][m]amix=inputs=2:duration=first:normalize=0[aout]",
+    base = ["ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-i", "voice.mp3"]
+    if music:
+        base += ["-stream_loop", "-1", "-i", music]
+        fc = ("[1:a]loudnorm=I=-16:TP=-1.5:LRA=11[v];"
+              f"[2:a]volume=0.12,afade=t=in:d=1.2,afade=t=out:st={max(0.0, total - 1.8):.2f}:d=1.8[m];"
+              "[v][m]amix=inputs=2:duration=first:normalize=0[aout]")
+    else:
+        fc = "[1:a]loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+    cmd = base + [
+        "-filter_complex", fc,
         "-map", "0:v", "-map", "[aout]",
         "-c:v", "libx264", "-preset", "medium", "-b:v", "6M", "-maxrate", "8M", "-bufsize", "12M",
         "-profile:v", "high", "-g", "60", "-pix_fmt", "yuv420p",
@@ -1001,24 +1063,29 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
         lt = t - vo["starts"][bi]
         dur = vo["durs"][bi]
 
-        layer = render_visual(cfg, lt, dur)
-        zoom = 1.0 + 0.06 * (lt / max(dur, 0.1))
-        if zoom > 1.001:
-            z = int(GW * zoom)
-            layer = layer.resize((z, z), Image.Resampling.BILINEAR)
-            o = (z - GW) // 2
-            layer = layer.crop((o, o, o + GW, o + GW))
-        fade = min(1.0, lt / 0.25, max(0.0, (dur - lt) / 0.2)) if bi < len(beats) - 1 else min(1.0, lt / 0.25)
-        if fade < 0.999:
-            a = layer.getchannel("A").point(lambda v, k=fade: int(v * k))
-            layer.putalpha(a)
-
-        frame = bg.copy()
-        frame.paste(layer, ((W - GW) // 2, 330), layer)
+        fade = (min(1.0, lt / 0.25, max(0.0, (dur - lt) / 0.2)) if bi < len(beats) - 1
+                else min(1.0, lt / 0.25))
+        if cfg["v"] == "photo":
+            frame = photo_frame(cfg, lt, dur)
+            if fade < 0.999:
+                frame = Image.blend(bg, frame, fade)
+        else:
+            layer = render_visual(cfg, lt, dur)
+            zoom = 1.0 + 0.06 * (lt / max(dur, 0.1))
+            if zoom > 1.001:
+                z = int(GW * zoom)
+                layer = layer.resize((z, z), Image.Resampling.BILINEAR)
+                o = (z - GW) // 2
+                layer = layer.crop((o, o, o + GW, o + GW))
+            layer = layer.resize((W, W), Image.Resampling.LANCZOS)
+            if fade < 0.999:
+                layer.putalpha(layer.getchannel("A").point(lambda v, k=fade: int(v * k)))
+            frame = bg.copy()
+            frame.paste(layer, (0, 250), layer)
         draw = ImageDraw.Draw(frame)
 
         f_badge = font(30)
-        draw.text((W / 2, 250), badge, font=f_badge, fill=(222, 176, 88), anchor="mm",
+        draw.text((W / 2, 190), badge, font=f_badge, fill=(222, 176, 88), anchor="mm",
                   stroke_width=3, stroke_fill=(12, 8, 4))
 
         if t <= last_word_end + 0.3:
@@ -1029,9 +1096,9 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
             k = min(1.0, (t - last_word_end - 0.3) / 0.5)
             c1 = tuple(int(v * k) for v in (240, 196, 98))
             c2 = tuple(int(v * k) for v in (230, 222, 206))
-            draw.text((W / 2, 1380), BRAND_NAME, font=font(56), fill=c1, anchor="mm",
+            draw.text((W / 2, 1420), BRAND_NAME, font=font(56), fill=c1, anchor="mm",
                       stroke_width=5, stroke_fill=(12, 8, 4))
-            draw.text((W / 2, 1460), f"Follow for Episode {ep_num + 1}", font=font(36), fill=c2, anchor="mm",
+            draw.text((W / 2, 1500), f"Follow for Episode {ep_num + 1}", font=font(36), fill=c2, anchor="mm",
                       stroke_width=4, stroke_fill=(12, 8, 4))
 
         proc.stdin.write(frame.tobytes())
