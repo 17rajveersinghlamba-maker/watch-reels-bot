@@ -2,6 +2,26 @@ name: Post Watch Reel Now
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Episode style: auto, scene, or normie"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - scene
+          - normie
+      custom_topic:
+        description: "Optional topic or hook idea (leave blank for automatic)"
+        required: false
+        default: ""
+        type: string
+      voice_file:
+        description: "Optional path to a voice file in repo (leave blank for automatic voice)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build:
@@ -24,4 +44,7 @@ jobs:
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          EPISODE_MODE: ${{ inputs.mode }}
+          CUSTOM_TOPIC: ${{ inputs.custom_topic }}
+          VOICE_FILE: ${{ inputs.voice_file }}
         run: python -u bot.py
