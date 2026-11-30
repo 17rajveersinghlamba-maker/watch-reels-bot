@@ -460,8 +460,6 @@ def save_used(url):
     used = load_used()
     used.add(url)
     USED_FILE.write_text(json.dumps(sorted(used)[-300:], indent=2), encoding="utf-8")
-
-
 def fetch_candidates():
     candidates, seen = [], set()
 
