@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import random
 import time
 import asyncio
@@ -19,8 +20,9 @@ IG_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
+TOPIC = os.getenv("TOPIC", "").strip()
 
-GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v26.0")
+GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v26.0").strip()
 VOICE = "en-US-GuyNeural"
 
 W, H = 1080, 1920
@@ -181,10 +183,10 @@ Return ONLY valid JSON in this format:
 "scenes": [
  {{
  "narration": "spoken narration for this scene",
- "visual_query": "specific image search query for the visual",
+ "visual_query": "1-2 word image search query like watch, gears, clock, watchmaker",
  "screen_text": "short bold overlay, maximum 6 words"
  }}
-]}"""
+]}}"""
 
     if not GEMINI_KEY:
         raise RuntimeError("GEMINI_KEY secret is missing")
@@ -246,32 +248,33 @@ def pixabay_image(query):
     if not PIXABAY_KEY:
         return None
 
-    try:
-        r = requests.get(
-            "https://pixabay.com/api/",
-            params={
-                "key": PIXABAY_KEY,
-                "q": query,
-                "image_type": "photo",
-                "orientation": "vertical",
-                "safesearch": "true",
-                "per_page": 20
-            },
-            timeout=30
-        )
-        r.raise_for_status()
+    for q in (query, "watch", "clock", "gears"):
+        try:
+            r = requests.get(
+                "https://pixabay.com/api/",
+                params={
+                    "key": PIXABAY_KEY,
+                    "q": q,
+                    "image_type": "photo",
+                    "orientation": "vertical",
+                    "safesearch": "true",
+                    "per_page": 20
+                },
+                timeout=30
+            )
+            r.raise_for_status()
 
-        hits = r.json().get("hits", [])
-        if not hits:
-            return None
+            hits = r.json().get("hits", [])
+            if not hits:
+                continue
 
-        hit = random.choice(hits)
-        url = hit.get("largeImageURL") or hit.get("webformatURL")
-        if url:
-            return download_image(url)
+            hit = random.choice(hits)
+            url = hit.get("largeImageURL") or hit.get("webformatURL")
+            if url:
+                return download_image(url)
 
-    except Exception as e:
-        print("Pixabay failed:", e)
+        except Exception as e:
+            print(f"Pixabay failed ({q}):", e)
 
     return None
 
@@ -314,7 +317,6 @@ def commons_image(query):
     return None
 
 def fallback_art(query):
-    # Stylized mechanical-watch-inspired background when image APIs fail.
     img = Image.new("RGB", (W, H), (11, 15, 22))
     d = ImageDraw.Draw(img)
 
@@ -334,7 +336,6 @@ def fallback_art(query):
               outline=(100, 120, 130), width=5)
 
     for a in range(0, 360, 30):
-        import math
         rad = math.radians(a)
         x1 = cx + int(310*math.cos(rad))
         y1 = cy + int(310*math.sin(rad))
@@ -376,7 +377,6 @@ def fit_background(img):
 def draw_overlay(img, screen_text, scene_number):
     img = fit_background(img).convert("RGBA")
 
-    # Dark lower gradient
     gradient = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(gradient)
 
@@ -387,7 +387,6 @@ def draw_overlay(img, screen_text, scene_number):
     img = Image.alpha_composite(img, gradient)
     d = ImageDraw.Draw(img)
 
-    # Brand
     brand_font = get_font(36)
     d.text(
         (60, 70),
@@ -398,7 +397,6 @@ def draw_overlay(img, screen_text, scene_number):
         stroke_fill=(0, 0, 0)
     )
 
-    # Scene indicator
     small_font = get_font(30)
     d.text(
         (60, 140),
@@ -407,21 +405,20 @@ def draw_overlay(img, screen_text, scene_number):
         fill=(230, 230, 230)
     )
 
-    # Main text
-    font = get_font(76)
+    overlay_font = get_font(76)
     words = (screen_text or "").upper()
     lines = textwrap.wrap(words, width=20)[:3]
     y = 1440
 
     for line in lines:
-        box = d.textbbox((0, 0), line, font=font, stroke_width=3)
+        box = d.textbbox((0, 0), line, font=overlay_font, stroke_width=3)
         tw = box[2]-box[0]
         x = (W-tw)//2
 
         d.text(
             (x, y),
             line,
-            font=font,
+            font=overlay_font,
             fill=(255, 255, 255),
             stroke_width=3,
             stroke_fill=(0, 0, 0)
@@ -488,7 +485,7 @@ def render_all_scenes(scenes):
         print(f"Scene {i+1}/{len(scenes)}")
 
         narration = scene.get("narration", "").strip()
-        query = scene.get("visual_query", "mechanical wristwatch macro photography")
+        query = scene.get("visual_query", "watch")
         screen_text = scene.get("screen_text", "")
 
         if not narration:
@@ -548,7 +545,6 @@ def publish(video_path, caption):
     base = f"https://graph.facebook.com/{GRAPH_VERSION}"
     file_size = os.path.getsize(video_path)
 
-    # Create resumable upload container
     r = requests.post(
         f"{base}/{IG_ID}/media",
         data={
@@ -566,15 +562,14 @@ def publish(video_path, caption):
 
     data = r.json()
     container_id = data.get("id")
-    upload_uri = data.get("uri")
+    upload_uri = data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{container_id}"
 
-    if not container_id or not upload_uri:
+    if not container_id:
         raise RuntimeError(
-            "Meta did not return upload container ID and URI: "
+            "Meta did not return upload container ID: "
             + json.dumps(data)
         )
 
-    # Upload binary to returned Meta URI
     with open(video_path, "rb") as f:
         upload = requests.post(
             upload_uri,
@@ -591,7 +586,6 @@ def publish(video_path, caption):
     print("Upload:", upload.status_code, upload.text)
     upload.raise_for_status()
 
-    # Wait for Instagram processing
     for attempt in range(36):
         status_response = requests.get(
             f"{base}/{container_id}",
@@ -618,7 +612,6 @@ def publish(video_path, caption):
     else:
         raise TimeoutError("Instagram processing timed out")
 
-    # Publish finished Reel
     response = requests.post(
         f"{base}/{IG_ID}/media_publish",
         data={
@@ -642,7 +635,7 @@ def main():
     print("THE CHRONO ARCHIVE REEL BOT")
     print("="*50)
 
-    topic = random.choice(TOPICS)
+    topic = TOPIC or random.choice(TOPICS)
     print("Chosen topic:", topic)
 
     research = research_topic(topic)
