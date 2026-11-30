@@ -4,8 +4,8 @@
 Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
-- Conversational scripts + natural TTS + warm layered music bed
-- Scene-matched article photos with global web image fallback & smart photo fallback
+- Conversational scripts + free Piper neural TTS (with free edge-tts backup) + warm music bed
+- Scene-matched article photos with global web image fallback & word-to-image vision check
 - Editorial card framing + crossfades + GitHub Release + Instagram Reels publish
 """
 
@@ -41,13 +41,14 @@ MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1").strip() or "1")))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
-TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
+PIPER_MODEL = os.getenv("PIPER_MODEL", "/tmp/piper-voices/en_US-lessac-medium.onnx").strip()
+TTS_VOICE = os.getenv("TTS_VOICE", "en_US-lessac-medium").strip()
 TTS_RATE = os.getenv("TTS_RATE", "+2%").strip()
 TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz").strip()
-MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.26").strip() or "0.26")
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.24").strip() or "0.24")
 
-TTS_VOICES = [
-    TTS_VOICE,
+EDGE_VOICES = [
+    TTS_VOICE if "-" in TTS_VOICE else "en-US-AndrewNeural",
     "en-US-AndrewNeural",
     "en-US-BrianNeural",
     "en-US-ChristopherNeural",
@@ -96,9 +97,10 @@ logging.basicConfig(
 log = logging.getLogger("chrono")
 
 
-def run(cmd, timeout=240, check=True):
+def run(cmd, timeout=240, check=True, input_text=None):
     result = subprocess.run(
         [str(x) for x in cmd],
+        input=input_text,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -119,7 +121,7 @@ def clean_text(value):
 
 
 def prep_spoken_text(text):
-    """Shape punctuation and phrasing so neural TTS sounds natural and conversational."""
+    """Shape punctuation and phrasing so TTS sounds natural and conversational."""
     t = clean_text(text)
     t = t.replace(" — ", ", ")
     t = re.sub(r"\s+([,.!?])", r"\1", t)
@@ -586,7 +588,7 @@ def image_score(item, hint, title, view):
 
 
 def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
-    """Return True if the image fits the story/subject without being an unrelated/wrong photo."""
+    """Check if the image actually lines up with the scene words & subject."""
     if not GEMINI_KEY:
         return True
 
@@ -600,12 +602,12 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
 
         b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
         prompt = (
-            "You are checking if an image is visually appropriate for a watch Reel scene.\n"
+            "You are checking word-to-image correspondence for a watch Reel scene.\n"
             f"Article topic: {article_title}\n"
-            f"Scene narration: {voice_text}\n"
-            f"Scene visual hint: {photo_hint}\n\n"
-            "Does this image show a watch, watchmaking detail, or subject that fits the story "
-            "(not a random unrelated brand/object or blank/broken graphic)?\n"
+            f"Spoken narration: {voice_text}\n"
+            f"Visual hint: {photo_hint}\n\n"
+            "Does this image line up well with what is being spoken and shown in this scene "
+            "(matching the watch/subject/detail rather than a mismatched or unrelated photo)?\n"
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
@@ -634,10 +636,10 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
             if start != -1 and end != -1:
                 verdict = json.loads(raw[start:end + 1])
                 matched = bool(verdict.get("match"))
-                log.info("Vision check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
+                log.info("Word-image check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
                 return matched
     except Exception as exc:
-        log.warning("Vision check skipped: %s", exc)
+        log.warning("Word-image check skipped: %s", exc)
     finally:
         tmp_prev.unlink(missing_ok=True)
 
@@ -700,9 +702,9 @@ def search_web_images(query, limit=6):
 
 def is_usable_photo(image):
     width, height = image.size
-    if width < 360 or height < 260:
+    if width < 240 or height < 180:
         return False
-    if width > height * 2.1 and height < 700:
+    if width > height * 2.3 and height < 500:
         return False
     return True
 
@@ -773,7 +775,7 @@ def _try_download_and_compose(url, title, voice_text, hint, output, check_vision
         return False
     try:
         response = SESSION.get(url, timeout=25)
-        if not response.ok or len(response.content) < 12000:
+        if not response.ok or len(response.content) < 3500:
             return False
         temp = output.with_suffix(".download")
         temp.write_bytes(response.content)
@@ -799,7 +801,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         reverse=True,
     )
 
-    # 1. Try top article images with vision check
+    # 1. Try top article images that match the scene words
     for item in ranked[:7]:
         url = item.get("url", "")
         if url in used_urls:
@@ -809,7 +811,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             log.info("Selected article image: %s", url)
             return
 
-    # 2. Try global web search (specific hint first, then broader watch/movement query)
+    # 2. Search web for a better match when article shots don't line up
     queries = [q for q in [hint, f"{title} watch", "mechanical watch movement"] if q]
     for q in queries:
         log.info("Searching web for scene %s image: %s", seed, q)
@@ -822,7 +824,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
                 log.info("Selected web image: %s", url)
                 return
 
-    # 3. Guarantee a real photo from the article rather than a blank dark backdrop
+    # 3. Always prefer an actual usable photo over a blank dark backdrop
     for item in ranked:
         url = item.get("url", "")
         if url in used_urls and len(ranked) > 1:
@@ -844,10 +846,36 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
 
 
 def tts_mp3(text, output):
+    """Free neural voiceover: Piper first, then free edge-tts backup."""
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
+    wav_tmp = output.with_suffix(".wav")
+
+    # 1. Free local Piper neural TTS
+    if PIPER_MODEL and Path(PIPER_MODEL).exists():
+        try:
+            run(
+                ["piper", "--model", PIPER_MODEL, "--output_file", str(wav_tmp)],
+                input_text=spoken,
+                timeout=90,
+            )
+            if wav_tmp.exists() and wav_tmp.stat().st_size > 1000:
+                run([
+                    "ffmpeg", "-y", "-i", str(wav_tmp),
+                    "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                    str(output),
+                ], timeout=45)
+                wav_tmp.unlink(missing_ok=True)
+                if output.exists() and output.stat().st_size > 1000:
+                    return
+        except Exception as exc:
+            log.warning("Piper TTS failed, falling back to edge-tts: %s", exc)
+        finally:
+            wav_tmp.unlink(missing_ok=True)
+
+    # 2. Free edge-tts fallback
     voices = []
-    for voice in TTS_VOICES:
+    for voice in EDGE_VOICES:
         if voice and voice not in voices:
             voices.append(voice)
 
