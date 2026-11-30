@@ -30,6 +30,11 @@ PUBLIC_REEL_BASE_URL = os.getenv("PUBLIC_REEL_BASE_URL", "").strip().rstrip("/")
 W, H, FPS = 1080, 1920, 30
 MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 
+BAD_URL_TOKENS = (
+    "logo", "avatar", "icon", "sprite", "author", "badge",
+    "collage", "comparison", "banner", "header", "sponsor", "promo"
+)
+
 SESSION = requests.Session()
 SESSION.headers.update({
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -90,7 +95,7 @@ class HodinkeePageParser(HTMLParser):
                 if raw_u and not raw_u.startswith("data:"):
                     full_u = urljoin(self.base_url, raw_u)
                     low_u = full_u.lower()
-                    if "hodinkee" in low_u and not any(bad in low_u for bad in ("logo", "avatar", "icon", "sprite", "author", "badge")):
+                    if "hodinkee" in low_u and not any(bad in low_u for bad in BAD_URL_TOKENS):
                         if full_u not in self.images:
                             self.images.append(full_u)
                     break
@@ -190,10 +195,10 @@ def fallback_script(article):
         "title": title,
         "caption": f"{title} via Hodinkee #watches #horology #watchmaking #hodinkee",
         "scenes": [
-            {"voice": f"Here is the quick breakdown of {title} from Hodinkee.", "view": "front"},
-            {"voice": "Looking closer at the dial, hands, and layout shows where the real character sits.", "view": "front"},
-            {"voice": "Flipping to the caseback, movement, or profile reveals how it is built underneath.", "view": "back"},
-            {"voice": "Proportion, wearability, and finishing details decide how it feels in real life.", "view": "back"},
+            {"voice": f"Here is a closer look at {title} from Hodinkee.", "view": "front"},
+            {"voice": "Up front, the dial layout, markers, and hand proportions set the tone right away.", "view": "front"},
+            {"voice": "Around the back and case profile, you see the finishing and mechanical details underneath.", "view": "back"},
+            {"voice": "How the case wears on the wrist is where real-world balance either clicks or falls short.", "view": "back"},
             {"voice": "Would you wear this one on your wrist, or pass on it?", "view": "front"},
         ],
     }
@@ -205,9 +210,9 @@ def summarize_article_to_script(article):
 
     prompt = (
         "Summarize this Hodinkee watch article into a 5-scene Instagram Reel script "
-        "(about 45-55 seconds total spoken out loud). Match the exact facts from the article.\n"
+        "(about 45-55 seconds total spoken out loud). Stay strictly grounded in the article.\n"
         "No 'In the world of watches...'. End scene 5 with a viewer question.\n"
-        "For each scene, set 'view' to 'front' (dial/front/overall watch) or 'back' (caseback/movement/profile/detail).\n"
+        "For each scene, set 'view' to 'front' (front/dial/overall view) or 'back' (caseback/movement/profile/detail view).\n"
         "Return ONLY valid JSON with keys: title, caption, scenes (list of 5 dicts with 'voice' and 'view').\n\n"
         f"Title: {article['title']}\n"
         f"URL: {article['url']}\n"
@@ -247,32 +252,53 @@ def summarize_article_to_script(article):
 
 
 def make_clean_backdrop(out_jpg, seed=0):
-    cw, ch = 1260, 2240
-    palettes = [(15, 17, 22), (19, 17, 15), (13, 19, 24)]
-    im = Image.new("RGB", (cw, ch), palettes[seed % len(palettes)])
+    palettes = [(14, 16, 21), (18, 16, 14), (12, 18, 23)]
+    im = Image.new("RGB", (W, H), palettes[seed % len(palettes)])
     draw = ImageDraw.Draw(im)
-    draw.rectangle((100, 320, cw - 100, ch - 320), outline=(42, 46, 56), width=3)
-    draw.line((180, 960, cw - 180, 960), fill=(212, 170, 82), width=4)
-    im.save(out_jpg, format="JPEG", quality=92)
+    draw.rectangle((110, 340, W - 110, H - 340), outline=(44, 48, 58), width=2)
+    draw.line((220, 960, W - 220, 960), fill=(212, 170, 82), width=3)
+    im.save(out_jpg, format="JPEG", quality=95)
 
 
 def compose_editorial_frame(src_im, out_jpg):
-    canvas_w, canvas_h = 1260, 2240
-    bg = src_im.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=28))
-    dark_overlay = Image.new("RGB", (canvas_w, canvas_h), (12, 14, 18))
-    bg = Image.blend(bg, dark_overlay, alpha=0.58)
+    # Soft darkened blurred ambient backdrop + crisp framed watch card (no harsh full-bleed stretch)
+    bg = src_im.resize((W, H), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=34))
+    dark_overlay = Image.new("RGB", (W, H), (10, 12, 16))
+    bg = Image.blend(bg, dark_overlay, alpha=0.70)
 
-    max_w = canvas_w - 140
-    max_h = 1280
-    scale = min(max_w / max(1, src_im.width), max_h / max(1, src_im.height))
-    fit_w = max(200, int(src_im.width * scale))
-    fit_h = max(200, int(src_im.height * scale))
+    frame_max_w = 880
+    frame_max_h = 1120
+    scale = min(
+        frame_max_w / max(1, src_im.width),
+        frame_max_h / max(1, src_im.height),
+        1.2,
+    )
+    fit_w = max(240, int(round(src_im.width * scale)))
+    fit_h = max(240, int(round(src_im.height * scale)))
     fg = src_im.resize((fit_w, fit_h), Image.Resampling.LANCZOS)
 
-    px = (canvas_w - fit_w) // 2
-    py = (canvas_h - fit_h) // 2 - 40
-    bg.paste(fg, (px, py))
-    bg.save(out_jpg, format="JPEG", quality=92)
+    pad = 14
+    box_w = fit_w + pad * 2
+    box_h = fit_h + pad * 2
+    bx = (W - box_w) // 2
+    by = (H - box_h) // 2 - 45
+
+    card = Image.new("RGB", (box_w, box_h), (24, 27, 34))
+    card.paste(fg, (pad, pad))
+
+    draw = ImageDraw.Draw(bg)
+    draw.rectangle((bx - 2, by - 2, bx + box_w + 1, by + box_h + 1), outline=(78, 84, 98), width=2)
+    bg.paste(card, (bx, by))
+    bg.save(out_jpg, format="JPEG", quality=95)
+
+
+def is_single_subject_photo(im):
+    if im.width < 360 or im.height < 260:
+        return False
+    # Filter out wide comparison strips/collages
+    if im.width > im.height * 1.85 and im.height < 950:
+        return False
+    return True
 
 
 def download_hodinkee_photo(img_urls, view_pref, out_jpg, used_urls, seed=0):
@@ -291,8 +317,9 @@ def download_hodinkee_photo(img_urls, view_pref, out_jpg, used_urls, seed=0):
             tmp.write_bytes(r.content)
             try:
                 with Image.open(tmp) as im:
-                    if im.width >= 350 and im.height >= 250:
-                        compose_editorial_frame(im.convert("RGB"), out_jpg)
+                    rgb = im.convert("RGB")
+                    if is_single_subject_photo(rgb):
+                        compose_editorial_frame(rgb, out_jpg)
                         used_urls.add(url)
                         tmp.unlink(missing_ok=True)
                         log.info("HODINKEE PHOTO (%s): %s", view_pref, url)
@@ -357,15 +384,21 @@ def write_ass(text, dur, out_ass):
 
 
 def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
-    cw, ch = 1260, 2240
-    zoom_expr = f"1.0+0.05*(0.5-0.5*cos(PI*on/({dur:.3f}*{FPS})))"
-    x_expr = f"(iw-iw/zoom)/2+22*sin(PI*on/({dur:.3f}*{FPS}))"
-    y_expr = f"(ih-ih/zoom)/2-18*sin(PI*on/({dur:.3f}*{FPS}))"
+    total_frames = max(1, int(round(dur * FPS)))
+    denom = max(1, total_frames - 1)
+
+    # Upscale before zoompan to shrink sub-pixel rounding steps; smooth cosine ease in/out
+    if idx % 2 == 1:
+        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
+    else:
+        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
+
+    x_expr = "(iw-iw/zoom)/2"
+    y_expr = "(ih-ih/zoom)/2"
 
     vf = (
-        f"scale={cw}:{ch}:force_original_aspect_ratio=increase,"
-        f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2,"
-        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':d={max(1, int(round(dur * FPS)))}:s={W}x{H}:fps={FPS},"
+        f"scale=4320:-2:flags=lanczos,"
+        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':d={total_frames}:s={W}x{H}:fps={FPS},"
         f"subtitles={ass_path.as_posix()},format=yuv420p,setsar=1"
     )
     run([
@@ -374,10 +407,10 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
         "-i", str(mp3_path),
         "-vf", vf,
         "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-shortest", str(out_mp4),
-    ], timeout=180)
+    ], timeout=240)
 
 
 def publish_reel_to_instagram(video_url, caption):
@@ -471,7 +504,7 @@ def main():
     run([
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         str(final_mp4),
