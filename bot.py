@@ -5,7 +5,7 @@ Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
 - Conversational scripts + natural TTS + warm layered music bed
-- Scene-matched article photos with global web image fallback
+- Scene-matched article photos with global web image fallback & smart photo fallback
 - Editorial card framing + crossfades + GitHub Release + Instagram Reels publish
 """
 
@@ -365,7 +365,6 @@ def choose_article(candidates, picked_urls, topic_query=""):
     q = (topic_query or "").strip()
 
     if q:
-        # Direct URL override
         if q.startswith("http://") or q.startswith("https://"):
             return {"title": "Selected Hodinkee Story", "url": q, "summary": ""}
 
@@ -392,7 +391,6 @@ def choose_article(candidates, picked_urls, topic_query=""):
                 log.info("Matched topic '%s' -> %s", q, c.get("url"))
                 return c
 
-        # If no candidate matched directly, still return best unpicked candidate
         for c in ranked:
             if c.get("url") not in picked_urls:
                 log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
@@ -588,7 +586,7 @@ def image_score(item, hint, title, view):
 
 
 def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
-    """Return True if the image fits what the scene narration & hint are talking about."""
+    """Return True if the image fits the story/subject without being an unrelated/wrong photo."""
     if not GEMINI_KEY:
         return True
 
@@ -602,12 +600,12 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
 
         b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
         prompt = (
-            "You are checking if an image matches what a video scene is talking about.\n"
+            "You are checking if an image is visually appropriate for a watch Reel scene.\n"
             f"Article topic: {article_title}\n"
             f"Scene narration: {voice_text}\n"
             f"Scene visual hint: {photo_hint}\n\n"
-            "Does this image show something that genuinely matches what the narration/hint is "
-            "talking about rather than a random unrelated watch or mismatched subject?\n"
+            "Does this image show a watch, watchmaking detail, or subject that fits the story "
+            "(not a random unrelated brand/object or blank/broken graphic)?\n"
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
@@ -800,7 +798,9 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
-    for item in ranked[:6]:
+
+    # 1. Try top article images with vision check
+    for item in ranked[:7]:
         url = item.get("url", "")
         if url in used_urls:
             continue
@@ -809,18 +809,37 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             log.info("Selected article image: %s", url)
             return
 
-    query = hint or f"{title} {voice_text[:80]}"
-    log.info("No matching article image for scene %s; searching web for: %s", seed, query)
-    for item in search_web_images(query, limit=6):
+    # 2. Try global web search (specific hint first, then broader watch/movement query)
+    queries = [q for q in [hint, f"{title} watch", "mechanical watch movement"] if q]
+    for q in queries:
+        log.info("Searching web for scene %s image: %s", seed, q)
+        for item in search_web_images(q, limit=6):
+            url = item.get("url", "")
+            if url in used_urls:
+                continue
+            if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+                used_urls.add(url)
+                log.info("Selected web image: %s", url)
+                return
+
+    # 3. Guarantee a real photo from the article rather than a blank dark backdrop
+    for item in ranked:
         url = item.get("url", "")
-        if url in used_urls:
+        if url in used_urls and len(ranked) > 1:
             continue
-        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
             used_urls.add(url)
-            log.info("Selected web fallback image: %s", url)
+            log.info("Selected fallback article photo: %s", url)
             return
 
-    log.warning("No matching image found for scene %s; using editorial backdrop.", seed)
+    for item in ranked:
+        url = item.get("url", "")
+        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
+            used_urls.add(url)
+            log.info("Reused fallback article photo: %s", url)
+            return
+
+    log.warning("No usable image found for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -933,7 +952,6 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
             f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
         )
     else:
-        # Warm, slowly breathing fifth/ninth pad with gentle low-pass filter
         inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
         chord_expr = (
             "(0.036*sin(2*PI*110*t)*(0.85+0.15*sin(2*PI*0.18*t))"
