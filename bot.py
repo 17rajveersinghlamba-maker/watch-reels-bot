@@ -23,7 +23,8 @@ REELS = ROOT / "reels"
 USED_ARTICLES_FILE = REELS / "used_articles.json"
 
 API_KEY = os.getenv("GEMINI_KEY", "").strip()
-VOICE = os.getenv("TTS_VOICE", "en-US-ChristopherNeural").strip()
+VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
+FALLBACK_VOICES = ["en-US-AndrewNeural", "en-US-BrianNeural", "en-US-ChristopherNeural"]
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip()
@@ -34,9 +35,18 @@ REPO = os.getenv("REPO", "").strip()
 W, H, FPS = 1080, 1920, 30
 MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 
+HOOK_STYLES = [
+    "Start with a sharp contrarian collector take or surprising tension from the story.",
+    "Open on a specific technical or visual detail most people scroll right past.",
+    "Start with a fast, high-stakes watch story hook naming the subject and why it matters now.",
+    "Open with a direct comparison or expectation check that pulls the viewer in immediately.",
+    "Start with a punchy archival or craftsmanship angle that makes the first 3 seconds impossible to skip.",
+]
+
 BAD_URL_TOKENS = (
     "logo", "avatar", "icon", "sprite", "author", "badge",
-    "collage", "comparison", "banner", "header", "sponsor", "promo"
+    "collage", "comparison", "banner", "header", "sponsor", "promo",
+    "newsletter", "shop-banner", "related"
 )
 
 SESSION = requests.Session()
@@ -107,7 +117,7 @@ class HodinkeePageParser(HTMLParser):
         elif t == "img":
             alt = clean_text(attr_map.get("alt") or "")
             title_attr = clean_text(attr_map.get("title") or "")
-            recent_ctx = " ".join(self.paragraphs[-2:])[-220:]
+            recent_ctx = " ".join(self.paragraphs[-2:])[-240:]
             meta = f"{alt} {title_attr} {recent_ctx}"
             for key in ("src", "data-src", "data-lazy-src", "data-original"):
                 raw_u = (attr_map.get(key) or "").strip()
@@ -223,36 +233,39 @@ def scrape_hodinkee_article(cand):
         }
 
 
-def fallback_script(article):
+def fallback_script(article, hook_style):
     title = article["title"][:65]
     return {
         "title": title,
         "caption": f"{title} via Hodinkee #watches #horology #watchmaking #hodinkee",
         "scenes": [
-            {"voice": f"Here is a closer look at {title} from Hodinkee.", "view": "front", "photo_hint": title},
-            {"voice": "Up front, the dial layout, markers, and hand proportions set the tone right away.", "view": "front", "photo_hint": "dial"},
-            {"voice": "Around the back and case profile, you see the finishing and mechanical details underneath.", "view": "back", "photo_hint": "caseback movement"},
-            {"voice": "How the case wears on the wrist is where real-world balance either clicks or falls short.", "view": "back", "photo_hint": "wrist profile"},
-            {"voice": "Would you wear this one on your wrist, or pass on it?", "view": "front", "photo_hint": title},
+            {"voice": f"Most people skim right past {title}, and miss why it actually matters.", "view": "front", "photo_hint": title},
+            {"voice": "Look at the dial layout, hands, and spacing—every proportion is deliberate.", "view": "front", "photo_hint": "dial"},
+            {"voice": "Flip it over and look closer at the case, finishing, and craftsmanship behind the scenes.", "view": "back", "photo_hint": "caseback movement"},
+            {"voice": "On the wrist, proportions and balance either make a piece unforgettable or hold it back.", "view": "back", "photo_hint": "wrist profile"},
+            {"voice": "Is this one going straight onto your wishlist, or is it a pass for you?", "view": "front", "photo_hint": title},
         ],
     }
 
 
-def summarize_article_to_script(article):
+def summarize_article_to_script(article, hook_style):
     if not API_KEY:
-        return fallback_script(article)
+        return fallback_script(article, hook_style)
 
     img_hints = [im.get("meta", "")[:120] for im in (article.get("images") or [])[:8]]
     prompt = (
         "Summarize this Hodinkee watch article into a 5-scene Instagram Reel script "
-        "(about 45-55 seconds total spoken out loud). Stay strictly grounded in the article.\n"
-        "CRITICAL: Every scene's 'voice' MUST match the watch/subject in 'photo_hint'—never name a specific brand "
-        "or watch model in 'voice' unless it is actually featured in the article and matches 'photo_hint'.\n"
-        "No 'In the world of watches...'. End scene 5 with a viewer question.\n"
+        "(about 40-50 seconds total spoken out loud). Stay strictly grounded in the article.\n"
+        f"HOOK STYLE FOR SCENE 1: {hook_style}\n"
+        "CRITICAL RULES:\n"
+        "1. Every scene's 'voice' MUST match 'photo_hint' and the article—never invent or name a watch brand, "
+        "model, or precious metal unless it is actually in the article and matches the scene's subject.\n"
+        "2. Keep 'voice' conversational, punchy, and natural to read aloud—no 'In the world of watches...'.\n"
+        "3. End scene 5 with an engaging viewer question.\n"
         "For each scene, include:\n"
         "- 'voice': spoken narration\n"
         "- 'view': 'front' or 'back'\n"
-        "- 'photo_hint': short keywords describing the watch/view shown during that line (e.g. 'dial', 'caseback movement', 'bracelet clasp', or watch model name)\n"
+        "- 'photo_hint': short keywords describing the watch/subject/view shown during that line\n"
         "Return ONLY valid JSON with keys: title, caption, scenes (list of 5 dicts).\n\n"
         f"Title: {article['title']}\n"
         f"URL: {article['url']}\n"
@@ -289,7 +302,7 @@ def summarize_article_to_script(article):
                 log.warning("Gemini (%s) error: %s", model, exc)
                 time.sleep(3)
 
-    return fallback_script(article)
+    return fallback_script(article, hook_style)
 
 
 def make_clean_backdrop(out_jpg, seed=0):
@@ -301,21 +314,36 @@ def make_clean_backdrop(out_jpg, seed=0):
     im.save(out_jpg, format="JPEG", quality=95)
 
 
+def is_mostly_white_cutout(im):
+    small = im.resize((64, 64), Image.Resampling.BILINEAR)
+    pixels = list(small.getdata())
+    bright = sum(1 for r, g, b in pixels if r > 242 and g > 242 and b > 242)
+    return (bright / max(1, len(pixels))) > 0.52
+
+
 def compose_editorial_frame(src_im, out_jpg):
-    bg = src_im.resize((W, H), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=34))
+    work_im = src_im
+    if is_mostly_white_cutout(work_im):
+        w, h = work_im.size
+        crop_margin_x = int(w * 0.08)
+        crop_margin_y = int(h * 0.08)
+        if w - 2 * crop_margin_x > 240 and h - 2 * crop_margin_y > 240:
+            work_im = work_im.crop((crop_margin_x, crop_margin_y, w - crop_margin_x, h - crop_margin_y))
+
+    bg = work_im.resize((W, H), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=34))
     dark_overlay = Image.new("RGB", (W, H), (10, 12, 16))
-    bg = Image.blend(bg, dark_overlay, alpha=0.70)
+    bg = Image.blend(bg, dark_overlay, alpha=0.74)
 
     frame_max_w = 880
     frame_max_h = 1120
     scale = min(
-        frame_max_w / max(1, src_im.width),
-        frame_max_h / max(1, src_im.height),
+        frame_max_w / max(1, work_im.width),
+        frame_max_h / max(1, work_im.height),
         1.2,
     )
-    fit_w = max(240, int(round(src_im.width * scale)))
-    fit_h = max(240, int(round(src_im.height * scale)))
-    fg = src_im.resize((fit_w, fit_h), Image.Resampling.LANCZOS)
+    fit_w = max(240, int(round(work_im.width * scale)))
+    fit_h = max(240, int(round(work_im.height * scale)))
+    fg = work_im.resize((fit_w, fit_h), Image.Resampling.LANCZOS)
 
     pad = 14
     box_w = fit_w + pad * 2
@@ -340,15 +368,18 @@ def is_single_subject_photo(im):
     return True
 
 
-def rank_images_for_scene(img_entries, view_pref, photo_hint):
-    hint_tokens = set(re.findall(r"[a-z0-9]{3,}", f"{photo_hint} {view_pref}".lower()))
-    back_tokens = {"back", "caseback", "movement", "calibre", "caliber", "rotor", "profile", "clasp", "lug"}
+def rank_images_for_scene(img_entries, view_pref, photo_hint, article_title=""):
+    stop_words = {"the", "and", "for", "with", "from", "watch", "watches", "hodinkee", "look", "closer", "this", "that"}
+    hint_tokens = set(re.findall(r"[a-z0-9]{3,}", f"{photo_hint} {view_pref}".lower())) - stop_words
+    title_tokens = set(re.findall(r"[a-z0-9]{3,}", article_title.lower())) - stop_words
+    back_tokens = {"back", "caseback", "movement", "calibre", "caliber", "rotor", "profile", "clasp", "lug", "bench", "maker"}
 
     def score_entry(idx_and_item):
         idx, item = idx_and_item
         meta = item.get("meta", "")
         meta_tokens = set(re.findall(r"[a-z0-9]{3,}", meta))
-        overlap = len(hint_tokens & meta_tokens)
+        hint_overlap = len(hint_tokens & meta_tokens)
+        title_overlap = len(title_tokens & meta_tokens)
         view_bonus = 0
         if view_pref == "back":
             if any(bt in meta for bt in back_tokens) or idx >= 1:
@@ -356,14 +387,15 @@ def rank_images_for_scene(img_entries, view_pref, photo_hint):
         else:
             if idx == 0:
                 view_bonus = 2
-        return (-(overlap * 4 + view_bonus), idx)
+        return (-(hint_overlap * 6 + title_overlap * 3 + view_bonus), idx)
 
     return [item for _, item in sorted(enumerate(img_entries), key=score_entry)]
 
 
-def download_hodinkee_photo(img_entries, view_pref, photo_hint, out_jpg, used_urls, seed=0):
-    ranked = rank_images_for_scene(img_entries, view_pref, photo_hint)
+def download_hodinkee_photo(img_entries, view_pref, photo_hint, out_jpg, used_urls, article_title="", seed=0):
+    ranked = rank_images_for_scene(img_entries, view_pref, photo_hint, article_title=article_title)
 
+    # First pass: prefer unused photos that match hint/title tokens
     for item in ranked:
         url = item.get("url") or ""
         if not url or url in used_urls:
@@ -389,18 +421,45 @@ def download_hodinkee_photo(img_entries, view_pref, photo_hint, out_jpg, used_ur
         except Exception as exc:
             log.warning("Hodinkee image download failed (%s): %s", url, exc)
 
+    # Second pass: if article has few valid images, reuse best-ranked valid image rather than pulling unrelated items
+    for item in ranked:
+        url = item.get("url") or ""
+        if not url:
+            continue
+        try:
+            r = SESSION.get(url, timeout=25)
+            if not r.ok or len(r.content) < 15000:
+                continue
+            tmp = out_jpg.with_suffix(".tmp")
+            tmp.write_bytes(r.content)
+            try:
+                with Image.open(tmp) as im:
+                    rgb = im.convert("RGB")
+                    if is_single_subject_photo(rgb):
+                        compose_editorial_frame(rgb, out_jpg)
+                        tmp.unlink(missing_ok=True)
+                        log.info("HODINKEE REUSED PHOTO (%s | %s): %s", view_pref, photo_hint, url)
+                        return
+            except Exception:
+                pass
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     make_clean_backdrop(out_jpg, seed=seed)
 
 
 def tts_mp3(text, out_mp3):
-    for attempt in range(3):
-        try:
-            run(["edge-tts", "--voice", VOICE, "--text", text, "--write-media", str(out_mp3)], timeout=90)
-            if out_mp3.exists() and out_mp3.stat().st_size > 1000:
-                return
-        except Exception as exc:
-            log.warning("edge-tts attempt %d/3 failed: %s", attempt + 1, exc)
-            time.sleep(2 * (attempt + 1))
+    voices_to_try = [VOICE] + [v for v in FALLBACK_VOICES if v != VOICE]
+    for voice_name in voices_to_try:
+        for attempt in range(2):
+            try:
+                run(["edge-tts", "--voice", voice_name, "--text", text, "--write-media", str(out_mp3)], timeout=90)
+                if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                    return
+            except Exception as exc:
+                log.warning("edge-tts (%s) attempt %d failed: %s", voice_name, attempt + 1, exc)
+                time.sleep(2 * (attempt + 1))
 
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
@@ -423,7 +482,7 @@ def ass_time(sec):
 
 def write_ass(text, dur, out_ass):
     words = text.split()
-    chunks = [" ".join(words[i : i + 4]) for i in range(0, len(words), 4)] or [text]
+    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)] or [text]
     total_w = max(1, len(words))
     pos = 0
     events = []
@@ -436,7 +495,7 @@ def write_ass(text, dur, out_ass):
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,80,80,430,1\n"
+        "Style: Caption,DejaVu Sans,58,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,100,100,430,1\n"
         "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
@@ -459,11 +518,22 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':d={total_frames}:s={W}x{H}:fps={FPS},"
         f"subtitles={ass_path.as_posix()},format=yuv420p,setsar=1"
     )
+
+    # Subtle ambient harmonic background bed layered gently beneath narration
+    music_filter = (
+        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.0[voice];"
+        f"aevalsrc='0.035*sin(2*PI*110*t)+0.025*sin(2*PI*164.81*t)+0.020*sin(2*PI*220*t)+0.015*sin(2*PI*277.18*t)':"
+        f"s=44100:c=stereo:d={dur:.3f},afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.0, dur-0.8):.3f}:d=0.8[music];"
+        f"[voice][music]amix=inputs=2:duration=first:weights=1.0 0.28:normalize=0[aout]"
+    )
+
     run([
         "ffmpeg", "-y",
         "-loop", "1", "-i", str(jpg_path),
         "-i", str(mp3_path),
-        "-vf", vf,
+        "-filter_complex", f"{vf}[vout];{music_filter}",
+        "-map", "[vout]",
+        "-map", "[aout]",
         "-t", f"{dur:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
@@ -483,7 +553,7 @@ def upload_release_asset(mp4_path):
 
 def publish_reel_to_instagram(video_url, caption):
     if not (IG_USER_ID and IG_ACCESS_TOKEN and video_url):
-        log.info("Instagram publishing skipped (configure IG_USER_ID and IG_ACCESS_TOKEN secrets to auto-post)")
+        log.info("Instagram publishing skipped (configure IG_USER_ID, IG_ACCESS_TOKEN, and public video_url to auto-post)")
         return
 
     create_r = SESSION.post(
@@ -502,7 +572,7 @@ def publish_reel_to_instagram(video_url, caption):
     if not creation_id:
         raise RuntimeError(f"Instagram container creation returned no id: {create_r.text}")
 
-    for _ in range(30):
+    for _ in range(36):
         time.sleep(10)
         status_r = SESSION.get(
             f"https://graph.instagram.com/v22.0/{creation_id}",
@@ -545,10 +615,11 @@ def main():
             "summary": "Hodinkee watchmaking coverage.",
         }
 
+    hook_style = random.choice(HOOK_STYLES)
     article = scrape_hodinkee_article(chosen)
     save_used_url(article.get("url"))
 
-    script = summarize_article_to_script(article)
+    script = summarize_article_to_script(article, hook_style)
 
     run_id = hashlib.sha256(f"{datetime.now(timezone.utc).isoformat()}-{article['url']}".encode()).hexdigest()[:10]
     scene_dir = WORK / run_id
@@ -569,7 +640,15 @@ def main():
 
         tts_mp3(voice_text, mp3)
         dur = audio_duration(mp3)
-        download_hodinkee_photo(article.get("images") or [], view_pref, photo_hint, jpg, used_urls, seed=idx)
+        download_hodinkee_photo(
+            article.get("images") or [],
+            view_pref,
+            photo_hint,
+            jpg,
+            used_urls,
+            article_title=article.get("title") or "",
+            seed=idx,
+        )
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx)
         scene_mp4s.append(out_mp4)
@@ -591,7 +670,16 @@ def main():
 
     caption = str(script.get("caption") or "").strip()
     (REELS / out_name.replace(".mp4", ".json")).write_text(
-        json.dumps({"title": script.get("title"), "caption": caption, "article_url": article["url"], "script": script}, indent=2),
+        json.dumps(
+            {
+                "title": script.get("title"),
+                "caption": caption,
+                "article_url": article["url"],
+                "hook_style": hook_style,
+                "script": script,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
