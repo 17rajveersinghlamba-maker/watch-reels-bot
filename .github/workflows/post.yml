@@ -2,19 +2,6 @@ name: THE CHRONO ARCHIVE
 
 on:
   workflow_dispatch:
-    inputs:
-      reel_count:
-        description: "Number of Reels to generate (1 to 10)"
-        required: false
-        default: "1"
-      topic:
-        description: "Optional topic keyword or Hodinkee article URL to focus on"
-        required: false
-        default: ""
-      tts_voice:
-        description: "Kokoro voice (e.g. af_heart, af_sarah, am_michael, bm_george)"
-        required: false
-        default: "af_heart"
   schedule:
     - cron: "0 12,18 * * *"
 
@@ -29,7 +16,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -40,23 +27,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg, espeak-ng, PortAudio, and fonts
+      - name: Install FFmpeg and fonts
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng libportaudio2 fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
 
-      - name: Install Kokoro TTS + free fallback engines
+      - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          pip install requests pillow kokoro-tts piper-tts pathvalidate edge-tts
-
-      - name: Download Kokoro & Piper voice assets
-        run: |
-          mkdir -p /tmp/kokoro /tmp/piper-voices
-          curl -fsSL "https://github.com/nazdridoy/kokoro-tts/releases/download/v1.0.0/kokoro-v1.0.onnx" -o /tmp/kokoro/kokoro-v1.0.onnx
-          curl -fsSL "https://github.com/nazdridoy/kokoro-tts/releases/download/v1.0.0/voices-v1.0.bin" -o /tmp/kokoro/voices-v1.0.bin
-          curl -fsSL "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/high/en_US-lessac-high.onnx" -o /tmp/piper-voices/en_US-lessac-high.onnx
-          curl -fsSL "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/high/en_US-lessac-high.onnx.json" -o /tmp/piper-voices/en_US-lessac-high.onnx.json
+          pip install requests pillow edge-tts
 
       - name: Prepare public Reel release URL if IG secrets are set
         id: ig_prep
@@ -76,16 +55,9 @@ jobs:
       - name: Run bot
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          REEL_COUNT: ${{ inputs.reel_count || '1' }}
-          TOPIC_QUERY: ${{ inputs.topic || '' }}
-          KOKORO_MODEL: /tmp/kokoro/kokoro-v1.0.onnx
-          KOKORO_VOICES: /tmp/kokoro/voices-v1.0.bin
-          KOKORO_VOICE: ${{ inputs.tts_voice || 'af_heart' }}
-          PIPER_MODEL: /tmp/piper-voices/en_US-lessac-high.onnx
-          TTS_VOICE: en_US-lessac-high
-          TTS_RATE: "+2%"
-          TTS_PITCH: "-1Hz"
-          MUSIC_GAIN: "0.24"
+          TTS_VOICE: en-US-AndrewNeural
+          TTS_RATE: "+3%"
+          TTS_PITCH: "-2Hz"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
           GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
