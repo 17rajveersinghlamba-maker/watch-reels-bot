@@ -35,15 +35,32 @@ TOPICS = [
 ]
 
 WATCH_QUERIES = [
-    "mechanical watch movement gears macro",
-    "watch balance wheel escapement",
-    "chronograph wristwatch dial close up",
-    "luxury mechanical watch calibre",
-    "pocket watch gears movement",
-    "watchmaker watch movement",
+    "watch movement gears",
+    "mechanical wristwatch dial",
+    "pocket watch gears",
+    "watchmaker repairing watch",
+    "chronograph watch",
 ]
 
-HEADERS = {"User-Agent": "ChronoArchiveBot/3.1 (contact@example.com)"}
+ALLOW_KEYWORDS = (
+    "watch", "clock", "chronograph", "horolog", "calibre", "caliber",
+    "timepiece", "wristwatch", "pocket watch", "tourbillon", "escapement",
+    "watchmaker", "quartz", "pendulum", "mainspring", "balance spring",
+)
+BLOCK_KEYWORDS = (
+    "ferris", "carnival", "amusement", "theme park", "rides", "bicycle",
+    "bike", "car wheel", "tire", "tyre", "rim", "steering", "tractor",
+    "airplane", "plane", "train", "subway", "traffic",
+)
+
+HEADERS = {"User-Agent": "ChronoArchiveBot/4.0 (contact@example.com)"}
+
+
+def _looks_like_watch_item(text: str) -> bool:
+    low = (text or "").lower()
+    if any(b in low for b in BLOCK_KEYWORDS):
+        return False
+    return any(a in low for a in ALLOW_KEYWORDS)
 
 
 def ask_ai(prompt: str) -> dict | None:
@@ -82,38 +99,35 @@ def ask_ai(prompt: str) -> dict | None:
 
 
 def get_script_and_plan(topic: str) -> dict:
-    prompt = f"""Write a punchy 4-scene Instagram Reel script (~90 words total) about: "{topic}".
+    prompt = f"""Write a punchy 4-scene Instagram Reel script (~85 words total) about: "{topic}".
 Make scene 1 hook immediately. Keep each scene 1-2 short spoken sentences.
 For each scene, give:
-- "tag": 2-3 word uppercase label (e.g. "THE HOOK", "THE FLAW", "THE SHIFT", "THE PAYOFF")
-- "callout": short 2-5 word visual headline or number (e.g. "28,800 VPH", "1969 QUARTZ SHIFT", "CO-AXIAL ESCAPEMENT")
-- "compare_left": optional short 2-3 word left comparison label (or "")
-- "compare_right": optional short 2-3 word right comparison label (or "")
+- "tag": 2-3 word uppercase label (e.g. "THE HOOK", "THE SHIFT", "THE PROOF", "THE LEGACY")
 - "narration": spoken voiceover line
-- "query": concrete watch or watch-movement search query
+- "query": short watch/clock/watchmaking search query (must be about watches/clocks, never generic wheels)
 
 Return ONLY JSON:
 {{
-  "hook_title": "short 3-5 word reel title",
+  "hook_title": "short 2-4 word title",
   "caption": "punchy IG caption + #horology #watches #watchmaking",
   "scenes": [
-    {{"tag": "THE HOOK", "callout": "...", "compare_left": "", "compare_right": "", "narration": "...", "query": "chronograph wristwatch dial"}},
-    {{"tag": "THE MECHANISM", "callout": "...", "compare_left": "SLIDING FRICTION", "compare_right": "CO-AXIAL IMPULSE", "narration": "...", "query": "watch balance wheel escapement"}},
-    {{"tag": "THE SHIFT", "callout": "...", "compare_left": "", "compare_right": "", "narration": "...", "query": "mechanical watch movement gears"}},
-    {{"tag": "THE LEGACY", "callout": "...", "compare_left": "", "compare_right": "", "narration": "...", "query": "luxury mechanical watch calibre"}}
+    {{"tag": "THE HOOK", "narration": "...", "query": "mechanical wristwatch dial"}},
+    {{"tag": "THE SHIFT", "narration": "...", "query": "watch movement gears"}},
+    {{"tag": "THE PROOF", "narration": "...", "query": "watchmaker repairing watch"}},
+    {{"tag": "THE LEGACY", "narration": "...", "query": "chronograph watch"}}
   ]
 }}"""
     data = ask_ai(prompt)
     if isinstance(data, dict) and isinstance(data.get("scenes"), list) and len(data["scenes"]) >= 2:
         return data
     return {
-        "hook_title": topic[:36],
+        "hook_title": "WATCH HISTORY",
         "caption": f"{topic} #horology #watches #watchmaking",
         "scenes": [
-            {"tag": "THE HOOK", "callout": "WHY IT MATTERS", "compare_left": "", "compare_right": "", "narration": f"Most people miss why {topic.lower()} still shapes watchmaking today.", "query": "chronograph wristwatch dial"},
-            {"tag": "UNDER THE HOOD", "callout": "PRECISION TRADE-OFFS", "compare_left": "HIGH FRICTION", "compare_right": "LOW WEAR", "narration": "Under the caseback, tolerances and friction decide everything.", "query": "watch balance wheel escapement"},
-            {"tag": "THE SHIFT", "callout": "HIGH STAKES", "compare_left": "", "compare_right": "", "narration": "One engineering choice separates a legend from a footnote.", "query": "mechanical watch movement gears"},
-            {"tag": "THE LEGACY", "callout": "BUILT TO ENDURE", "compare_left": "", "compare_right": "", "narration": "Great watchmaking always proves itself when pushed to the limit.", "query": "luxury mechanical watch calibre"},
+            {"tag": "THE HOOK", "narration": f"Most people miss why {topic.lower()} still matters today.", "query": "mechanical wristwatch dial"},
+            {"tag": "THE SHIFT", "narration": "Under the caseback, tolerances and friction decide everything.", "query": "watch movement gears"},
+            {"tag": "THE PROOF", "narration": "One engineering choice separates a legend from a footnote.", "query": "watchmaker repairing watch"},
+            {"tag": "THE LEGACY", "narration": "Great watchmaking proves itself when pushed to the limit.", "query": "chronograph watch"},
         ],
     }
 
@@ -164,7 +178,7 @@ def _fetch_pixabay_video(query: str, out_mp4: Path, dur: float, used_urls: set[s
         try:
             r = requests.get(
                 "https://pixabay.com/api/videos/",
-                params={"key": PIXABAY_KEY, "q": q, "safesearch": "true", "per_page": 8},
+                params={"key": PIXABAY_KEY, "q": q, "safesearch": "true", "per_page": 10},
                 timeout=15,
             )
             if not r.ok:
@@ -172,6 +186,9 @@ def _fetch_pixabay_video(query: str, out_mp4: Path, dur: float, used_urls: set[s
             hits = r.json().get("hits") or []
             random.shuffle(hits)
             for h in hits:
+                meta = f"{h.get('tags', '')} {q}"
+                if not _looks_like_watch_item(meta):
+                    continue
                 vids = h.get("videos") or {}
                 for tier in ("large", "medium", "small"):
                     info = vids.get(tier) or {}
@@ -213,9 +230,8 @@ def _fetch_pixabay_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool
                     "key": PIXABAY_KEY,
                     "q": q,
                     "image_type": "photo",
-                    "orientation": "vertical",
                     "safesearch": "true",
-                    "per_page": 10,
+                    "per_page": 12,
                 },
                 timeout=15,
             )
@@ -224,6 +240,9 @@ def _fetch_pixabay_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool
             hits = r.json().get("hits") or []
             random.shuffle(hits)
             for h in hits:
+                meta = f"{h.get('tags', '')} {q}"
+                if not _looks_like_watch_item(meta):
+                    continue
                 url = h.get("largeImageURL") or h.get("webformatURL") or ""
                 if not url or url in used_urls:
                     continue
@@ -263,6 +282,9 @@ def _fetch_commons_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool
             pages = list((r.json().get("query") or {}).get("pages", {}).values())
             random.shuffle(pages)
             for p in pages:
+                title = p.get("title") or ""
+                if not _looks_like_watch_item(f"{title} {q}"):
+                    continue
                 infos = p.get("imageinfo") or []
                 if not infos:
                     continue
@@ -289,127 +311,109 @@ def _fetch_commons_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool
     return False
 
 
-def _draw_gear_mark(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int, teeth: int, color: tuple) -> None:
-    pts = []
-    steps = teeth * 4
-    for i in range(steps):
-        ang = (2 * math.pi * i) / steps
-        rad = r + (r * 0.14 if i % 4 in (1, 2) else 0)
-        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
-    draw.polygon(pts, outline=color, width=2)
-    draw.ellipse((cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55), outline=color, width=2)
-    draw.ellipse((cx - r * 0.16, cy - r * 0.16, cx + r * 0.16, cy + r * 0.16), fill=color)
+def _editorial_fallback_plate(scene_idx: int, tag: str, out_png: Path) -> None:
+    """Clean dark horological card if no verified watch media matched."""
+    cw, ch = 1240, 2200
+    im = Image.new("RGB", (cw, ch), (13, 15, 20))
+    draw = ImageDraw.Draw(im)
+    # Subtle concentric dial rings
+    cx, cy = cw // 2, ch // 2 - 80
+    for rad, col in [(360, (42, 46, 58)), (260, (198, 162, 82)), (150, (36, 40, 50))]:
+        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=col, width=3)
+    for deg in range(0, 360, 30):
+        ang = math.radians(deg)
+        r0 = 330 if deg % 90 == 0 else 344
+        draw.line(
+            (cx + r0 * math.cos(ang), cy + r0 * math.sin(ang), cx + 360 * math.cos(ang), cy + 360 * math.sin(ang)),
+            fill=(214, 172, 86),
+            width=4 if deg % 90 == 0 else 2,
+        )
+    f_lbl = _font(36, bold=True)
+    bb = draw.textbbox((0, 0), tag, font=f_lbl)
+    draw.text((cx - (bb[2] - bb[0]) // 2, cy - 22), tag, fill=(214, 172, 86), font=f_lbl)
+    im.save(out_png, quality=94)
 
 
 def _render_hud_overlay(scene_idx: int, total_scenes: int, hook_title: str, scene: dict, out_png: Path) -> None:
+    """Minimal, non-overlapping top & bottom editorial frame."""
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
 
-    for y in range(0, 460, 4):
-        alpha = int(190 * (1 - y / 460) ** 1.4)
+    # Top and bottom soft vignettes only where text sits
+    for y in range(0, 340, 4):
+        alpha = int(185 * (1 - y / 340) ** 1.4)
         odraw.rectangle((0, y, W, y + 4), fill=(8, 10, 14, alpha))
-    for y in range(H - 720, H, 4):
-        prog = (y - (H - 720)) / 720
-        alpha = int(225 * (prog ** 1.2))
+    for y in range(H - 520, H, 4):
+        prog = (y - (H - 520)) / 520
+        alpha = int(210 * (prog ** 1.2))
         odraw.rectangle((0, y, W, y + 4), fill=(8, 10, 14, alpha))
 
     gold = (214, 172, 86, 255)
-    muted = (212, 215, 222, 255)
-    pad_x = 72
-    top_y = 140
+    muted = (220, 223, 230, 255)
+    pad_x = 64
+    top_y = 120
 
-    f_tag = _font(26, bold=True)
-    f_hook = _font(28, bold=True)
-    f_callout = _font(50, bold=True)
-    f_cmp = _font(26, bold=True)
+    f_tag = _font(24, bold=True)
+    f_hook = _font(26, bold=True)
 
-    tag = (scene.get("tag") or f"PART {scene_idx + 1}").upper()
-    callout = (scene.get("callout") or "").upper()
-    left_lbl = (scene.get("compare_left") or "").upper()
-    right_lbl = (scene.get("compare_right") or "").upper()
-
-    odraw.rounded_rectangle((pad_x, top_y, pad_x + 230, top_y + 44), radius=10, fill=(214, 172, 86, 45), outline=gold, width=2)
+    tag = (scene.get("tag") or f"PART {scene_idx + 1}").upper()[:18]
+    odraw.rounded_rectangle((pad_x, top_y, pad_x + 210, top_y + 42), radius=8, fill=(14, 16, 22, 180), outline=gold, width=2)
     t_bb = odraw.textbbox((0, 0), tag, font=f_tag)
-    odraw.text((pad_x + 115 - (t_bb[2] - t_bb[0]) // 2, top_y + 8), tag, fill=gold, font=f_tag)
+    odraw.text((pad_x + 105 - (t_bb[2] - t_bb[0]) // 2, top_y + 8), tag, fill=gold, font=f_tag)
 
-    hook_lines = _wrap_lines(odraw, hook_title.upper(), f_hook, W - pad_x * 2 - 250, max_lines=1)
+    short_hook = " ".join(hook_title.upper().split()[:4])
+    hook_lines = _wrap_lines(odraw, short_hook, f_hook, W - pad_x * 2 - 235, max_lines=1)
     if hook_lines:
         h_bb = odraw.textbbox((0, 0), hook_lines[0], font=f_hook)
-        odraw.text((W - pad_x - (h_bb[2] - h_bb[0]), top_y + 6), hook_lines[0], fill=muted, font=f_hook)
+        odraw.text((W - pad_x - (h_bb[2] - h_bb[0]), top_y + 7), hook_lines[0], fill=muted, font=f_hook)
 
-    _draw_gear_mark(odraw, W - 125, 310, 48, 12, (214, 172, 86, 120))
-    _draw_gear_mark(odraw, W - 185, 355, 28, 8, (248, 246, 240, 90))
-
-    if left_lbl and right_lbl:
-        box_y = H - 730
-        mid_x = W // 2
-        odraw.rounded_rectangle((pad_x, box_y, mid_x - 14, box_y + 68), radius=12, fill=(18, 20, 26, 205), outline=(255, 255, 255, 70), width=2)
-        odraw.rounded_rectangle((mid_x + 14, box_y, W - pad_x, box_y + 68), radius=12, fill=(214, 172, 86, 45), outline=gold, width=2)
-        l_bb = odraw.textbbox((0, 0), left_lbl, font=f_cmp)
-        r_bb = odraw.textbbox((0, 0), right_lbl, font=f_cmp)
-        odraw.text(((pad_x + mid_x - 14) // 2 - (l_bb[2] - l_bb[0]) // 2, box_y + 18), left_lbl, fill=muted, font=f_cmp)
-        odraw.text(((mid_x + 14 + W - pad_x) // 2 - (r_bb[2] - r_bb[0]) // 2, box_y + 18), right_lbl, fill=gold, font=f_cmp)
-
-    if callout:
-        c_lines = _wrap_lines(odraw, callout, f_callout, W - pad_x * 2, max_lines=2)
-        cy = H - 635
-        for ln in c_lines:
-            bb = odraw.textbbox((0, 0), ln, font=f_callout)
-            x = (W - (bb[2] - bb[0])) // 2
-            odraw.text((x + 2, cy + 3), ln, fill=(0, 0, 0, 220), font=f_callout)
-            odraw.text((x, cy), ln, fill=gold, font=f_callout)
-            cy += 58
-
+    # Thin progress bar at bottom
     bar_w = W - pad_x * 2
     seg_gap = 12
     seg_w = (bar_w - seg_gap * (total_scenes - 1)) // total_scenes
-    bar_y = H - 150
+    bar_y = H - 120
     for idx in range(total_scenes):
         x0 = pad_x + idx * (seg_w + seg_gap)
-        fill = gold if idx <= scene_idx else (255, 255, 255, 55)
-        odraw.rounded_rectangle((x0, bar_y, x0 + seg_w, bar_y + 7), radius=4, fill=fill)
+        fill = gold if idx <= scene_idx else (255, 255, 255, 50)
+        odraw.rounded_rectangle((x0, bar_y, x0 + seg_w, bar_y + 6), radius=3, fill=fill)
 
     overlay.save(out_png)
 
 
 def _render_caption_png(text: str, out_png: Path) -> None:
-    img = Image.new("RGBA", (W, 380), (0, 0, 0, 0))
+    img = Image.new("RGBA", (W, 320), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = _font(42, bold=True)
-    lines = _wrap_lines(draw, text, font, W - 110, max_lines=3)
-    line_h = 54
-    start_y = max(16, (380 - len(lines) * line_h) // 2)
+    font = _font(44, bold=True)
+    lines = _wrap_lines(draw, text, font, W - 120, max_lines=2)
+    line_h = 58
+    start_y = max(16, (320 - len(lines) * line_h) // 2)
     for i, ln in enumerate(lines):
         bb = draw.textbbox((0, 0), ln, font=font)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
         x = (W - tw) // 2
         y = start_y + i * line_h
-        draw.rounded_rectangle((x - 18, y - 6, x + tw + 18, y + th + 10), radius=14, fill=(10, 12, 16, 185))
+        draw.rounded_rectangle((x - 18, y - 6, x + tw + 18, y + th + 10), radius=12, fill=(10, 12, 16, 195))
         draw.text((x, y), ln, fill=(255, 255, 255, 255), font=font)
     img.save(out_png)
 
 
-def _photo_motion_clip(raw_photo: Path | None, scene_idx: int, dur: float, out_mp4: Path, work_dir: Path) -> None:
+def _photo_motion_clip(raw_photo: Path | None, scene_idx: int, tag: str, dur: float, out_mp4: Path, work_dir: Path) -> None:
     cw, ch = 1240, 2200
-    base = Image.new("RGB", (cw, ch), (16, 18, 24))
+    plate = work_dir / f"plate_{scene_idx}.png"
     if raw_photo and raw_photo.exists():
+        base = Image.new("RGB", (cw, ch), (13, 15, 20))
         with Image.open(raw_photo) as im:
             photo = im.convert("RGB")
             scale = max(cw / photo.width, ch / photo.height)
             nw, nh = max(1, int(photo.width * scale)), max(1, int(photo.height * scale))
             resized = photo.resize((nw, nh), Image.Resampling.LANCZOS)
             base.paste(resized, ((cw - nw) // 2, (ch - nh) // 2))
+        base.save(plate, quality=94)
     else:
-        gdraw = ImageDraw.Draw(base)
-        for y in range(0, ch, 4):
-            t = y / ch
-            gdraw.rectangle((0, y, cw, y + 4), fill=(int(18 + 24 * math.sin(t * math.pi)), int(20 + 18 * t), int(28 + 22 * (1 - t))))
+        _editorial_fallback_plate(scene_idx, tag, plate)
 
-    plate = work_dir / f"plate_{scene_idx}.png"
-    base.save(plate, quality=94)
-
-    pan_x = 120 if scene_idx % 2 == 0 else -120
-    pan_y = -180 if scene_idx % 2 == 0 else 180
+    pan_x = 110 if scene_idx % 2 == 0 else -110
+    pan_y = -150 if scene_idx % 2 == 0 else 150
     cx0 = (cw - W) // 2 - pan_x // 2
     cy0 = (ch - H) // 2 - pan_y // 2
 
@@ -436,19 +440,20 @@ def make_scene_clip(
     work_dir: Path,
 ) -> Path:
     bg_mp4 = work_dir / f"bg_{scene_idx}.mp4"
-    query = scene.get("query", "mechanical watch movement gears")
+    query = scene.get("query", "watch movement gears")
+    tag = (scene.get("tag") or f"PART {scene_idx + 1}").upper()
 
     got_vid = _fetch_pixabay_video(query, bg_mp4, dur, used_urls)
     if not got_vid:
         raw_img = work_dir / f"raw_{scene_idx}.jpg"
         got_photo = _fetch_pixabay_photo(query, raw_img, used_urls) or _fetch_commons_photo(query, raw_img, used_urls)
-        _photo_motion_clip(raw_img if got_photo else None, scene_idx, dur, bg_mp4, work_dir)
+        _photo_motion_clip(raw_img if got_photo else None, scene_idx, tag, dur, bg_mp4, work_dir)
 
     hud_png = work_dir / f"hud_{scene_idx}.png"
     _render_hud_overlay(scene_idx, total_scenes, hook_title, scene, hud_png)
 
     words = scene["narration"].split()
-    chunk_size = max(5, min(9, len(words) // 2 or len(words)))
+    chunk_size = max(4, min(7, len(words) // 2 or len(words)))
     chunks = [" ".join(words[i : i + chunk_size]) for i in range(0, len(words), chunk_size)] or [scene["narration"]]
     chunk_dur = dur / len(chunks)
 
@@ -464,7 +469,7 @@ def make_scene_clip(
         in_idx = c_idx + 2
         inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(c_png)])
         nxt = f"v{in_idx}"
-        filter_parts.append(f"[{cur}][{in_idx}:v]overlay=0:1290:enable='between(t,{t_start:.3f},{t_end:.3f})'[{nxt}]")
+        filter_parts.append(f"[{cur}][{in_idx}:v]overlay=0:1420:enable='between(t,{t_start:.3f},{t_end:.3f})'[{nxt}]")
         cur = nxt
 
     subprocess.run(
@@ -487,10 +492,10 @@ def _make_subtle_bed(dur: float, out_m4a: Path) -> None:
     subprocess.run(
         [
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", f"anoisesrc=d={dur:.3f}:c=brown:a=0.012",
+            "-f", "lavfi", "-i", f"anoisesrc=d={dur:.3f}:c=brown:a=0.01",
             "-f", "lavfi", "-i", f"sine=frequency=480:duration={dur:.3f}:sample_rate=44100",
             "-filter_complex",
-            f"[1:a]volume='0.015*gt(sin(2*PI*2*t),0.96)':eval=frame[tick];[0:a][tick]amix=inputs=2:duration=first[bed]",
+            f"[1:a]volume='0.012*gt(sin(2*PI*2*t),0.96)':eval=frame[tick];[0:a][tick]amix=inputs=2:duration=first[bed]",
             "-map", "[bed]",
             "-ar", "44100", "-ac", "2",
             "-c:a", "aac", "-b:a", "128k",
