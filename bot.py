@@ -5,16 +5,14 @@ Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
 - Tight story-driven scripts + free Piper neural TTS (with free edge-tts backup) + warm music bed
-- Article-first image selection with word-to-image vision check
-- Editorial card framing + crossfades + GitHub Release + Instagram Reels publish
+- Fast article-photo selection with editorial card framing + crossfades
+- GitHub Release + Instagram Reels publish
 """
 
-import base64
 import hashlib
 import html
 import json
 import logging
-import mimetypes
 import os
 import random
 import re
@@ -36,7 +34,7 @@ MUSIC_DIR = ROOT / "music"
 USED_FILE = REELS / "used_articles.json"
 
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
+MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-flash-latest"]
 
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1").strip() or "1")))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
@@ -344,11 +342,11 @@ def fetch_candidates():
 def scrape_article(candidate):
     url = candidate["url"]
     try:
-        response = SESSION.get(url, timeout=30)
+        response = SESSION.get(url, timeout=25)
         response.raise_for_status()
         parser = ArticleParser(response.url)
         parser.feed(response.text)
-        body = " ".join(parser.paragraphs)[:9000]
+        body = " ".join(parser.paragraphs)[:8000]
         title = parser.title or candidate.get("title") or "Watchmaking story"
         if len(body) < MIN_ARTICLE_CHARS:
             body = candidate.get("summary") or body or title
@@ -448,8 +446,8 @@ def generate_script(article, topic_query="", batch_idx=0):
         return fallback_script(article, topic_query=topic_query)
 
     image_context = [
-        clean_text(image.get("meta", ""))[:160]
-        for image in article.get("images", [])[:12]
+        clean_text(image.get("meta", ""))[:140]
+        for image in article.get("images", [])[:10]
     ]
     focus_instruction = (
         f"USER TOPIC FOCUS: Emphasize '{topic_query}' where covered in the article.\n"
@@ -457,13 +455,12 @@ def generate_script(article, topic_query="", batch_idx=0):
     )
 
     prompt = f"""Rewrite the core story and concrete details from this watch article into a tight, natural 5-part spoken Reel script.
-Stick closely to what the article actually says—names, references, numbers, auction/release details, and specific observations—rephrased into direct, conversational speech as if telling a friend what stood out in the piece.
+Stick closely to what the article actually says—names, references, numbers, auction/release details, and specific observations—rephrased into direct, conversational speech.
 {focus_instruction}
 GUIDELINES:
 - Stay faithful to the article text; do not invent facts or specs not in the article.
-- Do not force a rigid formula or generic filler ("timeless elegance", "game changer", "testament to", "in the world of watches").
+- Avoid stiff templates or generic filler ("timeless elegance", "game changer", "testament to", "in the world of watches").
 - Keep each scene concise and natural to say out loud (~95–125 words total across 5 scenes).
-- Match photo_hint closely to the actual subject of the article and what is said in that scene.
 - view must be one of: front, back, detail, wrist, people, workshop.
 - Caption: punchy summary + Hodinkee nod + 3–4 hashtags.
 - Return ONLY valid JSON:
@@ -473,7 +470,7 @@ ARTICLE TITLE: {article['title']}
 ARTICLE URL: {article['url']}
 ARTICLE IMAGE CAPTIONS: {json.dumps(image_context)}
 ARTICLE TEXT:
-{article['text'][:8000]}"""
+{article['text'][:6500]}"""
 
     for model in MODELS:
         for attempt in range(2):
@@ -488,10 +485,10 @@ ARTICLE TEXT:
                             "temperature": 0.9,
                         },
                     },
-                    timeout=55,
+                    timeout=25,
                 )
                 if response.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(4 * (attempt + 1))
+                    time.sleep(2 * (attempt + 1))
                     continue
                 if response.status_code == 404:
                     break
@@ -521,7 +518,7 @@ ARTICLE TEXT:
                 return data
             except Exception as exc:
                 log.warning("Script generation failed (%s): %s", model, exc)
-                time.sleep(2)
+                time.sleep(1.5)
 
     log.warning("All Gemini attempts failed; using fallback script.")
     return fallback_script(article, topic_query=topic_query)
@@ -557,65 +554,6 @@ def image_score(item, hint, title, view):
     if any(term in meta for term in BAD_IMAGE_TERMS):
         score -= 100
     return score
-
-
-def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
-    """Check if the image aligns with the scene words & story context."""
-    if not GEMINI_KEY:
-        return True
-
-    mime = mimetypes.guess_type(str(img_path))[0] or "image/jpeg"
-    tmp_prev = img_path.with_name(f"{img_path.stem}_vision.jpg")
-    try:
-        with Image.open(img_path) as im:
-            preview = im.copy()
-            preview.thumbnail((768, 768))
-            preview.convert("RGB").save(tmp_prev, "JPEG", quality=80)
-
-        b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
-        prompt = (
-            "Check if this image fits the spoken scene and article context.\n"
-            f"Article title: {article_title}\n"
-            f"Spoken scene: {voice_text}\n"
-            f"Scene hint: {photo_hint}\n\n"
-            "Does this image make sense alongside what is being said (no broken graphics, "
-            "unrelated junk, or obvious mismatch)?\n"
-            'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
-        )
-
-        for model in ["gemini-flash-latest", "gemini-flash-lite-latest"]:
-            resp = SESSION.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": GEMINI_KEY},
-                json={
-                    "contents": [{
-                        "role": "user",
-                        "parts": [
-                            {"text": prompt},
-                            {"inline_data": {"mime_type": mime, "data": b64}},
-                        ],
-                    }],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.15},
-                },
-                timeout=30,
-            )
-            if not resp.ok:
-                continue
-            parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            raw = "".join(p.get("text", "") for p in parts).strip()
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
-            start, end = raw.find("{"), raw.rfind("}")
-            if start != -1 and end != -1:
-                verdict = json.loads(raw[start:end + 1])
-                matched = bool(verdict.get("match"))
-                log.info("Word-image check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
-                return matched
-    except Exception as exc:
-        log.warning("Word-image check skipped: %s", exc)
-    finally:
-        tmp_prev.unlink(missing_ok=True)
-
-    return True
 
 
 def is_usable_photo(image):
@@ -688,11 +626,11 @@ def compose_photo(source, output):
     background.save(output, "JPEG", quality=95)
 
 
-def _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+def _try_download_and_compose(url, output):
     if not url or not is_photo_url(url):
         return False
     try:
-        response = SESSION.get(url, timeout=25)
+        response = SESSION.get(url, timeout=20)
         if not response.ok or len(response.content) < 3500:
             return False
         temp = output.with_suffix(".download")
@@ -702,8 +640,6 @@ def _try_download_and_compose(url, title, voice_text, hint, output, check_vision
                 if not is_usable_photo(image):
                     return False
                 compose_photo(image, output)
-            if check_vision and not verify_image_with_gemini(output, title, voice_text, hint):
-                return False
             return True
         finally:
             temp.unlink(missing_ok=True)
@@ -712,45 +648,28 @@ def _try_download_and_compose(url, title, voice_text, hint, output, check_vision
         return False
 
 
-def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
-    """Use photos from the article itself so visuals stay tied to the story."""
+def download_scene_image(images, hint, title, view, output, used_urls, seed):
+    """Fast article-first image selection without slow per-image vision loops."""
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
 
-    # 1. Prefer unused article photos that pass the word/context check
+    # 1. Pick highest-scoring unused photo from the article
     for item in ranked:
         url = item.get("url", "")
         if url in used_urls:
             continue
-        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+        if _try_download_and_compose(url, output):
             used_urls.add(url)
             log.info("Selected article image: %s", url)
             return
 
-    # 2. Allow reusing an article photo if it matches the scene and no unused ones passed
+    # 2. Reuse a clean article photo if all distinct photos were already used
     for item in ranked:
         url = item.get("url", "")
-        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
-            used_urls.add(url)
-            log.info("Matched article image: %s", url)
-            return
-
-    # 3. Fallback to any clean article photo rather than a random web photo or blank box
-    for item in ranked:
-        url = item.get("url", "")
-        if url in used_urls and len(ranked) > 1:
-            continue
-        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
-            used_urls.add(url)
-            log.info("Fallback article image: %s", url)
-            return
-
-    for item in ranked:
-        url = item.get("url", "")
-        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
+        if _try_download_and_compose(url, output):
             used_urls.add(url)
             log.info("Reused article image: %s", url)
             return
@@ -1063,7 +982,6 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             photo_hint,
             article.get("title") or "",
             view_pref,
-            voice_text,
             jpg,
             used_urls,
             seed=idx + batch_idx,
