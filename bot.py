@@ -6,8 +6,10 @@ IG_TOKEN = os.environ["IG_TOKEN"]
 
 # 1. Generate 15-sec watch script via Gemini
 prompt = "Write a punchy, 35-word voiceover script about a fascinating mechanical watch fact (like tourbillons, minute discs, or dive bezels). Output ONLY the spoken text, no stage directions."
+gemini_url = "https://googleapis.com"
 res = requests.post(
-    f"https://googleapis.com{GEMINI_KEY}",
+    gemini_url,
+    params={"key": GEMINI_KEY},
     json={"contents": [{"parts": [{"text": prompt}]}]}
 ).json()
 print("Gemini response:", res)
