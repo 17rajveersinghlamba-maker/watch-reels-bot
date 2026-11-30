@@ -40,10 +40,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg, espeak-ng, and fonts
+      - name: Install FFmpeg, espeak-ng, PortAudio, and fonts
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng libportaudio2 fonts-dejavu-core
 
       - name: Install Kokoro TTS + free fallback engines
         run: |
