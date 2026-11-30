@@ -43,7 +43,7 @@ WATCH_QUERIES = [
     "watchmaker watch movement",
 ]
 
-HEADERS = {"User-Agent": "ChronoArchiveBot/3.0 (contact@example.com)"}
+HEADERS = {"User-Agent": "ChronoArchiveBot/3.1 (contact@example.com)"}
 
 
 def ask_ai(prompt: str) -> dict | None:
@@ -290,7 +290,6 @@ def _fetch_commons_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool
 
 
 def _draw_gear_mark(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int, teeth: int, color: tuple) -> None:
-    """Draw a clean horological gear schematic mark."""
     pts = []
     steps = teeth * 4
     for i in range(steps):
@@ -303,11 +302,9 @@ def _draw_gear_mark(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int, teeth: 
 
 
 def _render_hud_overlay(scene_idx: int, total_scenes: int, hook_title: str, scene: dict, out_png: Path) -> None:
-    """Transparent 1080x1920 HUD layer with scrims, tag, callout, optional comparison split, and gear diagram."""
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
 
-    # Top & bottom dark gradient scrims
     for y in range(0, 460, 4):
         alpha = int(190 * (1 - y / 460) ** 1.4)
         odraw.rectangle((0, y, W, y + 4), fill=(8, 10, 14, alpha))
@@ -340,11 +337,9 @@ def _render_hud_overlay(scene_idx: int, total_scenes: int, hook_title: str, scen
         h_bb = odraw.textbbox((0, 0), hook_lines[0], font=f_hook)
         odraw.text((W - pad_x - (h_bb[2] - h_bb[0]), top_y + 6), hook_lines[0], fill=muted, font=f_hook)
 
-    # Subtle escapement/gear diagram accent on upper-right edge
     _draw_gear_mark(odraw, W - 125, 310, 48, 12, (214, 172, 86, 120))
     _draw_gear_mark(odraw, W - 185, 355, 28, 8, (248, 246, 240, 90))
 
-    # Optional two-column comparison split above callout
     if left_lbl and right_lbl:
         box_y = H - 730
         mid_x = W // 2
@@ -355,7 +350,6 @@ def _render_hud_overlay(scene_idx: int, total_scenes: int, hook_title: str, scen
         odraw.text(((pad_x + mid_x - 14) // 2 - (l_bb[2] - l_bb[0]) // 2, box_y + 18), left_lbl, fill=muted, font=f_cmp)
         odraw.text(((mid_x + 14 + W - pad_x) // 2 - (r_bb[2] - r_bb[0]) // 2, box_y + 18), right_lbl, fill=gold, font=f_cmp)
 
-    # Bold callout headline
     if callout:
         c_lines = _wrap_lines(odraw, callout, f_callout, W - pad_x * 2, max_lines=2)
         cy = H - 635
@@ -366,7 +360,6 @@ def _render_hud_overlay(scene_idx: int, total_scenes: int, hook_title: str, scen
             odraw.text((x, cy), ln, fill=gold, font=f_callout)
             cy += 58
 
-    # Scene progress bar
     bar_w = W - pad_x * 2
     seg_gap = 12
     seg_w = (bar_w - seg_gap * (total_scenes - 1)) // total_scenes
@@ -445,7 +438,6 @@ def make_scene_clip(
     bg_mp4 = work_dir / f"bg_{scene_idx}.mp4"
     query = scene.get("query", "mechanical watch movement gears")
 
-    # Prefer Pixabay stock video when available; otherwise use pan/zoom photo plate
     got_vid = _fetch_pixabay_video(query, bg_mp4, dur, used_urls)
     if not got_vid:
         raw_img = work_dir / f"raw_{scene_idx}.jpg"
@@ -492,7 +484,6 @@ def make_scene_clip(
 
 
 def _make_subtle_bed(dur: float, out_m4a: Path) -> None:
-    """Quiet warm bed + gentle 2Hz mechanical pulse underneath voiceover."""
     subprocess.run(
         [
             "ffmpeg", "-y",
@@ -501,6 +492,7 @@ def _make_subtle_bed(dur: float, out_m4a: Path) -> None:
             "-filter_complex",
             f"[1:a]volume='0.015*gt(sin(2*PI*2*t),0.96)':eval=frame[tick];[0:a][tick]amix=inputs=2:duration=first[bed]",
             "-map", "[bed]",
+            "-ar", "44100", "-ac", "2",
             "-c:a", "aac", "-b:a", "128k",
             str(out_m4a),
         ],
@@ -510,7 +502,6 @@ def _make_subtle_bed(dur: float, out_m4a: Path) -> None:
 
 
 def _save_storyboard_sheet(clips: list[Path], out_png: Path) -> None:
-    """Grab frame 15 from each scene clip and tile into a 2x2 contact sheet."""
     thumbs = []
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -542,8 +533,13 @@ def dur_of(path: Path) -> float:
 
 
 def post_ig(mp4: Path, caption: str) -> None:
-    base = f"{'https://graph.instagram.com' if IG_TOKEN.startswith('IG') else 'https://graph.facebook.com'}/v24.0"
-    c = requests.post(
+    if not IG_USER_ID or not IG_TOKEN:
+        raise RuntimeError(f"Missing IG credentials (IG_USER_ID set={bool(IG_USER_ID)}, IG_TOKEN set={bool(IG_TOKEN)})")
+
+    host = "https://graph.instagram.com" if IG_TOKEN.startswith("IG") else "https://graph.facebook.com"
+    base = f"{host}/v24.0"
+
+    init_resp = requests.post(
         f"{base}/{IG_USER_ID}/media",
         data={
             "media_type": "REELS",
@@ -553,10 +549,14 @@ def post_ig(mp4: Path, caption: str) -> None:
             "access_token": IG_TOKEN,
         },
         timeout=60,
-    ).json()
+    )
+    c = init_resp.json()
+    if not init_resp.ok or "id" not in c or "uri" not in c:
+        raise RuntimeError(f"IG container init failed ({init_resp.status_code}) on {host}: {c}")
+
     cid, uri = c["id"], c["uri"]
     with open(mp4, "rb") as f:
-        requests.post(
+        up_resp = requests.post(
             uri,
             headers={
                 "Authorization": f"OAuth {IG_TOKEN}",
@@ -566,15 +566,35 @@ def post_ig(mp4: Path, caption: str) -> None:
             },
             data=f,
             timeout=240,
-        ).raise_for_status()
+        )
+    if not up_resp.ok:
+        raise RuntimeError(f"IG binary upload failed ({up_resp.status_code}): {up_resp.text}")
+
     for _ in range(30):
-        st = requests.get(f"{base}/{cid}", params={"fields": "status_code", "access_token": IG_TOKEN}, timeout=30).json()
-        if st.get("status_code") == "FINISHED":
+        st_resp = requests.get(
+            f"{base}/{cid}",
+            params={"fields": "status_code,status", "access_token": IG_TOKEN},
+            timeout=30,
+        )
+        st = st_resp.json()
+        code = st.get("status_code")
+        if code == "FINISHED":
             break
-        if st.get("status_code") in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"IG error: {st}")
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"IG processing error: {st}")
         time.sleep(8)
-    requests.post(f"{base}/{IG_USER_ID}/media_publish", data={"creation_id": cid, "access_token": IG_TOKEN}, timeout=90).raise_for_status()
+    else:
+        raise RuntimeError(f"IG processing timed out for container {cid}")
+
+    pub_resp = requests.post(
+        f"{base}/{IG_USER_ID}/media_publish",
+        data={"creation_id": cid, "access_token": IG_TOKEN},
+        timeout=90,
+    )
+    pub_json = pub_resp.json()
+    if not pub_resp.ok or "id" not in pub_json:
+        raise RuntimeError(f"IG publish failed ({pub_resp.status_code}): {pub_json}")
+    print("PUBLISHED MEDIA ID:", pub_json["id"])
 
 
 def main() -> None:
@@ -612,7 +632,7 @@ def main() -> None:
             check=True, timeout=180,
         )
         subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list), "-c:a", "aac", "-b:a", "192k", str(joined_vo)],
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list), "-ar", "44100", "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(joined_vo)],
             check=True, timeout=120,
         )
 
@@ -625,7 +645,7 @@ def main() -> None:
                 [
                     "ffmpeg", "-y", "-i", str(joined_vo), "-i", str(bed_m4a),
                     "-filter_complex", "[0:a]volume=1.0[vo];[1:a]volume=0.85[bd];[vo][bd]amix=inputs=2:duration=first[aout]",
-                    "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", str(mixed_a),
+                    "-map", "[aout]", "-ar", "44100", "-ac", "2", "-c:a", "aac", "-b:a", "192k", str(mixed_a),
                 ],
                 check=True, timeout=120,
             )
