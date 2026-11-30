@@ -16,12 +16,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -36,21 +35,29 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests edge-tts
 
-      - name: Prepare folders and history
+      - name: Verify code and required tools before running
+        run: |
+          python -m py_compile bot.py
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          edge-tts --help >/dev/null
+
+      - name: Prepare output folders
         run: |
           mkdir -p work reels
           if [ ! -f history.json ]; then
-            printf '{"videos":{},"clips":[],"stories":{}}\n' > history.json
+            printf '{"stories":{},"reels":[]}\n' > history.json
           fi
 
-      - name: Generate researched Reel
+      - name: Research and generate Reel
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GEMINI_MODEL: gemini-2.5-flash-lite
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           MAX_STORIES_PER_RUN: "1"
         run: python bot.py
 
-      - name: Upload finished Reels
+      - name: Upload finished reels, credits, and run diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -58,14 +65,15 @@ jobs:
           path: |
             reels/*.mp4
             reels/*.json
-          if-no-files-found: ignore
+            history.json
+          if-no-files-found: warn
           retention-days: 7
 
-      - name: Save story history
+      - name: Save run history to repository
         if: always()
         run: |
           if [ ! -f history.json ]; then
-            printf '{"videos":{},"clips":[],"stories":{}}\n' > history.json
+            printf '{"stories":{},"reels":[]}\n' > history.json
           fi
           git config user.name "chrono-archive-bot"
           git config user.email "chrono-archive-bot@users.noreply.github.com"
