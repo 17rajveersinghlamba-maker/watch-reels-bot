@@ -818,7 +818,7 @@ def make_scene_video(scene, index, photo, audio, output):
             phrase = " ".join(narration_words[max(0, count-3):count])
             base = add_caption(base, phrase)
 
-        base.save(f"{frame_dir}/frame_{f:05d}.jpg", quality=90)
+        base.convert("RGB").save(f"{frame_dir}/frame_{f:05d}.jpg", quality=90)
 
     # Encode frames + scene audio
     subprocess.run([
