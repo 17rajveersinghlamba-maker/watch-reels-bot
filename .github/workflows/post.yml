@@ -1,7 +1,5 @@
-name: Auto Post Watch Reel
+name: Post Watch Reel Now
 on:
-  schedule:
-    - cron: '0 17 * * *'
   workflow_dispatch:
 
 jobs:
