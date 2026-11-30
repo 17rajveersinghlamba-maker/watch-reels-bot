@@ -6,7 +6,6 @@ from PIL import Image, ImageDraw, ImageFont
 W, H, FPS = 1080, 1920, 30
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
-PEXELS_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 GH_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 VOICE = os.getenv("VOICE_NAME", "en-US-AndrewNeural").strip()
@@ -23,6 +22,17 @@ TOPICS = [
     "Why G-Shock started with a watch thrown out a window",
     "The secret battle behind the first automatic chronograph",
 ]
+
+WATCH_QUERIES = [
+    "mechanical watch movement gears",
+    "watch balance wheel escapement",
+    "chronograph wristwatch dial",
+    "luxury wristwatch movement",
+    "pocket watch movement gears",
+    "watchmaker watch movement",
+]
+
+HEADERS = {"User-Agent": "ChronoArchiveBot/1.0 (contact@example.com)"}
 
 
 def ask_ai(prompt: str) -> dict | None:
@@ -59,15 +69,15 @@ def ask_ai(prompt: str) -> dict | None:
 
 def get_script_and_plan(topic: str) -> dict:
     prompt = f"""Write a badass, punchy 4-scene Instagram Reel script (~95 words total) about: "{topic}".
-Make the hook hit immediately, keep the pacing tight and human, and give each scene a simple 2-3 word watch/horology Pexels video search query (like "watch gears", "luxury watch", "clockwork", "wristwatch").
+Make the hook hit immediately, keep the pacing tight and human, and give each scene a concrete watch or watch-movement photo search query (like "watch movement gears", "balance wheel escapement", "chronograph wristwatch dial", "mechanical watch calibre").
 Return ONLY JSON:
 {{
   "caption": "short IG caption + #horology #watches",
   "scenes": [
-    {{"narration": "...", "query": "watch gears"}},
-    {{"narration": "...", "query": "luxury watch"}},
-    {{"narration": "...", "query": "clockwork"}},
-    {{"narration": "...", "query": "wristwatch"}}
+    {{"narration": "...", "query": "watch movement gears"}},
+    {{"narration": "...", "query": "balance wheel escapement"}},
+    {{"narration": "...", "query": "chronograph wristwatch dial"}},
+    {{"narration": "...", "query": "mechanical watch movement"}}
   ]
 }}"""
     data = ask_ai(prompt)
@@ -76,10 +86,10 @@ Return ONLY JSON:
     return {
         "caption": f"{topic} #horology #watches #watchmaking",
         "scenes": [
-            {"narration": f"Most people miss why {topic.lower()} still matters today.", "query": "luxury watch"},
-            {"narration": "Under the caseback, precision and trade-offs drive every single beat.", "query": "watch gears"},
-            {"narration": "Small mechanical choices decide whether a watch becomes a legend or a footnote.", "query": "clockwork"},
-            {"narration": "Real watchmaking always shows its teeth when put to the test.", "query": "wristwatch"},
+            {"narration": f"Most people miss why {topic.lower()} still matters today.", "query": "chronograph wristwatch dial"},
+            {"narration": "Under the caseback, precision and trade-offs drive every single beat.", "query": "watch movement gears"},
+            {"narration": "Small mechanical choices decide whether a watch becomes a legend or a footnote.", "query": "balance wheel escapement"},
+            {"narration": "Real watchmaking always shows its teeth when put to the test.", "query": "mechanical watch movement"},
         ],
     }
 
@@ -97,72 +107,117 @@ def _big_font(size: int):
     return ImageFont.load_default()
 
 
-def _render_card(title: str, out_png: Path) -> None:
-    img = Image.new("RGB", (W, H), (15, 17, 22))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle((120, 760, W - 120, 1160), fill=(24, 27, 34), outline=(200, 162, 82), width=3)
-    font = _big_font(52)
-    words = title.split()
-    lines, cur = [], ""
-    for w in words:
-        test = f"{cur} {w}".strip()
-        if draw.textbbox((0, 0), test, font=font)[2] <= W - 300:
-            cur = test
-        else:
+def _fetch_watch_photo(query: str, out_raw: Path, used_urls: set[str]) -> bool:
+    for q in [query, *WATCH_QUERIES]:
+        try:
+            r = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": f"filetype:bitmap {q}",
+                    "gsrnamespace": 6,
+                    "gsrlimit": 8,
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime",
+                    "format": "json",
+                },
+                headers=HEADERS,
+                timeout=15,
+            )
+            pages = list((r.json().get("query") or {}).get("pages", {}).values())
+            random.shuffle(pages)
+            for p in pages:
+                infos = p.get("imageinfo") or []
+                if not infos:
+                    continue
+                info = infos[0]
+                url = info.get("url") or ""
+                mime = (info.get("mime") or "").lower()
+                w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+                if not url or url in used_urls or w < 500 or h < 400:
+                    continue
+                if mime not in ("image/jpeg", "image/png", "image/webp"):
+                    continue
+                img_resp = requests.get(url, headers=HEADERS, timeout=20)
+                if not img_resp.ok or len(img_resp.content) < 15_000:
+                    continue
+                tmp = out_raw.with_suffix(".dl")
+                tmp.write_bytes(img_resp.content)
+                with Image.open(tmp) as im:
+                    im.convert("RGB").save(out_raw, format="JPEG", quality=92)
+                tmp.unlink(missing_ok=True)
+                used_urls.add(url)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _make_centered_watch_frame(raw_photo: Path | None, fallback_title: str, out_png: Path) -> None:
+    canvas = Image.new("RGB", (W, H), (14, 15, 18))
+    draw = ImageDraw.Draw(canvas)
+
+    # Subtle framing frame in the middle of the vertical canvas
+    box_left, box_top = 80, 470
+    box_right, box_bottom = W - 80, 1450
+    box_w, box_h = box_right - box_left, box_bottom - box_top
+
+    draw.rectangle(
+        (box_left - 3, box_top - 3, box_right + 3, box_bottom + 3),
+        fill=(24, 26, 32),
+        outline=(198, 162, 82),
+        width=3,
+    )
+
+    if raw_photo and raw_photo.exists():
+        with Image.open(raw_photo) as im:
+            photo = im.convert("RGB")
+            scale = min(box_w / photo.width, box_h / photo.height)
+            nw, nh = max(1, int(photo.width * scale)), max(1, int(photo.height * scale))
+            resized = photo.resize((nw, nh), Image.Resampling.LANCZOS)
+            px = box_left + (box_w - nw) // 2
+            py = box_top + (box_h - nh) // 2
+            canvas.paste(resized, (px, py))
+    else:
+        font = _big_font(44)
+        words = fallback_title.split()
+        lines, cur = [], ""
+        for w in words:
+            test = f"{cur} {w}".strip()
+            if draw.textbbox((0, 0), test, font=font)[2] <= box_w - 60:
+                cur = test
+            else:
+                lines.append(cur)
+                cur = w
+        if cur:
             lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    y = 830
-    for ln in lines[:4]:
-        box = draw.textbbox((0, 0), ln, font=font)
-        draw.text(((W - (box[2] - box[0])) // 2, y), ln, fill=(245, 240, 230), font=font)
-        y += 70
-    img.save(out_png)
+        y = box_top + 120
+        for ln in lines[:5]:
+            bb = draw.textbbox((0, 0), ln, font=font)
+            draw.text((box_left + (box_w - (bb[2] - bb[0])) // 2, y), ln, fill=(242, 237, 226), font=font)
+            y += 62
+
+    canvas.save(out_png, quality=94)
 
 
-def fetch_clip(query: str, out_mp4: Path, dur: float, fallback_title: str) -> None:
-    if PEXELS_KEY:
-        queries = [query, "watch gears", "luxury watch", "clockwork"]
-        seen_q = set()
-        for q in queries:
-            q_clean = q.strip().lower()
-            if not q_clean or q_clean in seen_q:
-                continue
-            seen_q.add(q_clean)
-            try:
-                r = requests.get(
-                    "https://api.pexels.com/videos/search",
-                    params={"query": q, "per_page": 8},
-                    headers={"Authorization": PEXELS_KEY},
-                    timeout=15,
-                )
-                for v in r.json().get("videos", []):
-                    files = [f for f in v.get("video_files", []) if f.get("link")]
-                    files.sort(key=lambda x: abs((x.get("width") or 1080) - 1080))
-                    for vf in files[:2]:
-                        try:
-                            raw = out_mp4.with_suffix(".raw.mp4")
-                            raw.write_bytes(requests.get(vf["link"], timeout=25).content)
-                            subprocess.run(
-                                ["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(raw), "-t", f"{dur:.2f}",
-                                 "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},format=yuv420p",
-                                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", str(out_mp4)],
-                                check=True, timeout=90,
-                            )
-                            return
-                        except Exception:
-                            continue
-            except Exception:
-                continue
+def make_watch_clip(query: str, out_mp4: Path, dur: float, fallback_title: str, used_urls: set[str], idx: int) -> None:
+    raw = out_mp4.with_name(f"raw_{idx}.jpg")
+    framed = out_mp4.with_name(f"framed_{idx}.png")
+    got_photo = _fetch_watch_photo(query, raw, used_urls)
+    _make_centered_watch_frame(raw if got_photo else None, fallback_title, framed)
 
-    png = out_mp4.with_suffix(".png")
-    _render_card(fallback_title, png)
+    frames = max(30, int(round(dur * FPS)))
+    denom = max(1, frames - 1)
     subprocess.run(
-        ["ffmpeg", "-y", "-loop", "1", "-i", str(png), "-t", f"{dur:.2f}",
-         "-vf", f"scale={W}:{H},fps={FPS},format=yuv420p",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", str(out_mp4)],
-        check=True, timeout=90,
+        [
+            "ffmpeg", "-y", "-loop", "1", "-i", str(framed),
+            "-t", f"{dur:.2f}",
+            "-vf",
+            f"zoompan=z='1.0+0.05*(on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", str(out_mp4),
+        ],
+        check=True, timeout=120,
     )
 
 
@@ -202,6 +257,7 @@ def main() -> None:
     topic = os.getenv("TOPIC", "").strip() or random.choice(TOPICS)
     plan = get_script_and_plan(topic)
     scenes = plan["scenes"][:4]
+    used_urls: set[str] = set()
 
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -212,7 +268,7 @@ def main() -> None:
             asyncio.run(tts_save(sc["narration"], mp3))
             sec = dur_of(mp3)
             vclip = d / f"v{i}.mp4"
-            fetch_clip(sc.get("query", "luxury watch"), vclip, sec, topic)
+            make_watch_clip(sc.get("query", "mechanical watch movement gears"), vclip, sec, topic, used_urls, i)
             v_lines.append(f"file '{vclip.resolve()}'")
             a_lines.append(f"file '{mp3.resolve()}'")
         v_list.write_text("\n".join(v_lines))
