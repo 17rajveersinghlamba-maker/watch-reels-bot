@@ -1,6 +1,7 @@
 import asyncio
 import html
 import io
+import json
 import math
 import os
 import random
@@ -27,6 +28,7 @@ BRAND_NAME = "THE CHRONO ARCHIVE"
 HANDLE = "@rajveersinghlamba1"
 WIDTH, HEIGHT = 1080, 1920
 FPS = 30
+STATE_FILE = "episode_state.json"
 
 RSS_FEEDS = [
     "https://www.hodinkee.com/articles/rss.xml",
@@ -35,42 +37,30 @@ RSS_FEEDS = [
     "https://www.watchtime.com/feed/",
 ]
 
-STORIES = [
+NORMIE_EPISODES = [
     {
-        "headline": "JLC Master Control Precision",
-        "lines": [
-            "Jaeger-LeCoultre tests every Master Control as a fully cased watch.",
-            "Six positions, real temperature shifts, six full weeks.",
-            "Not just a bare movement on a bench.",
-            "That is how serious daily accuracy is built.",
-        ],
+        "hook": "A mechanical watch doesn't use a battery—and its heartbeat swings back and forth eighteen thousand times an hour.",
+        "series_line": "Episode {ep} of breaking down what's happening in the watch world for normal people.",
+        "body": "Inside the case, a tiny balance wheel acts like a pendulum on overdrive. Every swing lets a gear train release energy one tick at a time. No code, no charging cable—just spring tension and physics.",
+        "punch": "Once you picture that little wheel swinging non-stop on your wrist, quartz feels way less magical.",
     },
     {
-        "headline": "Why Dive Bezels Only Click One Way",
-        "lines": [
-            "A dive bezel locks against clockwise rotation for a reason.",
-            "If your wrist brushes a rock underwater, it will not add air time.",
-            "Every click is a physical safeguard on the timer.",
-            "Simple mechanics doing critical work.",
-        ],
+        "hook": "Most luxury watches lose or gain seconds every single day—and collectors actually celebrate it.",
+        "series_line": "Episode {ep} of explaining watch stuff to normies without the snobby jargon.",
+        "body": "Unlike a smartwatch synced to atomic clocks, a mechanical movement is shaped by gravity, temperature, and tiny friction. Keeping it within a few seconds a day takes serious engineering.",
+        "punch": "Perfection is cheap on a screen. Consistency in pure metal is the flex.",
     },
     {
-        "headline": "Inside a Rotating Tourbillon Cage",
-        "lines": [
-            "A tourbillon puts the balance wheel and escapement in a moving cage.",
-            "As it rotates, gravity acts across changing orientations.",
-            "It is a tiny mechanical dance built with microscopic tolerances.",
-            "Pure watchmaking craft in motion.",
-        ],
+        "hook": "The red 'jewels' inside a watch aren't there to make it look expensive—they're high-tech bearings.",
+        "series_line": "Episode {ep} of teaching you what's actually going on inside the watch scene.",
+        "body": "Metal spinning on metal for years wears down fast. Watchmakers use synthetic ruby because it's crazy hard and super slick, holding a microscopic drop of oil right where gears pivot.",
+        "punch": "Those tiny red stones are basically armor against friction.",
     },
     {
-        "headline": "Grand Feu Enamel at High Heat",
-        "lines": [
-            "True Grand Feu enamel starts as fine glass powder.",
-            "Fired in a kiln past eight hundred degrees Celsius.",
-            "Too much heat or a draft and the dial cracks.",
-            "The survivors hold a depth no paint matches.",
-        ],
+        "hook": "A real dive watch bezel only turns one way—and it's a lifesaver, not a quirk.",
+        "series_line": "Episode {ep} of translating watch nerd rules for everyday people.",
+        "body": "Divers line the bezel up with the minute hand to track elapsed time underwater. If you bump it by accident, it can only click forward to show less time left—never trick you into staying down too long.",
+        "punch": "One-way clicks exist so a mistake never buys you fake oxygen.",
     },
 ]
 
@@ -79,6 +69,23 @@ def require_secrets():
     missing = [k for k, v in (("IG_USER_ID", IG_USER_ID), ("IG_TOKEN", IG_TOKEN)) if not v]
     if missing:
         raise RuntimeError("Missing GitHub Actions secrets: " + ", ".join(missing))
+
+
+def load_episode_number():
+    ep = 1
+    if os.path.isfile(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                ep = int(data.get("episode", 0)) + 1
+        except Exception:
+            ep = 1
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"episode": ep}, f)
+    except Exception:
+        pass
+    return ep
 
 
 def clean_text(raw):
@@ -98,44 +105,15 @@ def extract_image_url(item, raw_xml=""):
     return m.group(1).strip() if m else ""
 
 
-def fetch_story_and_media():
-    """Fetches a fresh watch story, optional stock watch clip, and watch photos."""
-    clip_path = None
-    if PEXELS_API_KEY:
-        try:
-            q = random.choice(["luxury watch macro", "mechanical watch gears", "wristwatch time"])
-            r = requests.get(
-                "https://api.pexels.com/videos/search",
-                headers={"Authorization": PEXELS_API_KEY},
-                params={"query": q, "per_page": 6, "orientation": "portrait"},
-                timeout=12,
-            )
-            if r.status_code == 200:
-                videos = r.json().get("videos") or []
-                random.shuffle(videos)
-                for vid in videos:
-                    for vf in vid.get("video_files") or []:
-                        link = vf.get("link")
-                        if link and vf.get("file_type") == "video/mp4" and (vf.get("width") or 0) >= 720:
-                            vr = requests.get(link, timeout=25)
-                            if vr.status_code == 200 and len(vr.content) > 100000:
-                                clip_path = "stock_watch.mp4"
-                                with open(clip_path, "wb") as f:
-                                    f.write(vr.content)
-                                break
-                    if clip_path:
-                        break
-        except Exception:
-            clip_path = None
-
-    fetched_items = []
+def fetch_photos_from_feeds():
+    fetched = []
     feeds = list(RSS_FEEDS)
     random.shuffle(feeds)
     for feed_url in feeds:
         try:
             resp = requests.get(
                 feed_url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/4.0)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/5.0)"},
                 timeout=10,
             )
             if resp.status_code != 200 or not resp.text:
@@ -147,53 +125,69 @@ def fetch_story_and_media():
                 item_xml = ET.tostring(item, encoding="unicode", method="xml")
                 img_url = extract_image_url(item, item_xml)
                 if title and len(title) >= 12:
-                    fetched_items.append((title, desc, img_url))
+                    fetched.append((title, desc, img_url))
         except Exception:
             continue
 
     photos = []
-    chosen_title = None
-    chosen_desc = ""
-    random.shuffle(fetched_items)
-    for title, desc, img_url in fetched_items:
-        if not chosen_title:
-            chosen_title, chosen_desc = title, desc
-        if img_url:
+    articles = []
+    random.shuffle(fetched)
+    for title, desc, img_url in fetched:
+        articles.append((title, desc))
+        if img_url and len(photos) < 3:
             try:
                 ir = requests.get(
                     img_url,
-                    headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/4.0)"},
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/5.0)"},
                     timeout=10,
                 )
                 if ir.status_code == 200 and len(ir.content) > 15000:
                     im = Image.open(io.BytesIO(ir.content)).convert("RGB")
                     if im.width >= 350 and im.height >= 250:
                         photos.append(im)
-                        if not chosen_title:
-                            chosen_title, chosen_desc = title, desc
-                        if len(photos) >= 3:
-                            break
             except Exception:
                 continue
+    return articles, photos
 
-    if chosen_title:
-        short_desc = (chosen_desc[:115].rsplit(" ", 1)[0] + ".") if len(chosen_desc) > 35 else ""
-        lines = [
-            f"{chosen_title[:72]} is drawing attention.",
-            short_desc if short_desc else "Watch collectors are looking closely at the dial and case.",
-            "Every detail on the movement and finishing shows the intent.",
-            "Worth a close look on the wrist.",
-        ]
-        print(f"[1/5] Story loaded: {chosen_title} (clip={bool(clip_path)}, photos={len(photos)})", flush=True)
-        return {"headline": chosen_title[:65], "lines": lines, "photos": photos, "clip_path": clip_path}
 
-    st = random.choice(STORIES)
-    print(f"[1/5] Story loaded: {st['headline']} (clip={bool(clip_path)}, photos={len(photos)})", flush=True)
-    return {"headline": st["headline"], "lines": st["lines"], "photos": photos, "clip_path": clip_path}
+def build_episode_script(ep_num):
+    """Alternates between recent watch-scene stories and plain-English normie explainers."""
+    articles, photos = fetch_photos_from_feeds()
+    scene_mode = (ep_num % 2 == 1) and bool(articles)
+
+    if scene_mode:
+        title, desc = articles[0]
+        short_title = title[:78].rstrip(" .")
+        clean_desc = desc[:135].rsplit(" ", 1)[0].rstrip(" .") if len(desc) > 45 else ""
+        hook = f"Nobody saw this angle coming in the watch world—{short_title} just stirred up the whole scene."
+        series_line = f"Episode {ep_num} of catching you up on what's actually happening in watches right now."
+        body = (
+            f"{clean_desc}."
+            if clean_desc
+            else "Collectors and watch nerds are immediately dissecting the proportions, movement choices, and whether the hype holds up on the wrist."
+        )
+        punch = "In watches, the first drop is just the warm-up—how it wears six months later is what counts."
+        headline = short_title[:68]
+    else:
+        chosen = random.choice(NORMIE_EPISODES)
+        hook = chosen["hook"]
+        series_line = chosen["series_line"].format(ep=ep_num)
+        body = chosen["body"]
+        punch = chosen["punch"]
+        headline = f"EP. {ep_num}  •  WATCHES FOR NORMIES"
+
+    lines = [hook, series_line, body, punch]
+    print(f"[1/5] Built Episode {ep_num} ({'SCENE' if scene_mode else 'NORMIE'}): {headline}", flush=True)
+    return {
+        "ep_num": ep_num,
+        "headline": headline,
+        "lines": lines,
+        "photos": photos,
+    }
 
 
 async def _tts_stream(text, mp3_path, voice):
-    comm = edge_tts.Communicate(text, voice, rate="+0%", pitch="+0Hz", volume="+4%")
+    comm = edge_tts.Communicate(text, voice, rate="+2%", pitch="+0Hz", volume="+5%")
     timings = []
     with open(mp3_path, "wb") as f:
         async for chunk in comm.stream():
@@ -220,14 +214,14 @@ def build_voiceover(story, mp3_path="voice.mp3"):
 
     if not timings:
         words = spoken.split()
-        est = max(14.0, len(words) * 0.33)
+        est = max(14.0, len(words) * 0.32)
         step = est / max(len(words), 1)
         timings = [{"word": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(words)]
 
     return spoken, timings
 
 
-def build_music_bed(wav_path="music.wav", duration_sec=20.0):
+def build_music_bed(wav_path="music.wav", duration_sec=22.0):
     sr = 44100
     total = int(sr * duration_sec)
     chords = [
@@ -246,12 +240,12 @@ def build_music_bed(wav_path="music.wav", duration_sec=20.0):
             buf = bytearray()
             for n in range(s, e):
                 t = n / sr
-                env = min(1.0, t / 1.5) * min(1.0, max(0.0, (duration_sec - t) / 1.5))
-                chord = chords[int(t / 4.0) % len(chords)]
+                env = min(1.0, t / 1.2) * min(1.0, max(0.0, (duration_sec - t) / 1.5))
+                chord = chords[int(t / 3.8) % len(chords)]
                 val = 0.0
                 for idx, f in enumerate(chord):
                     val += math.sin(2.0 * math.pi * f * t + idx * 0.35) / (idx + 1.3)
-                sample = int(max(-32767, min(32767, val * env * 950)))
+                sample = int(max(-32767, min(32767, val * env * 1050)))
                 buf.extend(struct.pack("<h", sample))
             wf.writeframes(buf)
 
@@ -274,32 +268,9 @@ def load_font(size, bold=True):
     return ImageFont.load_default()
 
 
-def extract_clip_frames(clip_path, total_frames):
-    """Extracts real video frames from a downloaded MP4 clip so motion is genuinely live footage."""
-    raw_path = "clip_raw.rgb"
-    cmd = [
-        "ffmpeg", "-y", "-stream_loop", "-1", "-i", clip_path,
-        "-vf", f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},fps={FPS}",
-        "-frames:v", str(total_frames),
-        "-f", "rawvideo", "-pix_fmt", "rgb24", raw_path,
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    frame_bytes = WIDTH * HEIGHT * 3
-    frames = []
-    if os.path.isfile(raw_path):
-        with open(raw_path, "rb") as f:
-            while len(frames) < total_frames:
-                chunk = f.read(frame_bytes)
-                if len(chunk) < frame_bytes:
-                    break
-                frames.append(Image.frombytes("RGB", (WIDTH, HEIGHT), chunk))
-    return frames
-
-
 def pan_across_photo(photo, box_w, box_h, t, total_dur, pan_dir=1):
-    """Continuous smooth pan + subtle scale across an oversized photo (not a static hold)."""
-    overscan_w = int(box_w * 1.38)
-    overscan_h = int(box_h * 1.25)
+    overscan_w = int(box_w * 1.42)
+    overscan_h = int(box_h * 1.28)
     big = ImageOps.fit(photo, (overscan_w, overscan_h), method=Image.Resampling.LANCZOS)
     max_dx = max(0, overscan_w - box_w)
     max_dy = max(0, overscan_h - box_h)
@@ -312,16 +283,15 @@ def pan_across_photo(photo, box_w, box_h, t, total_dur, pan_dir=1):
     return big.crop((left, top, left + box_w, top + box_h))
 
 
-def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"):
-    print("[3/5] Rendering continuous-motion editorial Reel...", flush=True)
+def render_clean_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"):
+    print("[3/5] Rendering clean banner-free motion Reel...", flush=True)
     voice_dur = get_duration(voice_mp3)
-    total_dur = max(14.0, min(25.0, voice_dur + 1.2))
+    total_dur = max(15.0, min(26.0, voice_dur + 1.2))
     total_frames = int(total_dur * FPS)
 
     music_wav = "music.wav"
     build_music_bed(music_wav, total_dur)
 
-    clip_frames = extract_clip_frames(story["clip_path"], total_frames) if story.get("clip_path") else []
     photos = story.get("photos") or []
 
     chunks = []
@@ -332,13 +302,10 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
     bg_light = (247, 245, 240)
     card_bg = (255, 255, 255)
     ink_dark = (18, 20, 24)
-    ink_muted = (92, 96, 106)
     gold_rule = (176, 136, 54)
 
-    font_brand = load_font(26, True)
-    font_headline = load_font(44, True)
-    font_caption = load_font(46, True)
-    font_small = load_font(22, False)
+    font_headline = load_font(46, True)
+    font_caption = load_font(48, True)
 
     cmd = [
         "ffmpeg", "-y",
@@ -348,7 +315,7 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
         "-i", voice_mp3,
         "-i", music_wav,
         "-filter_complex",
-        "[1:a]volume=1.35[v];[2:a]volume=0.22[m];[v][m]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+        "[1:a]volume=1.38[v];[2:a]volume=0.24[m];[v][m]amix=inputs=2:duration=first:dropout_transition=2[aout]",
         "-map", "0:v", "-map", "[aout]",
         "-c:v", "libx264", "-preset", "fast", "-crf", "20",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -366,16 +333,15 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
         frame = Image.new("RGB", (WIDTH, HEIGHT), bg_light)
         draw = ImageDraw.Draw(frame)
 
-        draw.rectangle((0, 0, int(prog * WIDTH), 8), fill=ink_dark)
-        draw.text((72, 92), BRAND_NAME, fill=ink_dark, font=font_brand, anchor="lm")
-        draw.text((WIDTH - 72, 92), HANDLE, fill=ink_muted, font=font_small, anchor="rm")
-        draw.line((72, 132, WIDTH - 72, 132), fill=(218, 214, 204), width=2)
+        # Thin progress line only (no top banner)
+        draw.rectangle((0, 0, int(prog * WIDTH), 6), fill=ink_dark)
 
+        # Hook / episode headline
         hl_words = story["headline"].split()
         hl_lines, cur = [], ""
         for w in hl_words:
             test = f"{cur} {w}".strip()
-            if len(test) <= 32:
+            if len(test) <= 30:
                 cur = test
             else:
                 hl_lines.append(cur)
@@ -383,18 +349,16 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
         if cur:
             hl_lines.append(cur)
 
-        hy = 195
+        hy = 165
         for line in hl_lines[:2]:
             draw.text((72, hy), line, fill=ink_dark, font=font_headline, anchor="lm")
-            hy += 56
-        draw.rectangle((72, hy + 6, 190, hy + 12), fill=gold_rule)
+            hy += 58
+        draw.rectangle((72, hy + 8, 210, hy + 14), fill=gold_rule)
 
-        box_w, box_h = WIDTH - 144, 680
-        box_y = hy + 38
-        if idx < len(clip_frames):
-            cf = ImageOps.fit(clip_frames[idx], (box_w, box_h), method=Image.Resampling.BILINEAR)
-            frame.paste(cf, (72, box_y))
-        elif photos:
+        # Continuous motion visual frame
+        box_w, box_h = WIDTH - 144, 760
+        box_y = hy + 42
+        if photos:
             p_idx = int(prog * len(photos)) % len(photos)
             direction = 1 if p_idx % 2 == 0 else -1
             panned = pan_across_photo(photos[p_idx], box_w, box_h, t, total_dur, pan_dir=direction)
@@ -405,16 +369,14 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
             sdraw = ImageDraw.Draw(strip)
             for gx in range(180, strip_w, 360):
                 sdraw.ellipse((gx - 150, box_h // 2 - 150, gx + 150, box_h // 2 + 150), outline=(45, 48, 56), width=6)
-                ang = math.radians(t * 70.0 + gx)
+                ang = math.radians(t * 75.0 + gx)
                 sdraw.line((gx, box_h // 2, gx + 120 * math.cos(ang), box_h // 2 + 120 * math.sin(ang)), fill=gold_rule, width=5)
-            scroll_x = int(((t * 140.0) % (strip_w - box_w)))
+            scroll_x = int(((t * 150.0) % (strip_w - box_w)))
             frame.paste(strip.crop((scroll_x, 0, scroll_x + box_w, box_h)), (72, box_y))
 
-        draw.rectangle((72, box_y, 72 + box_w, box_y + box_h), outline=(210, 205, 195), width=3)
+        draw.rectangle((72, box_y, 72 + box_w, box_y + box_h), outline=(212, 207, 197), width=3)
 
-        ticker_x = 72 + int((math.sin(t * 2.2) * 0.5 + 0.5) * 160)
-        draw.rectangle((ticker_x, box_y + box_h + 24, ticker_x + 220, box_y + box_h + 30), fill=gold_rule)
-
+        # Synced captions
         active = next((c for c in chunks if c["start"] <= t <= c["end"]), None)
         if active:
             cap_text = " ".join(w["word"] for w in active["words"])
@@ -422,7 +384,7 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
             c_lines, c_cur = [], ""
             for w in cap_words:
                 test = f"{c_cur} {w}".strip()
-                if len(test) <= 26:
+                if len(test) <= 25:
                     c_cur = test
                 else:
                     c_lines.append(c_cur)
@@ -430,13 +392,13 @@ def render_motion_reel(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"
             if c_cur:
                 c_lines.append(c_cur)
 
-            cy_start = 1520
+            cy_start = 1510
             for i_line, line_str in enumerate(c_lines[:3]):
                 bbox = draw.textbbox((0, 0), line_str, font=font_caption)
                 tw = bbox[2] - bbox[0]
                 th = bbox[3] - bbox[1]
                 lx = (WIDTH - tw) // 2
-                ly = cy_start + i_line * 68
+                ly = cy_start + i_line * 70
                 draw.rounded_rectangle(
                     (lx - 20, ly - 10, lx + tw + 20, ly + th + 12),
                     radius=12,
@@ -526,12 +488,13 @@ def publish_reel_direct(video_path, caption):
 
 def main():
     require_secrets()
-    story = fetch_story_and_media()
+    ep_num = load_episode_number()
+    story = build_episode_script(ep_num)
     _, timings = build_voiceover(story, "voice.mp3")
-    render_motion_reel(story, timings, "voice.mp3", "reel.mp4")
+    render_clean_reel(story, timings, "voice.mp3", "reel.mp4")
     caption = (
-        f"{story['headline']}\n\n" + " ".join(story["lines"]) +
-        f"\n\n{BRAND_NAME} ({HANDLE})\n#watches #horology #watchcollecting #luxurywatches"
+        f"{story['lines'][0]}\n\n{story['lines'][1]} {story['lines'][2]} {story['lines'][3]}\n\n"
+        f"{BRAND_NAME} ({HANDLE})\n#watches #horology #watchcollecting #luxurywatches"
     )
     publish_reel_direct("reel.mp4", caption)
 
