@@ -27,8 +27,14 @@ REELS = ROOT / "reels"
 HISTORY_FILE = ROOT / "history.json"
 
 API_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-FALLBACK_MODELS = [MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+PREFERRED_MODELS = [
+    MODEL,
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+]
 
 MAX_REELS = int(os.getenv("MAX_STORIES_PER_RUN", "1"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "24"))
@@ -69,7 +75,7 @@ RETRY_FAILED_STORIES = True
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "TheChronoArchive/2.2 (automated documentary research; GitHub repository)"
+    "User-Agent": "TheChronoArchive/2.3 (automated documentary research; GitHub repository)"
 })
 
 logging.basicConfig(
@@ -185,28 +191,30 @@ def google_news_rss(query):
 def is_watch_related(item):
     text = (item.get("title", "") + " " + item.get("summary", "")).lower()
 
-    strong_terms = [
-        "watch", "watches", "watchmaking", "horology", "horological",
-        "wristwatch", "timepiece", "timepieces", "rolex", "omega",
+    junk = [
+        "hot wheels", "tractor", "golf watch party", "smartwatch fitness",
+        "apple watch fitness", "watch what happens live", "to watch",
+        "roadside dispute", "shot dead", "crime group", "seized"
+    ]
+    if any(term in text for term in junk):
+        return False
+
+    horology_terms = [
+        "watches", "watchmaking", "horology", "horological", "wristwatch",
+        "timepiece", "timepieces", "moonswatch", "chronograph", "calibre",
+        "caliber", "tourbillon", "escapement", "gphg", "rolex", "omega",
         "patek", "vacheron", "cartier", "tudor", "seiko", "grand seiko",
         "audemars", "breguet", "iwc", "zenith", "longines", "tag heuer",
         "breitling", "richard mille", "f.p. journe", "jaeger-lecoultre",
         "hublot", "panerai", "sinn", "nomos", "orient", "citizen",
         "g-shock", "swatch"
     ]
+    if any(term in text for term in horology_terms):
+        return True
 
-    if not any(term in text for term in strong_terms):
-        return False
-
-    junk = [
-        "hot wheels", "tractor", "golf watch party", "smartwatch fitness",
-        "apple watch fitness", "watch what happens live"
-    ]
-
-    if any(term in text for term in junk):
-        return False
-
-    return True
+    # Bare "watch" requires an explicit watch noun/industry context so verbs like
+    # "stops to watch" don't slip through.
+    return bool(re.search(r"\b(luxury|mechanical|automatic|quartz|vintage|swiss)\s+watch\b", text))
 
 
 def collect_candidates(history):
@@ -347,8 +355,45 @@ def research_story(item):
 
 # ============================== GEMINI ==================================
 
+def list_gemini_models():
+    if not API_KEY:
+        return []
+    try:
+        resp = SESSION.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": API_KEY},
+            timeout=30,
+        )
+        if not resp.ok:
+            log.warning("ListModels failed (%s): %s", resp.status_code, resp.text[:400])
+            return []
+        models = []
+        for m in resp.json().get("models") or []:
+            name = (m.get("name") or "").replace("models/", "").strip()
+            methods = m.get("supportedGenerationMethods") or []
+            if name and "generateContent" in methods:
+                models.append(name)
+        log.info("Available Gemini models: %s", models[:12])
+        return models
+    except Exception as exc:
+        log.warning("ListModels error: %s", exc)
+        return []
+
+
+def resolve_gemini_models():
+    discovered = list_gemini_models()
+    ordered = []
+    for m in PREFERRED_MODELS:
+        if m and m not in ordered and (not discovered or m in discovered):
+            ordered.append(m)
+    for m in discovered:
+        if m not in ordered and ("flash" in m or "pro" in m):
+            ordered.append(m)
+    return ordered or [m for m in PREFERRED_MODELS if m]
+
+
 def gemini(prompt, temperature=None, retries=3):
-    models = list(dict.fromkeys(FALLBACK_MODELS))
+    models = resolve_gemini_models()
     last_err = None
 
     for model_name in models:
@@ -366,7 +411,7 @@ def gemini(prompt, temperature=None, retries=3):
                 "maxOutputTokens": 8192,
             },
         }
-        if temperature is not None and "flash-lite" not in model_name:
+        if temperature is not None and "flash-lite" not in model_name and not model_name.startswith("gemini-4"):
             payload["generationConfig"]["temperature"] = temperature
 
         for attempt in range(retries):
@@ -379,16 +424,21 @@ def gemini(prompt, temperature=None, retries=3):
                 )
 
                 if response.status_code in (429, 500, 502, 503, 504):
-                    log.warning("Gemini %s temporary error %s: retry %d", model_name, response.status_code, attempt + 1)
+                    err = RuntimeError(f"Gemini {model_name} temporary {response.status_code}: {response.text[:400]}")
+                    last_err = err
+                    log.warning("%s (retry %d)", err, attempt + 1)
                     time.sleep(3 * (attempt + 1))
                     continue
 
                 if response.status_code == 404:
+                    last_err = RuntimeError(f"Gemini {model_name} 404: {response.text[:300]}")
                     log.warning("Gemini model %s not found; trying next model", model_name)
                     break
 
                 if not response.ok:
-                    raise RuntimeError(f"Gemini {model_name} {response.status_code}: {response.text[:1800]}")
+                    err = RuntimeError(f"Gemini {model_name} {response.status_code}: {response.text[:1800]}")
+                    last_err = err
+                    raise err
 
                 data = response.json()
                 parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
