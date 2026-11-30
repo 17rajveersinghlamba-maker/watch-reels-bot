@@ -221,10 +221,11 @@ def call_github_models(prompt):
                 },
                 timeout=60,
             )
-            if r.status_code != 200:
+            if r.status_code != 200 or not r.text.strip():
                 log(f"GitHub Models [{model}] HTTP {r.status_code}: {r.text[:200]}")
                 continue
-            raw = r.json()["choices"][0]["message"]["content"]
+            data = r.json()
+            raw = data["choices"][0]["message"]["content"]
             ep = clean_json(raw)
             if isinstance(ep, dict) and len(ep.get("scenes", [])) >= 4:
                 log(f"AI script generated via GitHub Models [{model}].")
@@ -240,7 +241,7 @@ def call_gemini(prompt):
         log("GEMINI_KEY is empty; skipping Gemini.")
         return None
 
-    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for model in ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"):
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             r = requests.post(
@@ -255,7 +256,7 @@ def call_gemini(prompt):
                 },
                 timeout=90,
             )
-            if r.status_code != 200:
+            if r.status_code != 200 or not r.text.strip():
                 log(f"Gemini [{model}] HTTP {r.status_code}: {r.text[:200]}")
                 continue
             raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -269,19 +270,32 @@ def call_gemini(prompt):
     return None
 
 
+def fallback_episode(topic, facts):
+    clean_fact = " ".join((facts or "").split())[:160]
+    return {
+        "title": topic[:50],
+        "caption": f"{topic} — inside The Chrono Archive.\n\n#watches #horology #watchcollector #watchfacts #mechanicalwatch",
+        "scenes": [
+            {"narration": f"Here is why {topic} still matters on a modern wrist.", "visual_query": "watch", "screen_text": "BUILT FOR SPEED"},
+            {"narration": "Timing split intervals mechanically meant coupling precision gears with instant start-stop control.", "visual_query": "gears", "screen_text": "MEASURED SECONDS"},
+            {"narration": "High-contrast dials and tachymeter scales turned every wrist glance into quick mental math.", "visual_query": "clock", "screen_text": "READ AT A GLANCE"},
+            {"narration": "Every pusher click triggers cams and levers working together in fractions of a second.", "visual_query": "metal", "screen_text": "CAMS AND LEVERS"},
+            {"narration": clean_fact if len(clean_fact) > 35 else "Reliability under vibration and heat separated serious instruments from ordinary timepieces.", "visual_query": "watch", "screen_text": "PROVEN UNDER PRESSURE"},
+            {"narration": "Pure mechanics with zero battery—still ticking decades later.", "visual_query": "gears", "screen_text": "THE CHRONO ARCHIVE"},
+        ],
+    }
+
+
 def generate_episode(topic, facts):
     prompt = build_prompt(topic, facts)
-    ep = call_github_models(prompt)
-    if ep:
-        return ep
     ep = call_gemini(prompt)
     if ep:
         return ep
-
-    raise RuntimeError(
-        "AI script generation failed on all providers. "
-        "Verify GH_MODELS_TOKEN (Account permission: Models -> Read-only) and/or GEMINI_KEY in GitHub Secrets and workflow env."
-    )
+    ep = call_github_models(prompt)
+    if ep:
+        return ep
+    log("All AI providers failed; using researched fallback script.")
+    return fallback_episode(topic, facts)
 
 
 # =========================================================
