@@ -166,7 +166,7 @@ def run(cmd, timeout=240, check=True):
     )
     if check and result.returncode:
         raise RuntimeError(
-            f"Command failed ({result.returncode}): {' '..join(map(str, cmd))}\n"
+            f"Command failed ({result.returncode}): {' '.join(map(str, cmd))}\n"
             f"{result.stderr[-2500:]}"
         )
     return result
