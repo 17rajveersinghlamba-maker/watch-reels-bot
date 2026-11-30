@@ -4,7 +4,7 @@
 Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
-- Tight story-driven scripts + Kokoro-82M TTS (with Piper & edge-tts fallbacks) + warm music bed
+- Tight story-driven scripts + Kokoro-82M TTS (direct ONNX, with Piper & edge-tts fallbacks) + warm music bed
 - Fast article-photo selection with editorial card framing + crossfades
 - GitHub Release + Instagram Reels publish
 """
@@ -94,6 +94,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("chrono")
+
+_KOKORO_ENGINE = None
 
 
 def run(cmd, timeout=240, check=True, input_text=None):
@@ -681,27 +683,29 @@ def download_scene_image(images, hint, title, view, output, used_urls, seed):
 
 
 def tts_mp3(text, output):
-    """Free neural voiceover: Kokoro-82M first, then Piper, then edge-tts."""
+    """Free neural voiceover: Kokoro-82M (direct ONNX) first, then Piper, then edge-tts."""
+    global _KOKORO_ENGINE
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
     wav_tmp = output.with_suffix(".wav")
 
-    # 1. Kokoro-82M TTS
+    # 1. Kokoro-82M TTS directly via kokoro_onnx (no sounddevice/PulseAudio needed)
     if KOKORO_MODEL and KOKORO_VOICES and Path(KOKORO_MODEL).exists() and Path(KOKORO_VOICES).exists():
         k_voice = KOKORO_VOICE if "_" in KOKORO_VOICE and "-" not in KOKORO_VOICE else "af_heart"
         try:
-            run(
-                [
-                    "kokoro-tts", "-", str(wav_tmp),
-                    "--model", KOKORO_MODEL,
-                    "--voices", KOKORO_VOICES,
-                    "--voice", k_voice,
-                    "--lang", "en-us",
-                    "--speed", "1.03",
-                ],
-                input_text=spoken,
-                timeout=120,
+            import soundfile as sf
+            from kokoro_onnx import Kokoro
+
+            if _KOKORO_ENGINE is None:
+                _KOKORO_ENGINE = Kokoro(KOKORO_MODEL, KOKORO_VOICES)
+
+            samples, sample_rate = _KOKORO_ENGINE.create(
+                spoken,
+                voice=k_voice,
+                speed=1.03,
+                lang="en-us",
             )
+            sf.write(str(wav_tmp), samples, sample_rate)
             if wav_tmp.exists() and wav_tmp.stat().st_size > 1000:
                 run([
                     "ffmpeg", "-y", "-i", str(wav_tmp),
@@ -848,229 +852,4 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
         inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
         chord_expr = (
             "(0.036*sin(2*PI*110*t)*(0.85+0.15*sin(2*PI*0.18*t))"
-            "+0.028*sin(2*PI*164.81*t)*(0.85+0.15*cos(2*PI*0.13*t))"
-            "+0.022*sin(2*PI*246.94*t)*(0.85+0.15*sin(2*PI*0.21*t))"
-            "+0.015*sin(2*PI*329.63*t))"
-        )
-        music_filter = (
-            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
-            f"aevalsrc='{chord_expr}':s=44100:c=stereo:d={dur:.3f},"
-            f"lowpass=f=480,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
-        )
-
-    run([
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", f"{vf}[vout];{music_filter}",
-        "-map", "[vout]",
-        "-map", "[aout]",
-        "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-shortest", str(out_mp4),
-    ], timeout=240)
-
-
-def concat_clips_with_xfade(clips, durations, out_mp4):
-    if len(clips) == 1:
-        run([
-            "ffmpeg", "-y", "-i", str(clips[0]),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            "-movflags", "+faststart", str(out_mp4),
-        ], timeout=240)
-        return
-
-    transitions = ["fade", "wipeleft", "smoothleft", "fade"]
-    inputs = []
-    for clip in clips:
-        inputs.extend(["-i", str(clip)])
-
-    parts = []
-    v_prev = "[0:v]"
-    a_prev = "[0:a]"
-    elapsed = durations[0]
-
-    for i in range(1, len(clips)):
-        d = min(XFADE_SEC, durations[i - 1] * 0.2, durations[i] * 0.2)
-        offset = max(0.0, elapsed - d)
-        v_next = f"[v{i}]"
-        a_next = f"[a{i}]"
-        tr = transitions[(i - 1) % len(transitions)]
-        parts.append(
-            f"{v_prev}[{i}:v]xfade=transition={tr}:duration={d:.3f}:offset={offset:.3f},format=yuv420p{v_next}"
-        )
-        parts.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_next}")
-        v_prev = v_next
-        a_prev = a_next
-        elapsed = offset + durations[i]
-
-    run([
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", ";".join(parts),
-        "-map", v_prev,
-        "-map", a_prev,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-movflags", "+faststart",
-        str(out_mp4),
-    ], timeout=240)
-
-
-def upload_release_asset(mp4_path):
-    if not (GH_TOKEN and REPO):
-        return ""
-    run([
-        "gh", "release", "upload", "latest-reel", str(mp4_path),
-        "--repo", REPO, "--clobber",
-    ], timeout=120)
-    return f"https://github.com/{REPO}/releases/download/latest-reel/{mp4_path.name}"
-
-
-def publish_reel_to_instagram(video_url, caption):
-    if not (IG_USER_ID and IG_ACCESS_TOKEN and video_url):
-        log.info("Instagram publishing skipped (configure IG_USER_ID, IG_ACCESS_TOKEN, and public video_url to auto-post)")
-        return
-
-    create_r = SESSION.post(
-        f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
-        data={
-            "media_type": "REELS",
-            "video_url": video_url,
-            "caption": caption[:2200],
-            "share_to_feed": "true",
-            "access_token": IG_ACCESS_TOKEN,
-        },
-        timeout=30,
-    )
-    if not create_r.ok:
-        raise RuntimeError(f"Instagram container creation failed ({create_r.status_code}): {create_r.text}")
-
-    creation_id = create_r.json().get("id")
-    if not creation_id:
-        raise RuntimeError(f"Instagram container creation returned no id: {create_r.text}")
-
-    for _ in range(36):
-        time.sleep(10)
-        status_r = SESSION.get(
-            f"{GRAPH_API_BASE}/{creation_id}",
-            params={"fields": "status_code", "access_token": IG_ACCESS_TOKEN},
-            timeout=20,
-        )
-        if not status_r.ok:
-            raise RuntimeError(f"Instagram container status failed ({status_r.status_code}): {status_r.text}")
-        code = status_r.json().get("status_code")
-        if code == "FINISHED":
-            break
-        if code == "ERROR":
-            raise RuntimeError(f"Instagram Reel container error: {status_r.text}")
-    else:
-        raise RuntimeError("Instagram Reel container timed out waiting for FINISHED")
-
-    pub_r = SESSION.post(
-        f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish",
-        data={"creation_id": creation_id, "access_token": IG_ACCESS_TOKEN},
-        timeout=30,
-    )
-    if not pub_r.ok:
-        raise RuntimeError(f"Instagram media_publish failed ({pub_r.status_code}): {pub_r.text}")
-    log.info("PUBLISHED TO INSTAGRAM REELS: %s", pub_r.json())
-
-
-def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
-    chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
-    article = scrape_article(chosen)
-    if article.get("url"):
-        picked_urls.add(article["url"])
-        save_used(article["url"])
-
-    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
-    music_track = pick_local_music_track()
-
-    run_id = hashlib.sha256(
-        f"{datetime.now(timezone.utc).isoformat()}-{batch_idx}-{article['url']}".encode()
-    ).hexdigest()[:10]
-    scene_dir = WORK / run_id
-    scene_dir.mkdir(parents=True, exist_ok=True)
-
-    used_urls = set()
-    scene_mp4s = []
-    scene_durs = []
-
-    for idx, sc in enumerate(script["scenes"][:5], 1):
-        voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
-        view_pref = str(sc.get("view") or ("back" if idx in (3, 4) else "front")).lower()
-        photo_hint = str(sc.get("photo_hint") or article.get("title") or "").strip()
-
-        mp3 = scene_dir / f"s{idx}.mp3"
-        jpg = scene_dir / f"s{idx}.jpg"
-        ass = scene_dir / f"s{idx}.ass"
-        out_mp4 = scene_dir / f"s{idx}.mp4"
-
-        tts_mp3(voice_text, mp3)
-        dur = audio_duration(mp3)
-        download_scene_image(
-            article.get("images") or [],
-            photo_hint,
-            article.get("title") or "",
-            view_pref,
-            jpg,
-            used_urls,
-            seed=idx + batch_idx,
-        )
-        write_ass(voice_text, dur, ass)
-        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
-        scene_mp4s.append(out_mp4)
-        scene_durs.append(dur)
-
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
-    final_mp4 = REELS / out_name
-    concat_clips_with_xfade(scene_mp4s, scene_durs, final_mp4)
-
-    caption = str(script.get("caption") or "").strip()
-    (REELS / out_name.replace(".mp4", ".json")).write_text(
-        json.dumps(
-            {
-                "batch_index": batch_idx + 1,
-                "batch_total": total_reels,
-                "topic_query": TOPIC_QUERY,
-                "title": script.get("title"),
-                "caption": caption,
-                "article_url": article["url"],
-                "script": script,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-    if IG_USER_ID and IG_ACCESS_TOKEN:
-        hosted_url = upload_release_asset(final_mp4) or (
-            f"{PUBLIC_REEL_BASE_URL}/{out_name}" if PUBLIC_REEL_BASE_URL else ""
-        )
-        publish_reel_to_instagram(hosted_url, caption)
-    else:
-        publish_reel_to_instagram("", caption)
-
-    log.info("DONE (%d/%d): %s", batch_idx + 1, total_reels, final_mp4)
-
-
-def main():
-    WORK.mkdir(parents=True, exist_ok=True)
-    REELS.mkdir(parents=True, exist_ok=True)
-
-    candidates = fetch_candidates()
-    picked_urls = set()
-
-    for i in range(REEL_COUNT):
-        log.info("Generating Reel %d of %d (topic=%r)...", i + 1, REEL_COUNT, TOPIC_QUERY)
-        build_single_reel(candidates, picked_urls, batch_idx=i, total_reels=REEL_COUNT)
-        if i + 1 < REEL_COUNT and IG_USER_ID and IG_ACCESS_TOKEN:
-            time.sleep(5)
-
-
-if __name__ == "__main__":
-    main()
+            "+0.028*sin(
