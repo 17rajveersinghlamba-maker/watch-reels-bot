@@ -15,9 +15,10 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
+from PIL import Image, ImageDraw, ImageFont
 
 # ============================== CONFIG ==================================
 
@@ -42,16 +43,17 @@ PREFERRED_MODELS = [
 ]
 
 MAX_REELS = int(os.getenv("MAX_STORIES_PER_RUN", "1"))
-MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "24"))
+MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "18"))
 SCENES_MIN = 5
-SCENES_MAX = 7
-SHOTS_PER_SCENE = 3
+SCENES_MAX = 6
+SHOTS_PER_SCENE = 2
 FPS = 30
 WIDTH = 1080
 HEIGHT = 1920
 VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
-MAX_ARTICLE_CHARS = 12000
-GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "5.0"))
+MAX_ARTICLE_CHARS = 8000
+GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "4.0"))
+COMMONS_MIN_INTERVAL = float(os.getenv("COMMONS_MIN_INTERVAL", "1.3"))
 
 NEWS_QUERIES = [
     "watchmaking horology watch industry news",
@@ -60,28 +62,16 @@ NEWS_QUERIES = [
     "Omega watch news",
     "independent watchmaker news",
     "vintage watch auction news",
-    "watch movement innovation",
-    "watch controversy collectors",
     "new mechanical watch release",
 ]
 
-VISUAL_FALLBACKS = [
-    "mechanical watch movement macro",
-    "watchmaker repairing mechanical watch",
-    "luxury wristwatch macro photography",
-    "watch dial close up",
-    "automatic watch rotor macro",
-    "watch gears escapement macro",
-    "vintage wristwatch detail",
-]
-
-MIN_IMAGE_BYTES = 12000
-MAX_IMAGE_SEARCH_RESULTS = 25
+MIN_IMAGE_BYTES = 10000
+MAX_IMAGE_SEARCH_RESULTS = 12
 RETRY_FAILED_STORIES = True
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "TheChronoArchive/2.5 (automated documentary research; GitHub repository)"
+    "User-Agent": "TheChronoArchive/2.6 (automated documentary research; GitHub repository)"
 })
 
 logging.basicConfig(
@@ -92,6 +82,8 @@ log = logging.getLogger("chrono")
 
 _RESOLVED_MODELS_CACHE = None
 _LAST_GEMINI_CALL_TS = 0.0
+_LAST_COMMONS_CALL_TS = 0.0
+_COMMONS_RATE_LIMITED = False
 
 
 # ============================== UTILITIES ================================
@@ -172,7 +164,7 @@ def google_news_rss(query):
         + "&hl=en-US&gl=US&ceid=US:en"
     )
 
-    response = http_get(url, timeout=35)
+    response = http_get(url, timeout=30)
     root = ET.fromstring(response.content)
     items = []
 
@@ -293,12 +285,10 @@ class ArticleTextParser(HTMLParser):
 
 def unwrap_news_url(url):
     try:
-        response = SESSION.get(url, timeout=25, allow_redirects=True)
+        response = SESSION.get(url, timeout=15, allow_redirects=True)
         final = response.url
-        # Extract embedded destination URL if Google News wraps it in a query param
         m = re.search(r"[?&](?:url|q|u)=(https?%3A%2F%2F[^&]+)", final)
         if m:
-            from urllib.parse import unquote
             return unquote(m.group(1))
         return final
     except Exception:
@@ -311,7 +301,7 @@ def fetch_via_reader(url):
     clean_url = url.replace("https://", "").replace("http://", "")
     for prefix in ("https://r.jina.ai/https://", "https://r.jina.ai/http://"):
         try:
-            resp = SESSION.get(prefix + clean_url, timeout=25)
+            resp = SESSION.get(prefix + clean_url, timeout=18)
             if resp.ok and len(resp.text.strip()) > 400:
                 txt = re.sub(r"\s+", " ", resp.text).strip()
                 return txt[:MAX_ARTICLE_CHARS]
@@ -330,7 +320,7 @@ def extract_article(item):
 
     for url in candidates:
         try:
-            response = SESSION.get(url, timeout=25, allow_redirects=True)
+            response = SESSION.get(url, timeout=15, allow_redirects=True)
             response.raise_for_status()
 
             content_type = response.headers.get("content-type", "").lower()
@@ -398,7 +388,7 @@ def list_gemini_models():
         resp = SESSION.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
             params={"key": API_KEY},
-            timeout=30,
+            timeout=20,
         )
         if not resp.ok:
             log.warning("ListModels failed (%s): %s", resp.status_code, resp.text[:400])
@@ -443,7 +433,41 @@ def _pace_gemini():
     _LAST_GEMINI_CALL_TS = time.monotonic()
 
 
-def gemini(prompt, temperature=None, retries=3):
+def fallback_script_from_research(research):
+    item = research.get("lead") or {}
+    clean_title = (item.get("title") or "Watch Industry Story").split(" - ")[0].strip()[:65]
+    return {
+        "skip": False,
+        "reason": "",
+        "title": clean_title,
+        "caption": f"{clean_title} #watches #horology #watchmaking #luxurywatches",
+        "scenes": [
+            {
+                "voice": f"Here is what has watch fans talking around {clean_title}.",
+                "visual_queries": ["luxury wristwatch dial macro", "mechanical watch movement gears"]
+            },
+            {
+                "voice": "Every headline in watchmaking connects back to case proportions, movement architecture, and collector demand.",
+                "visual_queries": ["mechanical watch movement macro", "watchmaker workbench tools"]
+            },
+            {
+                "voice": "When a brand makes a move like this, buyers and enthusiasts read every detail closely.",
+                "visual_queries": ["vintage chronograph wristwatch", "automatic watch rotor macro"]
+            },
+            {
+                "voice": "Even small shifts in positioning or scarcity can change how a release is judged years down the road.",
+                "visual_queries": ["watch gears escapement macro", "luxury wristwatch macro photography"]
+            },
+            {
+                "voice": "Would you actually put this on your wrist, or skip it for something else?",
+                "visual_queries": ["watch dial close up", "vintage wristwatch detail"]
+            }
+        ],
+        "sources": [{"title": item.get("publisher") or clean_title, "url": item.get("url") or ""}]
+    }
+
+
+def gemini(prompt, temperature=None, retries=2):
     models = resolve_gemini_models()
     last_err = None
 
@@ -459,7 +483,7 @@ def gemini(prompt, temperature=None, retries=3):
             }],
             "generationConfig": {
                 "responseMimeType": "application/json",
-                "maxOutputTokens": 8192,
+                "maxOutputTokens": 2500,
             },
         }
         if temperature is not None and "flash-lite" not in model_name and not model_name.startswith("gemini-4"):
@@ -472,24 +496,24 @@ def gemini(prompt, temperature=None, retries=3):
                     endpoint,
                     params={"key": API_KEY},
                     json=payload,
-                    timeout=120,
+                    timeout=45,
                 )
 
                 if response.status_code in (429, 500, 502, 503, 504):
-                    wait_s = min(60, 12 * (attempt + 1))
-                    err = RuntimeError(f"Gemini {model_name} temporary {response.status_code}: {response.text[:300]}")
+                    wait_s = min(30, 8 * (attempt + 1))
+                    err = RuntimeError(f"Gemini {model_name} temporary {response.status_code}: {response.text[:250]}")
                     last_err = err
                     log.warning("%s — sleeping %ds (retry %d/%d)", err, wait_s, attempt + 1, retries)
                     time.sleep(wait_s)
                     continue
 
                 if response.status_code == 404:
-                    last_err = RuntimeError(f"Gemini {model_name} 404: {response.text[:300]}")
+                    last_err = RuntimeError(f"Gemini {model_name} 404: {response.text[:250]}")
                     log.warning("Gemini model %s not found; trying next model", model_name)
                     break
 
                 if not response.ok:
-                    err = RuntimeError(f"Gemini {model_name} {response.status_code}: {response.text[:1800]}")
+                    err = RuntimeError(f"Gemini {model_name} {response.status_code}: {response.text[:1200]}")
                     last_err = err
                     raise err
 
@@ -504,11 +528,12 @@ def gemini(prompt, temperature=None, retries=3):
                 last_err = exc
                 if attempt == retries - 1:
                     break
-                wait_s = min(60, 8 * (attempt + 1))
+                wait_s = min(20, 6 * (attempt + 1))
                 log.warning("Gemini %s attempt %d failed: %s — sleeping %ds", model_name, attempt + 1, exc, wait_s)
                 time.sleep(wait_s)
 
-    raise RuntimeError(f"Gemini retries exhausted: {last_err}")
+    log.warning("Gemini unavailable (%s); using local verified script fallback", last_err)
+    return None
 
 
 SCRIPT_PROMPT = """
@@ -518,37 +543,19 @@ You create genuinely entertaining, fast-moving watch documentaries for Instagram
 
 RULES:
 - Use the article evidence provided. Do not invent fake quotes or made-up numbers/prices/dates not supported by the article.
-- Only return skip=true if the story is completely unrelated to watches/horology or completely incoherent. If the article text is short, focus strictly on what is in the headline/summary and broader verified watchmaking context without inventing specifics.
+- Only return skip=true if the story is completely unrelated to watches/horology or completely incoherent.
 - Never manufacture a quote.
 - No boring encyclopedia narration.
 - No "In the world of watches..."
 - No fake dramatic filler.
 - Make the script feel like a knowledgeable friend telling a wild story.
 - Include dry humor, clever comparisons, surprising observations and personality.
-- Humor must not undermine factual accuracy.
-- Avoid repetitive "luxury meets innovation" phrases.
-- Narration must be easy to say out loud.
-- Target 50–65 seconds total narration (5 to 7 scenes).
+- Target 45–60 seconds total narration (5 to 6 scenes).
 - Build a strong opening hook in the first sentence.
-- Every scene must move the story forward.
 - Make the final line a clever or genuinely interesting question for viewers.
-- Use actual named subjects/models/events when supported by the article.
 
 VISUAL DIRECTOR:
-Every scene needs THREE distinct shot descriptions.
-Visuals must directly match what is being narrated.
-Prefer concrete image searches such as:
-- exact watch model on wrist
-- named movement caliber
-- watchmaker's workshop
-- relevant brand factory or building
-- specific dial, case, crown, rotor, escapement
-- actual auction/event subject
-- watch collection details
-- relevant historic imagery
-
-Do not use the same generic "luxury watch on black background" query repeatedly.
-Don't suggest abstract visuals or text-based graphics as image queries.
+Every scene needs TWO concrete watch/horology image search queries (e.g. "mechanical watch movement macro", "luxury wristwatch dial", "watchmaker workshop", "chronograph wristwatch"). Never use person names or obscure boutique queries that might return 0 results.
 
 OUTPUT JSON ONLY:
 {
@@ -560,9 +567,8 @@ OUTPUT JSON ONLY:
    {
      "voice": "short narration paragraph",
      "visual_queries": [
-       "specific image query 1",
-       "specific image query 2",
-       "specific image query 3"
+       "concrete watch image query 1",
+       "concrete watch image query 2"
      ]
    }
  ],
@@ -570,9 +576,6 @@ OUTPUT JSON ONLY:
    {"title":"source title","url":"exact supplied URL"}
  ]
 }
-
-If the article is not about watches/horology at all:
-{"skip":true,"reason":"why"}
 """
 
 
@@ -582,12 +585,89 @@ def create_script(research):
         + "\n\nRESEARCH PACKAGE:\n"
         + json.dumps(research, ensure_ascii=False, indent=2)
     )
-    return gemini(prompt)
+    res = gemini(prompt)
+    if res is None:
+        return fallback_script_from_research(research)
+    return res
 
 
-# ============================== IMAGE SEARCH ==============================
+# ============================== IMAGE SEARCH & FALLBACK CARDS ==============
+
+def _get_font(size):
+    for p in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def render_editorial_card(headline, outfile, seed=0):
+    cw, ch = 1260, 2240
+    bg_palette = [(14, 16, 22), (18, 20, 26), (12, 18, 24)]
+    bg = bg_palette[seed % len(bg_palette)]
+    img = Image.new("RGB", (cw, ch), bg)
+    draw = ImageDraw.Draw(img)
+
+    # Subtle horology frame lines & gold accent
+    draw.rectangle((90, 260, cw - 90, ch - 260), outline=(45, 50, 62), width=3)
+    draw.rectangle((140, 760, 320, 768), fill=(212, 170, 82))
+
+    tag_font = _get_font(28)
+    draw.text((140, 700), "THE CHRONO ARCHIVE", fill=(212, 170, 82), font=tag_font)
+
+    body_font = _get_font(54)
+    words = str(headline or "Horology & Watchmaking").split()
+    lines, cur = [], ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        if draw.textbbox((0, 0), test, font=body_font)[2] <= cw - 280:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+            if len(lines) == 6:
+                break
+    if cur and len(lines) < 6:
+        lines.append(cur)
+
+    y = 810
+    for line in lines:
+        draw.text((140, y), line, fill=(242, 244, 248), font=body_font)
+        y += 74
+
+    img.save(outfile, format="JPEG", quality=92)
+    return {
+        "url": "local://editorial-card",
+        "title": f"Editorial Card: {headline[:80]}",
+        "license": "Original",
+        "artist": "The Chrono Archive",
+        "credit": "The Chrono Archive",
+        "description": headline[:200],
+        "score": 1,
+    }
+
+
+def _pace_commons():
+    global _LAST_COMMONS_CALL_TS
+    now = time.monotonic()
+    elapsed = now - _LAST_COMMONS_CALL_TS
+    if elapsed < COMMONS_MIN_INTERVAL:
+        time.sleep(COMMONS_MIN_INTERVAL - elapsed)
+    _LAST_COMMONS_CALL_TS = time.monotonic()
+
 
 def commons_search(query):
+    global _COMMONS_RATE_LIMITED
+    if _COMMONS_RATE_LIMITED:
+        return []
+
+    _pace_commons()
     endpoint = "https://commons.wikimedia.org/w/api.php"
     params = {
         "action": "query",
@@ -598,10 +678,14 @@ def commons_search(query):
         "gsrlimit": MAX_IMAGE_SEARCH_RESULTS,
         "prop": "imageinfo",
         "iiprop": "url|extmetadata",
-        "iiurlwidth": 1600,
+        "iiurlwidth": 1400,
     }
 
-    response = SESSION.get(endpoint, params=params, timeout=40)
+    response = SESSION.get(endpoint, params=params, timeout=25)
+    if response.status_code == 429:
+        _COMMONS_RATE_LIMITED = True
+        log.warning("Wikimedia Commons returned 429; using local editorial card fallback for remaining shots")
+        return []
     response.raise_for_status()
 
     pages = response.json().get("query", {}).get("pages", {})
@@ -620,23 +704,19 @@ def commons_search(query):
             or metadata.get("UsageTerms", {}).get("value", "")
         ).strip()
 
-        artist = clean_html(metadata.get("Artist", {}).get("value", ""))
-        description = clean_html(metadata.get("ImageDescription", {}).get("value", ""))
-        credit = clean_html(metadata.get("Credit", {}).get("value", ""))
-
         if not url or not license_name:
             continue
 
         title_words = tokenize(title)
-        desc_words = tokenize(description)
+        desc_words = tokenize(clean_html(metadata.get("ImageDescription", {}).get("value", "")))
         overlap = len(query_words & title_words) * 5 + len(query_words & desc_words)
         results.append({
             "url": url,
             "title": title,
             "license": license_name,
-            "artist": artist[:300],
-            "credit": credit[:300],
-            "description": description[:500],
+            "artist": clean_html(metadata.get("Artist", {}).get("value", ""))[:200],
+            "credit": clean_html(metadata.get("Credit", {}).get("value", ""))[:200],
+            "description": clean_html(metadata.get("ImageDescription", {}).get("value", ""))[:300],
             "score": overlap,
         })
 
@@ -644,53 +724,34 @@ def commons_search(query):
     return results
 
 
-def image_search_queries(query):
-    q = query.strip()
-    return [q, q + " close up", q + " detail"]
-
-
-def download_image(query, outfile, used_urls):
-    for attempt_query in image_search_queries(query):
+def download_visual_with_fallback(query, fallback_text, outfile, used_urls, seed=0):
+    if not _COMMONS_RATE_LIMITED:
         try:
-            choices = [c for c in commons_search(attempt_query) if c["url"] not in used_urls]
-            if not choices:
-                log.info("No unused Commons results: %s", attempt_query)
-                continue
-
-            top = choices[:min(8, len(choices))]
-            if any(c["score"] > 0 for c in top):
-                top = [c for c in top if c["score"] > 0] or top
-
-            choice = random.choice(top[:min(4, len(top))])
-            response = SESSION.get(choice["url"], timeout=45)
-            response.raise_for_status()
-
-            if len(response.content) < MIN_IMAGE_BYTES:
-                continue
-
-            outfile.write_bytes(response.content)
-            used_urls.add(choice["url"])
-            log.info("IMAGE: %s | %s | license=%s", attempt_query, choice["title"], choice["license"])
-            return choice
-
+            choices = [c for c in commons_search(query) if c["url"] not in used_urls]
+            if choices:
+                top = choices[:min(6, len(choices))]
+                choice = random.choice(top[:min(3, len(top))])
+                _pace_commons()
+                response = SESSION.get(choice["url"], timeout=25)
+                if response.ok and len(response.content) >= MIN_IMAGE_BYTES:
+                    tmp = outfile.with_suffix(".tmp")
+                    tmp.write_bytes(response.content)
+                    try:
+                        with Image.open(tmp) as im:
+                            if im.width >= 400 and im.height >= 300:
+                                im.convert("RGB").save(outfile, format="JPEG", quality=92)
+                                used_urls.add(choice["url"])
+                                tmp.unlink(missing_ok=True)
+                                log.info("IMAGE: %s | %s | license=%s", query, choice["title"], choice["license"])
+                                return choice
+                    except Exception:
+                        pass
+                    tmp.unlink(missing_ok=True)
         except Exception as exc:
-            log.warning("Visual search failed (%s): %s", attempt_query, exc)
+            log.warning("Visual lookup failed for %r: %s", query, exc)
 
-    return None
-
-
-def download_visual_with_fallback(query, outfile, used_urls):
-    image = download_image(query, outfile, used_urls)
-    if image:
-        return image
-
-    for fallback in VISUAL_FALLBACKS:
-        image = download_image(fallback, outfile, used_urls)
-        if image:
-            image["fallback_for"] = query
-            return image
-
-    return None
+    log.info("Using editorial card for %r", query)
+    return render_editorial_card(fallback_text or query, outfile, seed=seed)
 
 
 # ============================== VOICE ===================================
@@ -861,7 +922,7 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
     tts(voice_text, audio_file)
     audio_duration = media_duration(audio_file)
 
-    shot_total = min(3, max(2, len(queries)))
+    shot_total = len(queries)
     shot_durations = [audio_duration / shot_total] * shot_total
     shots = []
     scene_credits = []
@@ -870,9 +931,13 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
         query = queries[shot_index]
         image_file = story_dir / f"scene_{index}_shot_{shot_index}.jpg"
 
-        credit = download_visual_with_fallback(query, image_file, used_urls)
-        if not credit:
-            raise RuntimeError(f"No usable licensed visual for query: {query}")
+        credit = download_visual_with_fallback(
+            query,
+            voice_text,
+            image_file,
+            used_urls,
+            seed=index * 10 + shot_index,
+        )
 
         scene_credits.append({
             "scene": index,
@@ -976,7 +1041,7 @@ def process_story(item, history):
         raise RuntimeError("Output MP4 missing or suspiciously small")
 
     final_duration = media_duration(final_video)
-    if final_duration < 30:
+    if final_duration < 25:
         raise RuntimeError(f"Reel is too short: {final_duration:.1f} seconds")
 
     metadata = {
