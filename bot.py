@@ -96,18 +96,6 @@ ARTICLE_DOMAINS = (
     "ablogtowatch.com",
 )
 
-KNOWN_WATCH_BRANDS = {
-    "rolex", "omega", "tudor", "seiko", "grand-seiko", "grand seiko", "citizen",
-    "orient", "tuseno", "tusenö", "fossil", "cartier", "longines", "tissot",
-    "hamilton", "casio", "g-shock", "gshock", "iwc", "breitling", "tag-heuer",
-    "tag heuer", "zenith", "patek", "audemars", "vacheron", "jaeger", "blancpain",
-    "breguet", "girard-perregaux", "panerai", "bell-ross", "bell ross", "sinn",
-    "damasko", "nomos", "junghans", "oris", "ball", "mido", "certina", "rado",
-    "bulova", "timex", "anoma", "f-p-journe", "journe", "laurent-ferrier", "laurent ferrier",
-    "mb-f", "de-bethune", "h-moser", "moser", "baltic", "farer", "christopher-ward",
-    "christopher ward", "halios", "zelos", "traska", "lorier", "serica", "atelier-wen",
-}
-
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
     "comparison", "banner", "header", "sponsor", "promo", "newsletter",
@@ -795,12 +783,6 @@ def image_score(item, hint, title, view):
     }
     score += 3 * len(view_terms.get(view, set()) & meta_tokens)
 
-    # Penalize images whose URL/metadata explicitly names a conflicting watch brand/model
-    subject_blob = f"{title} {hint}".lower()
-    for brand in KNOWN_WATCH_BRANDS:
-        if brand in combined_meta and brand not in subject_blob:
-            score -= 150
-
     if any(term in meta for term in BAD_IMAGE_TERMS):
         score -= 100
     return score
@@ -822,13 +804,12 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
         if strict_hint:
             requirement = (
                 "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
-                f"the scene/hint ('{photo_hint}') without showing a different watch brand or model?"
+                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
             )
         else:
             requirement = (
-                "Does this image show the ACTUAL watch/subject of the article rather than a "
-                "different watch brand/model (such as an unrelated brand in a multi-watch roundup) "
-                "or an unrelated photo?"
+                "Does this image show a watch, movement, watchmaker, or visual genuinely related "
+                "to the article topic rather than an obvious off-topic or unrelated watch?"
             )
 
         prompt = (
@@ -992,8 +973,6 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
     pool = []
 
     for item in ranked[:12]:
-        if image_score(item, hint, title, view) <= -100:
-            continue
         url = item.get("url", "")
         if not url or not is_photo_url(url):
             continue
@@ -1017,7 +996,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
                 used_urls.add(url)
                 use_counts[url] = use_counts.get(url, 0) + 1
                 log.info("Selected scene image (exact match): %s", url)
-                return
+                return True
 
             is_subj = (
                 verified_cache[url]
@@ -1039,10 +1018,11 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         used_urls.add(url)
         use_counts[url] = use_counts.get(url, 0) + 1
         log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
-        return
+        return True
 
     log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
+    return False
 
 
 def tts_mp3(text, output):
@@ -1355,8 +1335,6 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
     )
 
     for im, art_title in candidate_imgs[:14]:
-        if image_score(im, brand_q, art_title, "front") <= -100:
-            continue
         url = im.get("url", "")
         if not url or not is_photo_url(url) or url in used_urls:
             continue
@@ -1615,13 +1593,27 @@ def publish_image_to_instagram(image_url, caption):
 def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
     article = scrape_article(chosen)
+    scene_images = expand_same_watch_images(article, candidates, topic_query=TOPIC_QUERY)
+    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
+
+    # If no explicit TOPIC_QUERY was forced and the first article has zero verified photos,
+    # try one alternative article that has images so we don't ship a 5-backdrop Reel.
+    if not TOPIC_QUERY and not scene_images and len(picked_urls) < 4:
+        if article.get("url"):
+            picked_urls.add(article["url"])
+        alt_chosen = choose_article(candidates, picked_urls, topic_query="")
+        alt_article = scrape_article(alt_chosen)
+        alt_images = expand_same_watch_images(alt_article, candidates, topic_query="")
+        if alt_images:
+            article = alt_article
+            scene_images = alt_images
+            script = generate_script(article, topic_query="", batch_idx=batch_idx)
+
     if article.get("url") or article.get("title") or TOPIC_QUERY:
         if article.get("url"):
             picked_urls.add(article["url"])
         save_used(article.get("url", ""), title=article.get("title", ""), topic_query=TOPIC_QUERY)
 
-    scene_images = expand_same_watch_images(article, candidates, topic_query=TOPIC_QUERY)
-    script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
     music_track = pick_local_music_track()
 
     run_id = hashlib.sha256(
@@ -1635,6 +1627,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     use_counts = {}
     scene_mp4s = []
     scene_durs = []
+    verified_hits = 0
 
     for idx, sc in enumerate(script["scenes"][:5], 1):
         voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
@@ -1648,7 +1641,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
         tts_mp3(voice_text, mp3)
         dur = audio_duration(mp3)
-        download_scene_image(
+        got_photo = download_scene_image(
             scene_images,
             photo_hint,
             article.get("title") or "",
@@ -1660,10 +1653,15 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             seed=idx + batch_idx,
             use_counts=use_counts,
         )
+        if got_photo:
+            verified_hits += 1
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
         scene_mp4s.append(out_mp4)
         scene_durs.append(dur)
+
+    if verified_hits == 0:
+        log.warning("Zero verified watch photos across all 5 scenes for %s", article.get("url"))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_name = f"{stamp}-b{batch_idx + 1}-hodinkee-reel.mp4"
