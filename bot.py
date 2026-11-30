@@ -10,46 +10,33 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urljoin
 
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "work"
 REELS = ROOT / "reels"
 
 API_KEY = os.getenv("GEMINI_KEY", "").strip()
-PEXELS_KEY = os.getenv("PEXELS_API_KEY", "").strip()
-FAL_KEY = os.getenv("FAL_KEY", "").strip()
-FAL_I2V_MODEL = os.getenv("FAL_I2V_MODEL", "fal-ai/kling-video/v2/master/image-to-video").strip()
 VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural").strip()
 
 W, H, FPS = 1080, 1920, 30
 MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]
 
-QUERIES = [
-    "luxury watch news",
-    "Rolex Omega watch news",
-    "mechanical watch release news",
-    "watch auction horology news",
+HODINKEE_FEEDS = [
+    "https://www.hodinkee.com/articles/rss.xml",
+    "https://www.hodinkee.com/latest",
 ]
 
-BAD_WORDS = (
-    "smartwatch", "galaxy watch", "apple watch", "fitbit", "garmin",
-    "painting", "drawing", "sketch", "stamp", "coin", "poster", "diagram",
-    "map", "screenshot", "collage", "book"
-)
-
-GOOD_WORDS = (
-    "watch", "wristwatch", "chronograph", "calibre", "caliber", "movement",
-    "escapement", "tourbillon", "dial", "bezel", "crown", "rotor", "omega",
-    "speedmaster", "seamaster", "rolex", "submariner", "seiko", "cartier", "tudor"
-)
-
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "TheChronoArchive/4.0 (GitHub Actions)"})
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Referer": "https://www.hodinkee.com/",
+})
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("chrono")
@@ -68,75 +55,168 @@ def clean_text(raw):
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def fetch_news_items():
-    items = []
-    for q in QUERIES:
-        try:
-            url = f"https://news.google.com/rss/search?q={quote(q + ' when:21d')}&hl=en-US&gl=US&ceid=US:en"
-            r = SESSION.get(url, timeout=25)
-            r.raise_for_status()
+class HodinkeePageParser(HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer", "header", "aside"}
+
+    def __init__(self, base_url):
+        super().__init__()
+        self.base_url = base_url
+        self.skip_depth = 0
+        self.in_p = False
+        self.paragraphs = []
+        self.cur_p = []
+        self.images = []
+        self.article_links = []
+        self.title = ""
+        self.in_h1 = False
+        self.h1_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = dict(attrs)
+
+        if t in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+
+        if self.skip_depth:
+            return
+
+        if t == "h1":
+            self.in_h1 = True
+            self.h1_parts = []
+        elif t == "p":
+            self.in_p = True
+            self.cur_p = []
+        elif t == "img":
+            for key in ("src", "data-src", "data-lazy-src", "data-original"):
+                raw_u = (attr_map.get(key) or "").strip()
+                if raw_u and not raw_u.startswith("data:"):
+                    full_u = urljoin(self.base_url, raw_u)
+                    low_u = full_u.lower()
+                    if "hodinkee" in low_u and not any(skip in low_u for skip in ("logo", "avatar", "icon", "sprite", "author")):
+                        if full_u not in self.images:
+                            self.images.append(full_u)
+                    break
+        elif t == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href:
+                full_h = urljoin(self.base_url, href)
+                if "hodinkee.com/" in full_h and re.search(r"/20\d\d/\d{1,2}/\d{1,2}/", full_h):
+                    if full_h not in self.article_links:
+                        self.article_links.append(full_h)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in self.SKIP_TAGS and self.skip_depth:
+            self.skip_depth -= 1
+            return
+        if t == "h1" and self.in_h1:
+            self.in_h1 = False
+            self.title = clean_text("".join(self.h1_parts))
+        elif t == "p" and self.in_p:
+            self.in_p = False
+            txt = clean_text("".join(self.cur_p))
+            if len(txt) >= 35:
+                self.paragraphs.append(txt)
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        if self.in_h1:
+            self.h1_parts.append(data)
+        elif self.in_p:
+            self.cur_p.append(data)
+
+
+def fetch_hodinkee_candidates():
+    candidates = []
+    seen = set()
+
+    # 1. Try Hodinkee RSS
+    try:
+        r = SESSION.get("https://www.hodinkee.com/articles/rss.xml", timeout=20)
+        if r.ok and "<item>" in r.text:
             root = ET.fromstring(r.content)
-            for el in root.findall(".//item"):
-                title = clean_text(el.findtext("title"))
-                link = (el.findtext("link") or "").strip()
-                desc = clean_text(el.findtext("description"))
-                low = f"{title} {desc}".lower()
-                if title and link and any(k in low for k in ("watch", "rolex", "omega", "seiko", "cartier", "tudor", "chronograph", "horolog", "timepiece")):
-                    if not any(bad in low for bad in ("to watch", "hot wheels", "smartwatch", "apple watch")):
-                        items.append({"title": title, "url": link, "summary": desc[:600]})
-        except Exception as exc:
-            log.warning("RSS query failed (%s): %s", q, exc)
-    random.shuffle(items)
-    return items[:12]
+            for item in root.findall(".//item"):
+                title = clean_text(item.findtext("title"))
+                link = (item.findtext("link") or "").strip()
+                desc = clean_text(item.findtext("description"))
+                if link and link not in seen:
+                    seen.add(link)
+                    candidates.append({"title": title or "Hodinkee Story", "url": link, "summary": desc[:800]})
+    except Exception as exc:
+        log.warning("Hodinkee RSS fetch skipped: %s", exc)
+
+    # 2. Also scrape article links from /latest
+    try:
+        r = SESSION.get("https://www.hodinkee.com/latest", timeout=20)
+        if r.ok:
+            parser = HodinkeePageParser("https://www.hodinkee.com/latest")
+            parser.feed(r.text)
+            for link in parser.article_links[:12]:
+                if link not in seen:
+                    seen.add(link)
+                    candidates.append({"title": "Hodinkee Article", "url": link, "summary": ""})
+    except Exception as exc:
+        log.warning("Hodinkee /latest fetch skipped: %s", exc)
+
+    return candidates[:10]
 
 
-def fallback_dual_script(story):
-    title = story["title"].split(" - ")[0].strip()[:60] or "Watch Story"
+def scrape_hodinkee_article(cand):
+    url = cand["url"]
+    try:
+        r = SESSION.get(url, timeout=25)
+        r.raise_for_status()
+        parser = HodinkeePageParser(r.url)
+        parser.feed(r.text)
+        body = " ".join(parser.paragraphs[:12])[:5000]
+        title = parser.title or cand.get("title") or "Hodinkee Watch Story"
+        images = parser.images[:12]
+        return {
+            "title": title,
+            "url": r.url,
+            "text": body or cand.get("summary") or title,
+            "images": images,
+        }
+    except Exception as exc:
+        log.warning("Could not fetch Hodinkee article %s: %s", url, exc)
+        return {
+            "title": cand.get("title") or "Hodinkee Watch Story",
+            "url": url,
+            "text": cand.get("summary") or cand.get("title") or "Hodinkee watchmaking story.",
+            "images": [],
+        }
+
+
+def fallback_summary_script(article):
+    title = article["title"][:65]
     return {
         "title": title,
-        "caption": f"{title} #watches #horology #watchmaking #luxurywatches",
+        "caption": f"{title} via Hodinkee #watches #horology #watchmaking #hodinkee",
         "scenes": [
-            {
-                "voice": f"Here is what is catching attention around {title}.",
-                "watch_subject": "luxury mechanical wristwatch dial",
-                "video_prompt": "Slow macro pan across a real mechanical wristwatch dial and hands, studio lighting, vertical 9:16."
-            },
-            {
-                "voice": "Behind every headline in watches is real case design, movement craft, and collector hype.",
-                "watch_subject": "mechanical watch movement gears",
-                "video_prompt": "Smooth close-up movement across exposed watch gears and balance wheel, crisp macro focus, vertical 9:16."
-            },
-            {
-                "voice": "Collectors look closely at dial details, proportions, and whether a release actually delivers.",
-                "watch_subject": "chronograph wristwatch bezel pushers",
-                "video_prompt": "Gentle camera glide along a steel chronograph watch case and bezel, sharp reflections, vertical 9:16."
-            },
-            {
-                "voice": "Even small shifts in how a brand prices or drops a watch can stir up serious debate.",
-                "watch_subject": "stainless steel diver watch",
-                "video_prompt": "Slow dolly zoom onto a diver watch dial and rotating bezel in moody studio light, vertical 9:16."
-            },
-            {
-                "voice": "Would you actually wear this on your wrist, or pass on it?",
-                "watch_subject": "vintage wristwatch leather strap",
-                "video_prompt": "Subtle pan across a classic wristwatch on a leather strap, warm lighting, vertical 9:16."
-            },
+            {"voice": f"Here is the quick breakdown of {title} from Hodinkee."},
+            {"voice": "The design details, case proportions, and movement choices tell the real story behind this release."},
+            {"voice": "Collectors look closely at how a watch like this sits on the wrist and stands up to everyday wear."},
+            {"voice": "Pricing, availability, and heritage all shape whether a piece becomes a staple or a talking point."},
+            {"voice": "Would you add this one to your collection, or pass on it?"},
         ],
     }
 
 
-def generate_dual_script(story):
+def summarize_article_to_script(article):
     if not API_KEY:
-        return fallback_dual_script(story)
+        return fallback_summary_script(article)
 
     prompt = (
-        "Write a 5-scene Instagram Reel script (about 45-55 seconds total spoken out loud) for a watch channel.\n"
-        "For EACH scene, provide:\n"
-        "- 'voice': punchy spoken narration (no 'In the world of watches...', end scene 5 with a question)\n"
-        "- 'watch_subject': a specific real watch/horology photo search term (like 'Omega Speedmaster watch', 'mechanical watch movement gears', 'stainless steel chronograph watch')\n"
-        "- 'video_prompt': a short camera motion instruction for animating that real watch photo into an MP4 clip.\n"
-        "Return ONLY valid JSON with keys: title, caption, scenes (list of 5 dicts with voice, watch_subject, video_prompt).\n\n"
-        f"Headline: {story['title']}\nSummary: {story['summary']}"
+        "Summarize this Hodinkee watch article into a fast, engaging 5-scene Instagram Reel script "
+        "(about 45-55 seconds total when spoken out loud). Keep facts strictly grounded in the article.\n"
+        "No 'In the world of watches...'. End scene 5 with a question for viewers.\n"
+        "Return ONLY valid JSON with keys: title, caption, scenes (list of 5 dicts, each with 'voice').\n\n"
+        f"Title: {article['title']}\n"
+        f"URL: {article['url']}\n"
+        f"Article Excerpt: {article['text'][:3500]}"
     )
 
     for model in MODELS:
@@ -149,7 +229,7 @@ def generate_dual_script(story):
                         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                         "generationConfig": {"responseMimeType": "application/json"},
                     },
-                    timeout=50,
+                    timeout=45,
                 )
                 if resp.status_code in (429, 500, 502, 503, 504):
                     time.sleep(6 * (attempt + 1))
@@ -168,185 +248,44 @@ def generate_dual_script(story):
                 log.warning("Gemini (%s) error: %s", model, exc)
                 time.sleep(3)
 
-    return fallback_dual_script(story)
+    return fallback_summary_script(article)
 
 
-def get_font(size):
-    for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
-
-
-def make_card(text, out_jpg):
+def make_clean_backdrop(out_jpg, seed=0):
     cw, ch = 1260, 2240
-    im = Image.new("RGB", (cw, ch), (14, 16, 22))
+    palettes = [(15, 17, 22), (19, 17, 15), (13, 19, 24)]
+    im = Image.new("RGB", (cw, ch), palettes[seed % len(palettes)])
     draw = ImageDraw.Draw(im)
-    draw.rectangle((120, 820, 300, 828), fill=(212, 170, 82))
-    font = get_font(52)
-    words = str(text).split()
-    lines, cur = [], ""
-    for w in words:
-        test = f"{cur} {w}".strip()
-        if draw.textbbox((0, 0), test, font=font)[2] <= cw - 240:
-            cur = test
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-            if len(lines) == 5:
-                break
-    if cur and len(lines) < 5:
-        lines.append(cur)
-    y = 870
-    for ln in lines:
-        draw.text((120, y), ln, fill=(245, 246, 248), font=font)
-        y += 72
+    draw.rectangle((100, 320, cw - 100, ch - 320), outline=(42, 46, 56), width=3)
+    draw.line((180, 960, cw - 180, 960), fill=(212, 170, 82), width=4)
     im.save(out_jpg, format="JPEG", quality=92)
 
 
-def save_valid_jpg(raw_bytes, out_jpg):
-    tmp = out_jpg.with_suffix(".tmp")
-    tmp.write_bytes(raw_bytes)
-    try:
-        with Image.open(tmp) as im:
-            if im.width >= 450 and im.height >= 300:
-                im.convert("RGB").save(out_jpg, format="JPEG", quality=92)
-                tmp.unlink(missing_ok=True)
-                return True
-    except Exception:
-        pass
-    tmp.unlink(missing_ok=True)
-    return False
-
-
-def fetch_real_watch_photo(subject, out_jpg, used_urls):
-    # 1. Optional Pexels API if PEXELS_API_KEY is set
-    if PEXELS_KEY:
+def download_hodinkee_photo(img_urls, out_jpg, used_urls, seed=0):
+    for url in img_urls:
+        if not url or url in used_urls:
+            continue
         try:
-            r = SESSION.get(
-                "https://api.pexels.com/v1/search",
-                headers={"Authorization": PEXELS_KEY},
-                params={"query": subject, "per_page": 8},
-                timeout=20,
-            )
-            if r.ok:
-                photos = list(r.json().get("photos") or [])
-                random.shuffle(photos)
-                for p in photos:
-                    src = (p.get("src") or {})
-                    url = src.get("large2x") or src.get("large") or ""
-                    if url and url not in used_urls:
-                        ir = SESSION.get(url, timeout=25)
-                        if ir.ok and len(ir.content) > 15000 and save_valid_jpg(ir.content, out_jpg):
-                            used_urls.add(url)
-                            log.info("PHOTO (Pexels): %s", subject)
-                            return
+            r = SESSION.get(url, timeout=25)
+            if not r.ok or len(r.content) < 15000:
+                continue
+            tmp = out_jpg.with_suffix(".tmp")
+            tmp.write_bytes(r.content)
+            try:
+                with Image.open(tmp) as im:
+                    if im.width >= 400 and im.height >= 250:
+                        im.convert("RGB").save(out_jpg, format="JPEG", quality=92)
+                        used_urls.add(url)
+                        tmp.unlink(missing_ok=True)
+                        log.info("HODINKEE PHOTO: %s", url)
+                        return
+            except Exception:
+                pass
+            tmp.unlink(missing_ok=True)
         except Exception as exc:
-            log.warning("Pexels lookup failed: %s", exc)
+            log.warning("Hodinkee image download failed (%s): %s", url, exc)
 
-    # 2. Filtered Wikimedia Commons search for real watches
-    try:
-        time.sleep(1.2)
-        r = SESSION.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "format": "json",
-                "generator": "search",
-                "gsrsearch": f"filetype:bitmap {subject} watch",
-                "gsrnamespace": 6,
-                "gsrlimit": 12,
-                "prop": "imageinfo",
-                "iiprop": "url|size|extmetadata",
-                "iiurlwidth": 1400,
-            },
-            timeout=25,
-        )
-        if r.ok:
-            pages = list((r.json().get("query") or {}).get("pages", {}).values())
-            random.shuffle(pages)
-            for page in pages:
-                info = (page.get("imageinfo") or [{}])[0]
-                meta = info.get("extmetadata") or {}
-                url = info.get("thumburl") or info.get("url") or ""
-                title = page.get("title", "")
-                desc = clean_text(meta.get("ImageDescription", {}).get("value", ""))
-                hay = f"{title} {desc}".lower()
-                if not url or url in used_urls:
-                    continue
-                if any(b in hay for b in BAD_WORDS):
-                    continue
-                if not any(g in hay for g in GOOD_WORDS):
-                    continue
-                ir = SESSION.get(url, timeout=25)
-                if ir.ok and len(ir.content) > 15000 and save_valid_jpg(ir.content, out_jpg):
-                    used_urls.add(url)
-                    log.info("PHOTO (Commons): %s -> %s", subject, title)
-                    return
-    except Exception as exc:
-        log.warning("Commons lookup failed for %r: %s", subject, exc)
-
-    make_card(subject, out_jpg)
-
-
-def animate_photo_to_clip(jpg_path, video_prompt, dur, mp3_path, ass_path, out_mp4, idx):
-    # Optional external image-to-video model via fal if FAL_KEY is provided
-    if FAL_KEY:
-        try:
-            import fal_client
-            os.environ["FAL_KEY"] = FAL_KEY
-            img_url = fal_client.upload_file(str(jpg_path))
-            res = fal_client.subscribe(
-                FAL_I2V_MODEL,
-                arguments={
-                    "image_url": img_url,
-                    "prompt": video_prompt,
-                    "aspect_ratio": "9:16",
-                    "duration": "5",
-                },
-            )
-            clip_url = ((res or {}).get("video") or {}).get("url") or ""
-            if clip_url:
-                raw_clip = out_mp4.with_suffix(".raw.mp4")
-                raw_clip.write_bytes(SESSION.get(clip_url, timeout=90).content)
-                run([
-                    "ffmpeg", "-y",
-                    "-stream_loop", "-1", "-i", str(raw_clip),
-                    "-i", str(mp3_path),
-                    "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},subtitles={ass_path.as_posix()},fps={FPS},format=yuv420p",
-                    "-t", f"{dur:.3f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                    "-shortest", str(out_mp4),
-                ], timeout=180)
-                return
-        except Exception as exc:
-            log.warning("fal image-to-video fallback to Ken Burns pan: %s", exc)
-
-    cw, ch = 1260, 2240
-    dx = 100 if idx % 2 == 0 else -100
-    x0 = (cw - W) // 2 - dx // 2
-    y0 = (ch - H) // 2
-    vf = (
-        f"scale={cw}:{ch}:force_original_aspect_ratio=increase,"
-        f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2,"
-        f"crop={W}:{H}:'{x0}+({dx})*(t/{dur:.3f})':{y0},"
-        f"subtitles={ass_path.as_posix()},fps={FPS},format=yuv420p,setsar=1"
-    )
-    run([
-        "ffmpeg", "-y",
-        "-loop", "1", "-i", str(jpg_path),
-        "-i", str(mp3_path),
-        "-vf", vf,
-        "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-shortest", str(out_mp4),
-    ], timeout=180)
+    make_clean_backdrop(out_jpg, seed=seed)
 
 
 def tts_mp3(text, out_mp3):
@@ -393,32 +332,58 @@ def write_ass(text, dur, out_ass):
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,80,80,320,1\n"
+        "Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,80,80,420,1\n"
         "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+
+
+def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx):
+    cw, ch = 1260, 2240
+    dx = 100 if idx % 2 == 0 else -100
+    x0 = (cw - W) // 2 - dx // 2
+    y0 = (ch - H) // 2
+    vf = (
+        f"scale={cw}:{ch}:force_original_aspect_ratio=increase,"
+        f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2,"
+        f"crop={W}:{H}:'{x0}+({dx})*(t/{dur:.3f})':{y0},"
+        f"subtitles={ass_path.as_posix()},fps={FPS},format=yuv420p,setsar=1"
+    )
+    run([
+        "ffmpeg", "-y",
+        "-loop", "1", "-i", str(jpg_path),
+        "-i", str(mp3_path),
+        "-vf", vf,
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-shortest", str(out_mp4),
+    ], timeout=180)
 
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
     REELS.mkdir(parents=True, exist_ok=True)
 
-    stories = fetch_news_items()
-    story = stories[0] if stories else {"title": "Inside Modern Watchmaking", "url": "", "summary": "Mechanical watches."}
-    visual_script = generate_dual_script(story)
+    candidates = fetch_hodinkee_candidates()
+    chosen = candidates[0] if candidates else {
+        "title": "Inside Modern Watchmaking",
+        "url": "https://www.hodinkee.com/latest",
+        "summary": "Hodinkee watchmaking coverage.",
+    }
 
-    run_id = hashlib.sha256(f"{datetime.now(timezone.utc).isoformat()}-{story['title']}".encode()).hexdigest()[:10]
+    article = scrape_hodinkee_article(chosen)
+    script = summarize_article_to_script(article)
+
+    run_id = hashlib.sha256(f"{datetime.now(timezone.utc).isoformat()}-{article['url']}".encode()).hexdigest()[:10]
     scene_dir = WORK / run_id
     scene_dir.mkdir(parents=True, exist_ok=True)
 
     used_urls = set()
     scene_mp4s = []
 
-    for idx, sc in enumerate(visual_script["scenes"][:5], 1):
+    for idx, sc in enumerate(script["scenes"][:5], 1):
         voice_text = str(sc.get("voice") or "").strip() or "Watchmakers keep pushing boundaries."
-        subject = str(sc.get("watch_subject") or "mechanical wristwatch").strip()
-        vid_prompt = str(sc.get("video_prompt") or f"Slow macro motion of {subject}, vertical 9:16.").strip()
-
         mp3 = scene_dir / f"s{idx}.mp3"
         jpg = scene_dir / f"s{idx}.jpg"
         ass = scene_dir / f"s{idx}.ass"
@@ -426,15 +391,15 @@ def main():
 
         tts_mp3(voice_text, mp3)
         dur = audio_duration(mp3)
-        fetch_real_watch_photo(subject, jpg, used_urls)
+        download_hodinkee_photo(article.get("images") or [], jpg, used_urls, seed=idx)
         write_ass(voice_text, dur, ass)
-        animate_photo_to_clip(jpg, vid_prompt, dur, mp3, ass, out_mp4, idx)
+        render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx)
         scene_mp4s.append(out_mp4)
 
     concat_txt = scene_dir / "concat.txt"
     concat_txt.write_text("".join(f"file '{p.resolve()}'\n" for p in scene_mp4s), encoding="utf-8")
 
-    out_name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-chrono-reel.mp4"
+    out_name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-hodinkee-reel.mp4"
     final_mp4 = REELS / out_name
 
     run([
@@ -447,7 +412,7 @@ def main():
     ], timeout=240)
 
     (REELS / out_name.replace(".mp4", ".json")).write_text(
-        json.dumps({"title": visual_script.get("title"), "caption": visual_script.get("caption"), "script": visual_script, "story": story}, indent=2),
+        json.dumps({"title": script.get("title"), "caption": script.get("caption"), "article_url": article["url"], "script": script}, indent=2),
         encoding="utf-8",
     )
     log.info("DONE: %s", final_mp4)
