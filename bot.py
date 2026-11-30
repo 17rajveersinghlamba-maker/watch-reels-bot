@@ -59,15 +59,15 @@ def ask_ai(prompt: str) -> dict | None:
 
 def get_script_and_plan(topic: str) -> dict:
     prompt = f"""Write a badass, punchy 4-scene Instagram Reel script (~95 words total) about: "{topic}".
-Make the hook hit immediately, keep the pacing tight and human, and give each scene a concrete watch/horology visual search query (no gramophones, horns, cars, or random junk).
+Make the hook hit immediately, keep the pacing tight and human, and give each scene a simple 2-3 word watch/horology Pexels video search query (like "watch gears", "luxury watch", "clockwork", "wristwatch").
 Return ONLY JSON:
 {{
   "caption": "short IG caption + #horology #watches",
   "scenes": [
-    {{"narration": "...", "query": "mechanical watch gears macro"}},
-    {{"narration": "...", "query": "watchmaker bench movement"}},
-    {{"narration": "...", "query": "luxury wristwatch dial close up"}},
-    {{"narration": "...", "query": "chronograph watch bezel"}}
+    {{"narration": "...", "query": "watch gears"}},
+    {{"narration": "...", "query": "luxury watch"}},
+    {{"narration": "...", "query": "clockwork"}},
+    {{"narration": "...", "query": "wristwatch"}}
   ]
 }}"""
     data = ask_ai(prompt)
@@ -76,45 +76,88 @@ Return ONLY JSON:
     return {
         "caption": f"{topic} #horology #watches #watchmaking",
         "scenes": [
-            {"narration": f"Most people miss why {topic.lower()} still matters today.", "query": "luxury wristwatch dial close up"},
-            {"narration": "Under the caseback, precision and trade-offs drive every single beat.", "query": "mechanical watch gears macro"},
-            {"narration": "Small mechanical choices decide whether a watch becomes a legend or a footnote.", "query": "watchmaker bench movement"},
-            {"narration": "Real watchmaking always shows its teeth when put to the test.", "query": "chronograph watch bezel"},
+            {"narration": f"Most people miss why {topic.lower()} still matters today.", "query": "luxury watch"},
+            {"narration": "Under the caseback, precision and trade-offs drive every single beat.", "query": "watch gears"},
+            {"narration": "Small mechanical choices decide whether a watch becomes a legend or a footnote.", "query": "clockwork"},
+            {"narration": "Real watchmaking always shows its teeth when put to the test.", "query": "wristwatch"},
         ],
     }
 
 
+def _big_font(size: int):
+    for fp in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    ):
+        if os.path.exists(fp):
+            try:
+                return ImageFont.truetype(fp, size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
+
+
+def _render_card(title: str, out_png: Path) -> None:
+    img = Image.new("RGB", (W, H), (15, 17, 22))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((120, 760, W - 120, 1160), fill=(24, 27, 34), outline=(200, 162, 82), width=3)
+    font = _big_font(52)
+    words = title.split()
+    lines, cur = [], ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        if draw.textbbox((0, 0), test, font=font)[2] <= W - 300:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    y = 830
+    for ln in lines[:4]:
+        box = draw.textbbox((0, 0), ln, font=font)
+        draw.text(((W - (box[2] - box[0])) // 2, y), ln, fill=(245, 240, 230), font=font)
+        y += 70
+    img.save(out_png)
+
+
 def fetch_clip(query: str, out_mp4: Path, dur: float, fallback_title: str) -> None:
     if PEXELS_KEY:
-        try:
-            r = requests.get(
-                "https://api.pexels.com/videos/search",
-                params={"query": query, "per_page": 6},
-                headers={"Authorization": PEXELS_KEY},
-                timeout=15,
-            )
-            for v in r.json().get("videos", []):
-                files = [f for f in v.get("video_files", []) if f.get("link")]
-                files.sort(key=lambda x: abs((x.get("width") or 1080) - 1080))
-                if files:
-                    raw = out_mp4.with_suffix(".raw.mp4")
-                    raw.write_bytes(requests.get(files[0]["link"], timeout=25).content)
-                    subprocess.run(
-                        ["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(raw), "-t", f"{dur:.2f}",
-                         "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},format=yuv420p",
-                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", str(out_mp4)],
-                        check=True, timeout=90,
-                    )
-                    return
-        except Exception:
-            pass
+        queries = [query, "watch gears", "luxury watch", "clockwork"]
+        seen_q = set()
+        for q in queries:
+            q_clean = q.strip().lower()
+            if not q_clean or q_clean in seen_q:
+                continue
+            seen_q.add(q_clean)
+            try:
+                r = requests.get(
+                    "https://api.pexels.com/videos/search",
+                    params={"query": q, "per_page": 8},
+                    headers={"Authorization": PEXELS_KEY},
+                    timeout=15,
+                )
+                for v in r.json().get("videos", []):
+                    files = [f for f in v.get("video_files", []) if f.get("link")]
+                    files.sort(key=lambda x: abs((x.get("width") or 1080) - 1080))
+                    for vf in files[:2]:
+                        try:
+                            raw = out_mp4.with_suffix(".raw.mp4")
+                            raw.write_bytes(requests.get(vf["link"], timeout=25).content)
+                            subprocess.run(
+                                ["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(raw), "-t", f"{dur:.2f}",
+                                 "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},format=yuv420p",
+                                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", str(out_mp4)],
+                                check=True, timeout=90,
+                            )
+                            return
+                        except Exception:
+                            continue
+            except Exception:
+                continue
 
-    img = Image.new("RGB", (W, H), (14, 15, 18))
-    draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
-    draw.text((120, H // 2), fallback_title[:60], fill=(240, 235, 225), font=font)
     png = out_mp4.with_suffix(".png")
-    img.save(png)
+    _render_card(fallback_title, png)
     subprocess.run(
         ["ffmpeg", "-y", "-loop", "1", "-i", str(png), "-t", f"{dur:.2f}",
          "-vf", f"scale={W}:{H},fps={FPS},format=yuv420p",
@@ -169,7 +212,7 @@ def main() -> None:
             asyncio.run(tts_save(sc["narration"], mp3))
             sec = dur_of(mp3)
             vclip = d / f"v{i}.mp4"
-            fetch_clip(sc.get("query", "luxury wristwatch dial"), vclip, sec, topic)
+            fetch_clip(sc.get("query", "luxury watch"), vclip, sec, topic)
             v_lines.append(f"file '{vclip.resolve()}'")
             a_lines.append(f"file '{mp3.resolve()}'")
         v_list.write_text("\n".join(v_lines))
