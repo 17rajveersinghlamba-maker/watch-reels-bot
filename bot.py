@@ -35,7 +35,17 @@ MUSIC_DIR = ROOT / "music"
 USED_FILE = REELS / "used_articles.json"
 
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-flash-latest"]
+MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-2.5-flash",
+]
+VISION_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+]
 
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
@@ -641,7 +651,7 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
-        for model in ["gemini-flash-lite-latest", "gemini-2.5-flash"]:
+        for model in VISION_MODELS:
             try:
                 r = SESSION.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -1232,7 +1242,6 @@ def render_grid_image(slots, palette, articles, out_jpg, tmp_dir, used_urls, ver
             py = y0 + 82 + (max_h - nh) // 2
             canvas.paste(resized, (px, py))
 
-        # Top brand label
         brand_txt = clean_text(slot.get("brand") or f"WATCH {idx + 1}").upper()
         bbox_b = draw.textbbox((0, 0), brand_txt, font=font_brand)
         bw = bbox_b[2] - bbox_b[0]
@@ -1243,7 +1252,6 @@ def render_grid_image(slots, palette, articles, out_jpg, tmp_dir, used_urls, ver
             font=font_brand,
         )
 
-        # Optional short model subtitle under brand
         model_txt = clean_text(slot.get("model") or "")
         if model_txt:
             bbox_m = draw.textbbox((0, 0), model_txt, font=font_model)
@@ -1256,7 +1264,6 @@ def render_grid_image(slots, palette, articles, out_jpg, tmp_dir, used_urls, ver
                     font=font_model,
                 )
 
-        # Bottom slot number (1..6)
         num_txt = str(idx + 1)
         bbox_n = draw.textbbox((0, 0), num_txt, font=font_num)
         nw_txt = bbox_n[2] - bbox_n[0]
@@ -1267,7 +1274,6 @@ def render_grid_image(slots, palette, articles, out_jpg, tmp_dir, used_urls, ver
             font=font_num,
         )
 
-        # Crisp grid divider lines
         if c_idx > 0:
             draw.line([(x0, y0), (x0, y1)], fill=(255, 255, 255), width=2)
         if r_idx > 0:
@@ -1467,7 +1473,6 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
 
 def build_single_grid(candidates, scraped_pool, picked_urls, batch_idx, total_posts):
-    # Ensure we have a rich pool of scraped articles with watch photos
     while len(scraped_pool) < min(12, len(candidates)):
         chosen = choose_article(candidates, picked_urls, topic_query=TOPIC_QUERY)
         if chosen.get("url") in picked_urls:
