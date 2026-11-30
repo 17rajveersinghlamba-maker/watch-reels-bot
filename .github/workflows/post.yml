@@ -2,6 +2,19 @@ name: THE CHRONO ARCHIVE
 
 on:
   workflow_dispatch:
+    inputs:
+      reel_count:
+        description: "Number of Reels to generate (1 to 10)"
+        required: false
+        default: "1"
+      topic:
+        description: "Optional topic keyword or Hodinkee article URL to focus on"
+        required: false
+        default: ""
+      tts_voice:
+        description: "Voice (e.g. en-US-AndrewNeural, en-US-BrianNeural, en-US-GuyNeural)"
+        required: false
+        default: "en-US-AndrewNeural"
   schedule:
     - cron: "0 12,18 * * *"
 
@@ -16,7 +29,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 55
 
     steps:
       - name: Checkout repository
@@ -55,9 +68,12 @@ jobs:
       - name: Run bot
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          TTS_VOICE: en-US-AndrewNeural
-          TTS_RATE: "+3%"
-          TTS_PITCH: "-2Hz"
+          REEL_COUNT: ${{ inputs.reel_count || '1' }}
+          TOPIC_QUERY: ${{ inputs.topic || '' }}
+          TTS_VOICE: ${{ inputs.tts_voice || 'en-US-AndrewNeural' }}
+          TTS_RATE: "+2%"
+          TTS_PITCH: "-1Hz"
+          MUSIC_GAIN: "0.26"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
           GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
