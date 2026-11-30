@@ -464,6 +464,7 @@ def save_used(url):
 
 def fetch_candidates():
     candidates, seen = [], set()
+
     feeds = [
         "https://www.hodinkee.com/articles/rss.xml",
         "https://www.hodinkee.com/feed",
@@ -474,6 +475,7 @@ def fetch_candidates():
             response = SESSION.get(feed, timeout=20)
             if not response.ok or "<item" not in response.text:
                 continue
+
             root = ET.fromstring(response.content)
 
             for item in root.findall(".//item"):
@@ -496,8 +498,12 @@ def fetch_candidates():
             log.warning("RSS error: %s", exc)
 
     try:
-        response = SESSION.get("https://www.hodinkee.com/latest", timeout=25)
+        response = SESSION.get(
+            "https://www.hodinkee.com/latest",
+            timeout=25,
+        )
         response.raise_for_status()
+
         parser = ArticleParser(response.url)
         parser.feed(response.text)
 
@@ -522,7 +528,6 @@ def fetch_candidates():
     ]
 
     return candidates[:70]
-
 
 def scrape_article(candidate):
     url = candidate["url"]
