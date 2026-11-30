@@ -27,13 +27,18 @@ REELS = ROOT / "reels"
 HISTORY_FILE = ROOT / "history.json"
 
 API_KEY = os.getenv("GEMINI_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+ENV_MODEL = os.getenv("GEMINI_MODEL", "").strip()
+
 PREFERRED_MODELS = [
-    MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
+    m for m in [
+        ENV_MODEL,
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    if m
 ]
 
 MAX_REELS = int(os.getenv("MAX_STORIES_PER_RUN", "1"))
@@ -46,6 +51,7 @@ WIDTH = 1080
 HEIGHT = 1920
 VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
 MAX_ARTICLE_CHARS = 12000
+GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "5.0"))
 
 NEWS_QUERIES = [
     "watchmaking horology watch industry news",
@@ -75,7 +81,7 @@ RETRY_FAILED_STORIES = True
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "TheChronoArchive/2.3 (automated documentary research; GitHub repository)"
+    "User-Agent": "TheChronoArchive/2.5 (automated documentary research; GitHub repository)"
 })
 
 logging.basicConfig(
@@ -83,6 +89,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
 log = logging.getLogger("chrono")
+
+_RESOLVED_MODELS_CACHE = None
+_LAST_GEMINI_CALL_TS = 0.0
 
 
 # ============================== UTILITIES ================================
@@ -194,7 +203,7 @@ def is_watch_related(item):
     junk = [
         "hot wheels", "tractor", "golf watch party", "smartwatch fitness",
         "apple watch fitness", "watch what happens live", "to watch",
-        "roadside dispute", "shot dead", "crime group", "seized"
+        "roadside dispute", "shot dead", "crime group", "seized", "market size"
     ]
     if any(term in text for term in junk):
         return False
@@ -207,13 +216,11 @@ def is_watch_related(item):
         "audemars", "breguet", "iwc", "zenith", "longines", "tag heuer",
         "breitling", "richard mille", "f.p. journe", "jaeger-lecoultre",
         "hublot", "panerai", "sinn", "nomos", "orient", "citizen",
-        "g-shock", "swatch"
+        "g-shock", "swatch", "boutique"
     ]
     if any(term in text for term in horology_terms):
         return True
 
-    # Bare "watch" requires an explicit watch noun/industry context so verbs like
-    # "stops to watch" don't slip through.
     return bool(re.search(r"\b(luxury|mechanical|automatic|quartz|vintage|swiss)\s+watch\b", text))
 
 
@@ -287,9 +294,30 @@ class ArticleTextParser(HTMLParser):
 def unwrap_news_url(url):
     try:
         response = SESSION.get(url, timeout=25, allow_redirects=True)
-        return response.url
+        final = response.url
+        # Extract embedded destination URL if Google News wraps it in a query param
+        m = re.search(r"[?&](?:url|q|u)=(https?%3A%2F%2F[^&]+)", final)
+        if m:
+            from urllib.parse import unquote
+            return unquote(m.group(1))
+        return final
     except Exception:
         return url
+
+
+def fetch_via_reader(url):
+    if not url or "news.google.com" in url:
+        return ""
+    clean_url = url.replace("https://", "").replace("http://", "")
+    for prefix in ("https://r.jina.ai/https://", "https://r.jina.ai/http://"):
+        try:
+            resp = SESSION.get(prefix + clean_url, timeout=25)
+            if resp.ok and len(resp.text.strip()) > 400:
+                txt = re.sub(r"\s+", " ", resp.text).strip()
+                return txt[:MAX_ARTICLE_CHARS]
+        except Exception:
+            continue
+    return ""
 
 
 def extract_article(item):
@@ -321,7 +349,7 @@ def extract_article(item):
             )
             text = re.sub(r"\s+", " ", text).strip()
 
-            if len(text) > 500:
+            if len(text) > 500 and "news.google.com" not in response.url:
                 return {
                     "article_url": response.url,
                     "article_text": text[:MAX_ARTICLE_CHARS],
@@ -330,6 +358,14 @@ def extract_article(item):
 
         except Exception as exc:
             log.warning("Article extraction failed: %s", exc)
+
+    reader_text = fetch_via_reader(final_url)
+    if reader_text:
+        return {
+            "article_url": final_url,
+            "article_text": reader_text,
+            "article_extracted": True,
+        }
 
     return {
         "article_url": final_url,
@@ -373,7 +409,7 @@ def list_gemini_models():
             methods = m.get("supportedGenerationMethods") or []
             if name and "generateContent" in methods:
                 models.append(name)
-        log.info("Available Gemini models: %s", models[:12])
+        log.info("Available Gemini models: %s", models)
         return models
     except Exception as exc:
         log.warning("ListModels error: %s", exc)
@@ -381,15 +417,30 @@ def list_gemini_models():
 
 
 def resolve_gemini_models():
+    global _RESOLVED_MODELS_CACHE
+    if _RESOLVED_MODELS_CACHE is not None:
+        return list(_RESOLVED_MODELS_CACHE)
+
     discovered = list_gemini_models()
     ordered = []
     for m in PREFERRED_MODELS:
         if m and m not in ordered and (not discovered or m in discovered):
             ordered.append(m)
     for m in discovered:
-        if m not in ordered and ("flash" in m or "pro" in m):
+        if m not in ordered and ("flash" in m or "pro" in m or "gemma" in m):
             ordered.append(m)
-    return ordered or [m for m in PREFERRED_MODELS if m]
+
+    _RESOLVED_MODELS_CACHE = ordered or [m for m in PREFERRED_MODELS if m]
+    return list(_RESOLVED_MODELS_CACHE)
+
+
+def _pace_gemini():
+    global _LAST_GEMINI_CALL_TS
+    now = time.monotonic()
+    elapsed = now - _LAST_GEMINI_CALL_TS
+    if elapsed < GEMINI_MIN_INTERVAL:
+        time.sleep(GEMINI_MIN_INTERVAL - elapsed)
+    _LAST_GEMINI_CALL_TS = time.monotonic()
 
 
 def gemini(prompt, temperature=None, retries=3):
@@ -416,6 +467,7 @@ def gemini(prompt, temperature=None, retries=3):
 
         for attempt in range(retries):
             try:
+                _pace_gemini()
                 response = SESSION.post(
                     endpoint,
                     params={"key": API_KEY},
@@ -424,10 +476,11 @@ def gemini(prompt, temperature=None, retries=3):
                 )
 
                 if response.status_code in (429, 500, 502, 503, 504):
-                    err = RuntimeError(f"Gemini {model_name} temporary {response.status_code}: {response.text[:400]}")
+                    wait_s = min(60, 12 * (attempt + 1))
+                    err = RuntimeError(f"Gemini {model_name} temporary {response.status_code}: {response.text[:300]}")
                     last_err = err
-                    log.warning("%s (retry %d)", err, attempt + 1)
-                    time.sleep(3 * (attempt + 1))
+                    log.warning("%s — sleeping %ds (retry %d/%d)", err, wait_s, attempt + 1, retries)
+                    time.sleep(wait_s)
                     continue
 
                 if response.status_code == 404:
@@ -451,8 +504,9 @@ def gemini(prompt, temperature=None, retries=3):
                 last_err = exc
                 if attempt == retries - 1:
                     break
-                log.warning("Gemini %s attempt %d failed: %s", model_name, attempt + 1, exc)
-                time.sleep(3 * (attempt + 1))
+                wait_s = min(60, 8 * (attempt + 1))
+                log.warning("Gemini %s attempt %d failed: %s — sleeping %ds", model_name, attempt + 1, exc, wait_s)
+                time.sleep(wait_s)
 
     raise RuntimeError(f"Gemini retries exhausted: {last_err}")
 
@@ -463,9 +517,8 @@ You are the head writer, researcher and creative director of THE CHRONO ARCHIVE.
 You create genuinely entertaining, fast-moving watch documentaries for Instagram Reels.
 
 RULES:
-- Use the article evidence provided. Do not invent facts, prices, dates, quotes,
-  historical context, claims, motivations, specifications, or controversies.
-- If the source is thin, write carefully around the verified facts or return skip=true.
+- Use the article evidence provided. Do not invent fake quotes or made-up numbers/prices/dates not supported by the article.
+- Only return skip=true if the story is completely unrelated to watches/horology or completely incoherent. If the article text is short, focus strictly on what is in the headline/summary and broader verified watchmaking context without inventing specifics.
 - Never manufacture a quote.
 - No boring encyclopedia narration.
 - No "In the world of watches..."
@@ -475,7 +528,7 @@ RULES:
 - Humor must not undermine factual accuracy.
 - Avoid repetitive "luxury meets innovation" phrases.
 - Narration must be easy to say out loud.
-- Target 50–65 seconds total narration.
+- Target 50–65 seconds total narration (5 to 7 scenes).
 - Build a strong opening hook in the first sentence.
 - Every scene must move the story forward.
 - Make the final line a clever or genuinely interesting question for viewers.
@@ -518,7 +571,7 @@ OUTPUT JSON ONLY:
  ]
 }
 
-If the article cannot support a meaningful watch story:
+If the article is not about watches/horology at all:
 {"skip":true,"reason":"why"}
 """
 
@@ -750,35 +803,41 @@ def render_shot(image_path, duration, output_path, seed):
     ], timeout=180)
 
 
-def concat_video_files(files, output, reencode=True, keep_audio=False):
+def concat_silent_videos(files, output):
     list_file = output.with_suffix(".concat.txt")
     list_file.write_text(
-        "".join(f"file '{str(p).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in files),
+        "".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in files),
         encoding="utf-8"
     )
+    run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", str(list_file),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-an",
+        str(output),
+    ], timeout=300)
 
-    if reencode:
-        audio_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"] if keep_audio else ["-an"]
-        run([
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", str(list_file),
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "22",
-            "-pix_fmt", "yuv420p",
-            *audio_args,
-            "-movflags", "+faststart",
-            str(output),
-        ], timeout=300)
-    else:
-        run([
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", str(list_file),
-            "-c", "copy",
-            str(output),
-        ], timeout=240)
+
+def concat_audio_files(files, output):
+    list_file = output.with_suffix(".concat.txt")
+    list_file.write_text(
+        "".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n" for p in files),
+        encoding="utf-8"
+    )
+    run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", str(list_file),
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ar", "44100",
+        "-ac", "2",
+        str(output),
+    ], timeout=180)
 
 
 def render_scene(scene, index, story_dir, used_urls, credit_log):
@@ -827,35 +886,28 @@ def render_scene(scene, index, story_dir, used_urls, credit_log):
         shots.append(shot_file)
 
     silent_scene = story_dir / f"scene_{index}_silent.mp4"
-    concat_video_files(shots, silent_scene, reencode=True, keep_audio=False)
+    concat_silent_videos(shots, silent_scene)
 
     caption_file = story_dir / f"scene_{index}.ass"
     write_ass(voice_text, audio_duration, caption_file)
 
-    final_scene = story_dir / f"scene_{index}_final.mp4"
+    captioned_scene = story_dir / f"scene_{index}_captioned.mp4"
     subtitle_filter = f"subtitles={caption_file.as_posix()}"
     run([
         "ffmpeg", "-y",
         "-i", str(silent_scene),
-        "-i", str(audio_file),
         "-vf", subtitle_filter,
-        "-map", "0:v:0",
-        "-map", "1:a:0",
         "-t", f"{audio_duration:.3f}",
+        "-an",
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "22",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-shortest",
-        str(final_scene),
+        str(captioned_scene),
     ], timeout=240)
 
     credit_log.extend(scene_credits)
-    return final_scene, audio_duration
+    return captioned_scene, audio_file, audio_duration
 
 
 # ============================== STORY PROCESSING ==========================
@@ -880,15 +932,17 @@ def process_story(item, history):
 
     used_urls = set()
     credits = []
-    scene_files = []
-    total_duration = 0
+    video_parts = []
+    audio_parts = []
+    total_duration = 0.0
 
     for index, scene in enumerate(scenes, 1):
-        scene_file, scene_duration = render_scene(scene, index, story_dir, used_urls, credits)
-        scene_files.append(scene_file)
+        v_part, a_part, scene_duration = render_scene(scene, index, story_dir, used_urls, credits)
+        video_parts.append(v_part)
+        audio_parts.append(a_part)
         total_duration += scene_duration
 
-    if len(scene_files) < SCENES_MIN:
+    if len(video_parts) < SCENES_MIN:
         raise RuntimeError("Not enough rendered scenes")
 
     title = str(script.get("title", item["title"]))
@@ -901,8 +955,22 @@ def process_story(item, history):
         + ".mp4"
     )
 
+    joined_video = story_dir / "joined_silent.mp4"
+    joined_audio = story_dir / "joined_voice.m4a"
+    concat_silent_videos(video_parts, joined_video)
+    concat_audio_files(audio_parts, joined_audio)
+
     final_video = REELS / output_name
-    concat_video_files(scene_files, final_video, reencode=True, keep_audio=True)
+    run([
+        "ffmpeg", "-y",
+        "-i", str(joined_video),
+        "-i", str(joined_audio),
+        "-c:v", "copy",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        "-shortest",
+        str(final_video),
+    ], timeout=120)
 
     if not final_video.exists() or final_video.stat().st_size < 100000:
         raise RuntimeError("Output MP4 missing or suspiciously small")
@@ -921,7 +989,7 @@ def process_story(item, history):
         "created_utc": now_utc().isoformat(),
         "video_file": final_video.name,
         "duration_seconds": round(final_duration, 2),
-        "scene_count": len(scene_files),
+        "scene_count": len(video_parts),
     }
 
     final_video.with_suffix(".json").write_text(
@@ -948,7 +1016,7 @@ def process_story(item, history):
     log.info("=" * 70)
     log.info("REEL CREATED: %s", final_video)
     log.info("DURATION: %.1f seconds", final_duration)
-    log.info("SCENES: %d | SHOTS: %d", len(scene_files), len(credits))
+    log.info("SCENES: %d | SHOTS: %d", len(video_parts), len(credits))
     log.info("CAPTION: %s", caption)
     log.info("=" * 70)
 
