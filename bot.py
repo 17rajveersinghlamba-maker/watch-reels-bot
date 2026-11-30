@@ -7,8 +7,8 @@ claim/entity overlap before marking stories corroborated, scores freshness +
 narrative potential + novelty, uses an AI Scriptwriter + AI Scene Editor (with
 fact-grounded deterministic fallbacks), tracks cross-run media history +
 licensing/attribution metadata, renders stable 1080x1920 @ 30fps straight-cut
-video with Edge TTS + optional local music, enforces a pre-publish safety gate,
-and publishes via Instagram Graph API with fresh-container retries.
+video with human-paced Edge TTS + optional local music, enforces a pre-publish
+safety gate, and publishes via Instagram Graph API with fresh-container retries.
 
 Free Tier & API Honesty Notes:
 - RSS feeds, Reddit public JSON endpoints, and Wikipedia REST/Action APIs are
@@ -30,7 +30,7 @@ Environment Variables:
 - PIXABAY_API_KEY      : Optional free Pixabay API key for stock video footage
 - TOPIC                : Optional explicit topic override
 - GRAPH_VERSION        : Meta Graph API version (default: "v24.0")
-- VOICE_NAME           : Edge TTS voice (default: "en-US-ChristopherNeural")
+- VOICE_NAME           : Edge TTS voice (default: "en-US-AndrewNeural")
 - DRY_RUN              : "true"/"1"/"yes" to render and validate without publishing to Instagram
 - OUTPUT_PATH          : Output MP4 path (default: "output_reel.mp4")
 - MUSIC_DIR            : Optional directory with royalty-free local music files (default: "assets/music")
@@ -82,7 +82,7 @@ GH_MODELS_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 
 EXPLICIT_TOPIC = os.getenv("TOPIC", "").strip()
 GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v24.0").strip()
-VOICE_NAME = os.getenv("VOICE_NAME", "en-US-ChristopherNeural").strip()
+VOICE_NAME = os.getenv("VOICE_NAME", "en-US-AndrewNeural").strip()
 DRY_RUN = os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
 
 OUTPUT_PATH = Path(os.getenv("OUTPUT_PATH", "output_reel.mp4").strip())
@@ -90,7 +90,7 @@ MUSIC_DIR = Path(os.getenv("MUSIC_DIR", "assets/music").strip())
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "work/archive_history.json").strip())
 
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/7.1; +https://github.com/17rajveersinghlamba-maker/watch-reels-bot)",
+    "User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/7.2; +https://github.com/17rajveersinghlamba-maker/watch-reels-bot)",
     "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8",
 }
 
@@ -189,6 +189,14 @@ BLOCKED_VISUAL_TERMS = {
     "phonograph", "gramophone", "horn", "speaker", "record player", "vinyl",
     "radio", "television", "car", "automobile", "truck", "airplane", "train",
     "portrait", "person standing", "man standing", "woman standing", "selfie",
+    "microphone", "guitar", "piano", "drum",
+}
+
+HOROLOGY_MEDIA_TERMS = {
+    "watch", "watches", "wristwatch", "timepiece", "horology", "chronograph",
+    "movement", "calibre", "caliber", "gear", "gears", "escapement",
+    "balance", "hairspring", "dial", "bezel", "crown", "bracelet", "strap",
+    "watchmaker", "clockwork", "pocket watch",
 }
 
 STOPWORDS = {
@@ -963,17 +971,17 @@ def _llm_badass_script(story: CandidateStory, fallback_beats: list[tuple[str, st
     beats_str = "\n".join(f"- {role}: {txt}" for role, txt in fallback_beats)
     prompt = (
         "You are the lead writer for THE CHRONO ARCHIVE, a sharp, punchy horology Instagram Reel.\n"
-        "Write a 4-scene narration (85-110 spoken words total, ~38-48 seconds) that hooks viewers "
-        "immediately, builds real tension or intrigue, and lands a crisp closing line.\n"
-        "Tone: confident, sharp, slightly witty watch enthusiast—never cheesy, never robotic, never "
-        "using listicle filler or canned AI phrases. Stick strictly to real facts from the story.\n\n"
+        "Write a 4-scene narration (85-108 spoken words total, ~40-50 seconds at natural human pace) "
+        "that hooks viewers immediately, builds real tension or intrigue, and lands a crisp closing line.\n"
+        "Use natural spoken cadence with short clauses and periods/commas so a human voiceover reads it "
+        "smoothly. Never use cheesy hype, listicle filler, or canned AI phrases. Stick strictly to real facts.\n\n"
         f"Story Title: {story.title}\n"
         f"Source: {story.source_name}\n"
         f"Verified Facts:\n{facts_str}\n"
         f"Reference Notes:\n{beats_str}\n\n"
         'Return ONLY valid JSON: {"scenes": [{"role": "hook", "narration": "..."}, ...]}'
     )
-    data = _call_json_llm(prompt, temperature=0.85)
+    data = _call_json_llm(prompt, temperature=0.82)
     if not isinstance(data, dict):
         return None
     sc_list = data.get("scenes")
@@ -987,13 +995,13 @@ def _llm_badass_script(story: CandidateStory, fallback_beats: list[tuple[str, st
             if line:
                 out.append((role, line))
     wc = sum(len(n.split()) for _, n in out)
-    if 75 <= wc <= 125 and len(out) >= 3:
+    if 75 <= wc <= 122 and len(out) >= 3:
         log(f"AI Scriptwriter produced {len(out)} scenes ({wc} words).")
         return out
     return None
 
 
-def _fit_word_budget(lines: list[tuple[str, str]], target_max: int = 112) -> list[tuple[str, str]]:
+def _fit_word_budget(lines: list[tuple[str, str]], target_max: int = 110) -> list[tuple[str, str]]:
     total = sum(len(n.split()) for _, n in lines)
     if total <= target_max:
         return lines
@@ -1054,7 +1062,7 @@ def build_story_script(story: CandidateStory) -> list[StoryScene]:
     ]
 
     chosen_lines = _llm_badass_script(story, fallback_beats) or fallback_beats
-    fitted = _fit_word_budget(chosen_lines, target_max=112)
+    fitted = _fit_word_budget(chosen_lines, target_max=110)
 
     scenes: list[StoryScene] = []
     for idx, (role, narration) in enumerate(fitted[:4]):
@@ -1082,11 +1090,18 @@ def build_caption(story: CandidateStory, scenes: list[StoryScene]) -> str:
 
 
 # ==============================================================================
-# VOICEOVER & TIMING (EDGE TTS + NATURAL PUNCTUATION PACING)
+# VOICEOVER & TIMING (HUMAN-PACED EDGE TTS + NATURAL PUNCTUATION TIMING)
 # ==============================================================================
 
+def _prep_spoken_text(text: str) -> str:
+    # Subtle breathing pauses after semicolons/colons/em-dashes for natural cadence
+    s = re.sub(r"\s*[—–]\s*", ", ", text)
+    s = re.sub(r"\s*;\s*", ". ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 async def _edge_tts_synth(text: str, out_mp3: Path, voice: str) -> None:
-    comm = edge_tts.Communicate(text=text, voice=voice, rate="+2%")
+    comm = edge_tts.Communicate(text=text, voice=voice, rate="+0%", pitch="+0Hz")
     await comm.save(str(out_mp3))
 
 
@@ -1101,11 +1116,11 @@ def _estimate_scene_word_timings(narration: str, duration: float) -> list[tuple[
         syl = max(1, len(re.findall(r"[aeiouyAEIOUY]+", letters)))
         w = float(syl) + 0.25
         if tok.endswith((",", ";", "—", "–")):
-            w += 0.75
+            w += 0.8
         elif tok.endswith((".", "!", "?")):
-            w += 1.05
+            w += 1.15
         elif "..." in tok:
-            w += 1.2
+            w += 1.25
         weights.append(w)
 
     total_w = sum(weights) or float(len(tokens))
@@ -1123,15 +1138,23 @@ def _estimate_scene_word_timings(narration: str, duration: float) -> list[tuple[
 
 def synthesize_voices(scenes: list[StoryScene], audio_dir: Path) -> None:
     audio_dir.mkdir(parents=True, exist_ok=True)
+    voice_chain = [VOICE_NAME, "en-US-GuyNeural", "en-GB-RyanNeural"]
     for sc in scenes:
         check_budget("synthesize_voices")
         mp3_path = audio_dir / f"scene_{sc.scene_num:02d}.mp3"
-        try:
-            asyncio.run(_edge_tts_synth(sc.narration, mp3_path, VOICE_NAME))
-        except Exception as exc:
-            log(f"Edge TTS fallback voice on scene {sc.scene_num} ({exc})...")
-            time.sleep(1.0)
-            asyncio.run(_edge_tts_synth(sc.narration, mp3_path, "en-US-GuyNeural"))
+        spoken = _prep_spoken_text(sc.narration)
+        last_exc: Exception | None = None
+        for v_name in voice_chain:
+            try:
+                asyncio.run(_edge_tts_synth(spoken, mp3_path, v_name))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                log(f"Edge TTS voice '{v_name}' hiccup on scene {sc.scene_num}: {exc}")
+                time.sleep(0.8)
+        if last_exc is not None:
+            raise last_exc
 
         sc.audio_path = mp3_path
         sc.duration = get_media_duration(mp3_path)
@@ -1139,7 +1162,7 @@ def synthesize_voices(scenes: list[StoryScene], audio_dir: Path) -> None:
 
 
 # ==============================================================================
-# STEP 5: AI SCENE EDITOR + HOROLOGY VISUAL QUERIES & MEDIA TRACKING
+# STEP 5: AI SCENE EDITOR + STRICT HOROLOGY IMAGE/VIDEO RELEVANCE
 # ==============================================================================
 
 def _llm_scene_editor(scenes: list[StoryScene]) -> dict[int, list[str]] | None:
@@ -1149,14 +1172,15 @@ def _llm_scene_editor(scenes: list[StoryScene]) -> dict[int, list[str]] | None:
     ]
     prompt = (
         "You are a video editor picking stock footage/photo queries for a horology Reel.\n"
-        "For EACH scene below, provide 3 short search queries (2-5 words each) that match "
-        "what that scene is actually talking about. Keep queries focused on watches, movements, "
-        "dials, watchmakers, chronographs, GMTs, divers, or timekeeping—never phonographs, "
-        "gramophones, cars, or random unrelated objects.\n\n"
+        "For EACH scene below, provide 3 short search queries (2-4 words each) that depict "
+        "concrete horology visuals matching what that scene says—such as mechanical watch gears, "
+        "escapement balance wheel, watchmaker workbench with loupe, wristwatch dial, bezel, "
+        "chronograph pushers, or luxury steel watch close-up.\n"
+        "NEVER use phonographs, gramophones, horns, cars, portraits, or vague abstract words.\n\n"
         f"Scenes:\n{json.dumps(scene_payload)}\n\n"
         'Return ONLY valid JSON: {"edits": [{"scene_num": 1, "queries": ["...", "...", "..."]}]}'
     )
-    data = _call_json_llm(prompt, temperature=0.5)
+    data = _call_json_llm(prompt, temperature=0.45)
     if not isinstance(data, dict):
         return None
     edits = data.get("edits")
@@ -1177,8 +1201,12 @@ def _llm_scene_editor(scenes: list[StoryScene]) -> dict[int, list[str]] | None:
         cleaned_qs: list[str] = []
         for q in raw_qs:
             qs = re.sub(r"\s+", " ", str(q or "")).strip()
-            if qs and not any(bad in qs.lower() for bad in BLOCKED_VISUAL_TERMS):
-                cleaned_qs.append(qs[:60])
+            low_q = qs.lower()
+            if not qs or any(bad in low_q for bad in BLOCKED_VISUAL_TERMS):
+                continue
+            if not any(h in low_q for h in HOROLOGY_MEDIA_TERMS):
+                qs = f"watch {qs}"
+            cleaned_qs.append(qs[:55])
         if cleaned_qs:
             result[snum] = cleaned_qs[:4]
     return result or None
@@ -1240,6 +1268,16 @@ def assign_scene_visual_queries(scenes: list[StoryScene]) -> None:
         log(f"Scene {sc.scene_num} ({sc.role}) queries: {sc.visual_queries}")
 
 
+def _media_matches_watch_context(meta_blob: str, query: str) -> bool:
+    low_meta = meta_blob.lower()
+    if any(bad in low_meta for bad in BLOCKED_VISUAL_TERMS):
+        return False
+    if any(h in low_meta for h in HOROLOGY_MEDIA_TERMS):
+        return True
+    q_words = [w for w in re.findall(r"[a-z0-9]{4,}", query.lower()) if w not in STOPWORDS]
+    return any(w in low_meta for w in q_words)
+
+
 def _search_pexels(query: str, blocked_ids: set[str], out_dir: Path, scene_num: int) -> MediaAsset | None:
     if not PEXELS_API_KEY:
         return None
@@ -1254,6 +1292,10 @@ def _search_pexels(query: str, blocked_ids: set[str], out_dir: Path, scene_num: 
         for vid in resp.json().get("videos", []):
             vid_id = f"pexels:{vid.get('id')}"
             if vid_id in blocked_ids:
+                continue
+            page_url = (vid.get("url") or "https://www.pexels.com").strip()
+            slug_blob = page_url.replace("-", " ").replace("/", " ")
+            if not _media_matches_watch_context(slug_blob, query):
                 continue
             dur = float(vid.get("duration") or 0)
             if dur < 3.0 or dur > 45.0:
@@ -1277,7 +1319,6 @@ def _search_pexels(query: str, blocked_ids: set[str], out_dir: Path, scene_num: 
                 vw = int(v_st[0].get("width") or 1080)
                 vh = int(v_st[0].get("height") or 1920)
                 user_name = ((vid.get("user") or {}).get("name") or "Pexels contributor").strip()
-                page_url = (vid.get("url") or "https://www.pexels.com").strip()
                 return MediaAsset(
                     kind="video",
                     path=path,
@@ -1308,6 +1349,9 @@ def _search_pixabay(query: str, blocked_ids: set[str], out_dir: Path, scene_num:
         for hit in resp.json().get("hits", []):
             pid = f"pixabay:{hit.get('id')}"
             if pid in blocked_ids:
+                continue
+            tags_blob = f"{hit.get('tags') or ''} {hit.get('pageURL') or ''}"
+            if not _media_matches_watch_context(tags_blob, query):
                 continue
             vids = hit.get("videos", {})
             chosen = vids.get("medium") or vids.get("large") or {}
@@ -1354,7 +1398,7 @@ def _search_wikimedia_still(query: str, blocked_ids: set[str], out_dir: Path, sc
                 "generator": "search",
                 "gsrsearch": f"filetype:bitmap {query}",
                 "gsrnamespace": 6,
-                "gsrlimit": 5,
+                "gsrlimit": 6,
                 "prop": "imageinfo",
                 "iiprop": "url|size|mime|extmetadata",
                 "format": "json",
@@ -1381,7 +1425,8 @@ def _search_wikimedia_still(query: str, blocked_ids: set[str], out_dir: Path, sc
             extmeta = info.get("extmetadata") or {}
             title_lower = _clean_html(pdata.get("title") or "").lower()
             desc_lower = _clean_html(((extmeta.get("ImageDescription") or {}).get("value")) or "").lower()
-            if any(bad in f"{title_lower} {desc_lower}" for bad in BLOCKED_VISUAL_TERMS):
+            meta_blob = f"{title_lower} {desc_lower}"
+            if not _media_matches_watch_context(meta_blob, query):
                 continue
 
             artist_raw = _clean_html(((extmeta.get("Artist") or {}).get("value")) or "Wikimedia contributor")
