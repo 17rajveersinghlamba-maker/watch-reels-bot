@@ -17,7 +17,7 @@ import urllib.parse
 import wave
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 IG_TOKEN = os.environ.get("IG_TOKEN", "").strip()
@@ -26,6 +26,9 @@ VOICE_NAME = os.environ.get("VOICE_NAME", "en-GB-RyanNeural").strip()
 VOICE_RATE = os.environ.get("VOICE_RATE", "-4%").strip()
 EPISODE_PICK = os.environ.get("EPISODE_PICK", "").strip()
 VOICE_FILE = os.environ.get("VOICE_FILE", "").strip()
+TOPIC = os.environ.get("TOPIC", "").strip()
+GH_TOKEN = os.environ.get("GH_MODELS_TOKEN", "").strip()
+MODEL = os.environ.get("MODEL", "openai/gpt-4o-mini").strip()
 DRY_RUN = os.environ.get("DRY_RUN", "").strip() == "1"  # render only, no posting
 
 BRAND_NAME = "THE CHRONO ARCHIVE"
@@ -145,20 +148,19 @@ def require_secrets():
         raise RuntimeError("Missing GitHub Actions secrets: " + ", ".join(missing))
 
 
-def read_episode_counter():
-    if os.path.isfile(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return int(json.load(f).get("episode", 0)) + 1
-        except Exception:
-            pass
-    return 1
+def read_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return {"episode": int(d.get("episode", 0)), "seen": list(d.get("seen", []))}
+    except Exception:
+        return {"episode": 0, "seen": []}
 
 
-def save_episode_counter(ep):
+def save_state(ep, seen):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"episode": ep}, f)
+            json.dump({"episode": ep, "seen": seen[-40:]}, f)
     except Exception:
         pass
 
@@ -182,6 +184,241 @@ def get_duration(path):
 def ease(x):
     x = min(1.0, max(0.0, x))
     return x * x * (3 - 2 * x)
+
+
+# ------------------------------------------------- topics, script, photos --
+import html as _html
+import io
+import xml.etree.ElementTree as ET
+
+UA = {"User-Agent": "ChronoArchiveBot/9.0 (watch explainer reels)"}
+RSS_FEEDS = [
+    "https://www.hodinkee.com/articles/rss.xml",
+    "https://wornandwound.com/feed/",
+    "https://www.fratellowatches.com/feed/",
+    "https://www.watchtime.com/feed/",
+]
+SKIP_WORDS = ("what's selling", "loupe", "talking watches", "podcast", "roundup", "deals",
+              "gift guide", "giveaway", "sponsored", "newsletter")
+VISUAL_DEFAULTS = {
+    "gears": {"v": "gears"}, "balance": {"v": "balance"},
+    "dial": {"v": "dial", "t0": 600, "t1": 610, "sec": "sweep"},
+    "bezel": {"v": "bezel", "mode": "ccw"}, "jewel": {"v": "jewel"},
+    "spring": {"v": "spring", "dir": "wind"},
+}
+SYSTEM_PROMPT = """You write 30-second Instagram Reel explainers for a watch channel called The Chrono Archive.
+Audience: curious normal people, not collectors. Plain words, short sentences, zero snobbery.
+Return ONLY JSON: {"skip": false, "title": "...", "tag": "WATCH SCENE" or "NORMIE DECODER", "beats": [{"say": "...", "visual": "...", "image_query": "...", "label": "..."}], "caption": "..."}
+Rules:
+- 5 or 6 beats. Each "say" is 9-20 words and is spoken aloud.
+- Beat 1 is a scroll-stopping hook: a surprising fact, a counterintuitive claim, or a sharp question. Never use 'nobody expected', 'got everyone talking', 'game changer', or 'you won't believe'.
+- Then explain what it is and why it matters or how it works in plain English, and end on a clean payoff line.
+- Use ONLY facts found in the SOURCE text or well-established general knowledge. Never invent specs, prices, dates or quotes. If unsure, speak generally.
+- If the topic is not about watches, watchmaking or horology, return {"skip": true}.
+- "visual" is one of: photo, gears, balance, dial, bezel, jewel, spring. Use "photo" (max 3 beats) when naming a specific watch, brand or person, and put a short specific search phrase in image_query (e.g. "Rolex Submariner"). Otherwise pick the animation that best fits the mechanism discussed. Do not use the same animation more than twice in a row.
+- "label" is 1-4 uppercase words shown on screen, or empty.
+- "caption" is one friendly sentence, no hashtags."""
+
+
+def clean_text(raw):
+    t = _html.unescape(raw or "")
+    t = re.sub(r"<[^>]+>", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def fetch_headlines():
+    import requests
+    items = []
+    for url in RSS_FEEDS:
+        try:
+            r = requests.get(url, headers=UA, timeout=10)
+            if r.status_code != 200:
+                continue
+            root = ET.fromstring(r.text)
+            for it in root.findall(".//item")[:10]:
+                t = clean_text(it.findtext("title"))
+                d = clean_text(it.findtext("description"))
+                if len(t) >= 14 and not any(b in t.lower() for b in SKIP_WORDS):
+                    items.append({"title": t, "desc": d[:600]})
+        except Exception:
+            continue
+    random.shuffle(items)
+    return items
+
+
+def wiki_context(q):
+    import requests
+    api = "https://en.wikipedia.org/w/api.php"
+    try:
+        r = requests.get(api, params={"action": "query", "list": "search", "srsearch": q,
+                                      "srlimit": 1, "format": "json"}, headers=UA, timeout=10).json()
+        hits = r["query"]["search"]
+        if not hits:
+            return ""
+        title = hits[0]["title"]
+        r2 = requests.get(api, params={"action": "query", "prop": "extracts", "exintro": 1, "explaintext": 1,
+                                       "titles": title, "format": "json"}, headers=UA, timeout=10).json()
+        page = next(iter(r2["query"]["pages"].values()))
+        return f"{title}: {page.get('extract', '')[:1500]}"
+    except Exception:
+        return ""
+
+
+def llm_script(topic, source):
+    import requests
+    if not GH_TOKEN:
+        print("      -> no GH_MODELS_TOKEN, skipping AI script", flush=True)
+        return None
+    body = {"model": MODEL, "temperature": 0.8, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                         {"role": "user", "content": f"TOPIC: {topic}\nSOURCE: {source[:2500]}"}]}
+    hdr = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json",
+           "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"}
+    for _ in range(2):
+        try:
+            r = requests.post("https://models.github.ai/inference/chat/completions", headers=hdr, json=body, timeout=60)
+            if r.status_code != 200:
+                print(f"      -> models API {r.status_code}: {r.text[:200]}", flush=True)
+                time.sleep(4)
+                continue
+            return json.loads(r.json()["choices"][0]["message"]["content"])
+        except Exception as exc:
+            print(f"      -> models API error: {exc}", flush=True)
+            time.sleep(3)
+    return None
+
+
+def script_for(topic, source):
+    data = llm_script(topic, source)
+    if not data or data.get("skip"):
+        return None
+    raw = data.get("beats") or []
+    if not 4 <= len(raw) <= 7:
+        return None
+    rot = ["gears", "balance", "dial", "spring", "jewel", "bezel"]
+    beats, photos = [], 0
+    for i, b in enumerate(raw):
+        say = re.sub(r"\s+", " ", str(b.get("say", ""))).strip()
+        if not 20 <= len(say) <= 220:
+            return None
+        vis = str(b.get("visual", "")).strip().lower()
+        label = str(b.get("label", ""))[:30].upper()
+        fb = rot[i % len(rot)]
+        q = str(b.get("image_query", "")).strip()
+        if vis == "photo" and q and photos < 3:
+            cfg = {"v": "photo", "q": q[:80], "fallback": fb, "label": label}
+            photos += 1
+        else:
+            cfg = dict(VISUAL_DEFAULTS[vis if vis in VISUAL_DEFAULTS else fb])
+            cfg["label"] = label
+        beats.append((say, cfg))
+    return {"tag": str(data.get("tag") or "WATCH SCENE").upper()[:20],
+            "title": str(data.get("title") or topic)[:70], "beats": beats,
+            "caption": str(data.get("caption", ""))[:220]}
+
+
+def commons_image(query):
+    """Freely licensed photo (CC BY / CC BY-SA / CC0 / public domain) from Wikimedia Commons."""
+    import requests
+    try:
+        r = requests.get("https://commons.wikimedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "gsrnamespace": 6, "gsrlimit": 12,
+            "gsrsearch": f"{query} filetype:bitmap", "prop": "imageinfo",
+            "iiprop": "url|extmetadata|size|mime", "iiurlwidth": 1400, "format": "json"},
+            headers=UA, timeout=15).json()
+        pages = sorted(r.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
+        for pg in pages:
+            ii = (pg.get("imageinfo") or [{}])[0]
+            if ii.get("mime") not in ("image/jpeg", "image/png"):
+                continue
+            if ii.get("width", 0) < 900 or ii.get("height", 0) < 700:
+                continue
+            md = ii.get("extmetadata", {})
+            lic = clean_text(md.get("LicenseShortName", {}).get("value", ""))
+            ll = lic.lower()
+            if not (ll.startswith("cc by") or ll.startswith("cc0") or "public domain" in ll):
+                continue
+            if "logo" in pg.get("title", "").lower():
+                continue
+            ir = requests.get(ii.get("thumburl") or ii["url"], headers=UA, timeout=20)
+            if ir.status_code != 200:
+                continue
+            im = Image.open(io.BytesIO(ir.content)).convert("RGB")
+            artist = clean_text(md.get("Artist", {}).get("value", "")) or "Unknown"
+            return im, f"{artist[:50]} / {lic} / Wikimedia Commons"
+    except Exception as exc:
+        print(f"      -> image lookup failed for '{query}': {exc}", flush=True)
+    return None
+
+
+def attach_photos(ep):
+    credits = []
+    for i, (say, cfg) in enumerate(ep["beats"]):
+        if cfg.get("v") != "photo":
+            continue
+        got = commons_image(cfg["q"])
+        if got:
+            cfg["_img"] = got[0]
+            credits.append(got[1])
+        else:
+            new = dict(VISUAL_DEFAULTS[cfg.get("fallback", "dial")])
+            new["label"] = cfg.get("label", "")
+            ep["beats"][i] = (say, new)
+    ep["credits"] = credits
+    print(f"      -> photos found: {len(credits)}", flush=True)
+
+
+_PM = {}
+
+
+def photo_layer(cfg, lt, p):
+    if not _PM:
+        big = Image.new("L", (GW * 3, GW * 3), 0)
+        ImageDraw.Draw(big).rounded_rectangle([0, 0, GW * 3 - 1, GW * 3 - 1], radius=120, fill=255)
+        _PM["m"] = big.resize((GW, GW), Image.Resampling.LANCZOS)
+        _PM["r"] = Image.linear_gradient("L").resize((GW, GW)).point(lambda v: max(0, int((v - 170) * 1.6)))
+    if "_big" not in cfg:
+        B = int(GW * 1.35)
+        cfg["_big"] = ImageOps.fit(cfg["_img"], (B, B), method=Image.Resampling.LANCZOS)
+    big = cfg["_big"]
+    B = big.width
+    cw = int(B / ((1.0 + 0.2 * p) * 1.06))
+    ox = int((B - cw) * (0.5 + 0.4 * (p - 0.5)))
+    oy = int((B - cw) * 0.45)
+    img = big.crop((ox, oy, ox + cw, oy + cw)).resize((GW, GW), Image.Resampling.BILINEAR)
+    img = Image.blend(img, Image.new("RGB", (GW, GW), (64, 38, 14)), 0.13)
+    img = Image.composite(Image.new("RGB", (GW, GW), (10, 6, 3)), img, _PM["r"])
+    out = img.convert("RGBA")
+    out.putalpha(_PM["m"])
+    d = ImageDraw.Draw(out)
+    d.rounded_rectangle([1, 1, GW - 2, GW - 2], radius=40, outline=GOLD, width=3)
+    if cfg.get("label"):
+        d.text((GW / 2, GW - 60), cfg["label"], font=font(34), fill=GOLD_L, anchor="mm")
+    return out
+
+
+def build_episode(ep_num, state):
+    """Returns (episode, headline_used_or_None)."""
+    if EPISODE_PICK.isdigit():
+        return pick_episode(ep_num), None
+    if TOPIC:
+        ep = script_for(TOPIC, wiki_context(TOPIC) or TOPIC)
+        if ep:
+            return ep, None
+        print("      -> topic script failed, using a library episode", flush=True)
+    else:
+        tries = 0
+        for item in fetch_headlines():
+            if item["title"] in state["seen"]:
+                continue
+            tries += 1
+            if tries > 4:
+                break
+            ep = script_for(item["title"], f"{item['title']}. {item['desc']}")
+            if ep:
+                return ep, item["title"]
+        print("      -> no usable headline, using a library episode", flush=True)
+    return pick_episode(ep_num), None
 
 
 # ----------------------------------------------------------------- voice --
@@ -660,6 +897,8 @@ VISUALS = {"balance": vis_balance, "gears": vis_gears, "dial": vis_dial,
 def render_visual(cfg, lt, dur):
     layer = Image.new("RGBA", (GW * SS, GW * SS), (0, 0, 0, 0))
     p = min(1.0, max(0.0, lt / max(dur, 0.1)))
+    if cfg["v"] == "photo":
+        return photo_layer(cfg, lt, p)
     fn = VISUALS[cfg["v"]]
     if cfg["v"] in ("gears", "balance"):
         fn(ImageDraw.Draw(layer), lt, p, cfg)
@@ -868,9 +1107,11 @@ def publish_reel_direct(video_path, caption):
 
 def main():
     require_secrets()
-    ep_num = read_episode_counter()
-    episode = pick_episode(ep_num)
+    state = read_state()
+    ep_num = state["episode"] + 1
+    episode, seen_title = build_episode(ep_num, state)
     print(f"[1/5] Episode {ep_num}: {episode['title']}", flush=True)
+    attach_photos(episode)
 
     if VOICE_FILE and os.path.isfile(VOICE_FILE):
         vo = use_voice_file(episode)
@@ -879,14 +1120,15 @@ def main():
     render_reel(episode, ep_num, vo, "reel.mp4")
 
     hook = episode["beats"][0][0]
-    caption = (f"{hook}\n\nEpisode {ep_num}: {episode['title']}. "
-               f"One watch explainer at a time, no jargon.\n\n"
-               f"{BRAND_NAME} ({HANDLE})\n{HASHTAGS}")
+    extra = episode.get("caption") or f"Episode {ep_num}: {episode['title']}. One watch explainer at a time, no jargon."
+    cred = episode.get("credits") or []
+    credit_line = ("Photos: " + "; ".join(cred) + "\n\n") if cred else ""
+    caption = f"{hook}\n\n{extra}\n\n{credit_line}{BRAND_NAME} ({HANDLE})\n{HASHTAGS}"
     if DRY_RUN:
         print("DRY RUN: skipping upload.\n" + caption, flush=True)
         return
     publish_reel_direct("reel.mp4", caption)
-    save_episode_counter(ep_num)
+    save_state(ep_num, state["seen"] + ([seen_title] if seen_title else []))
 
 
 if __name__ == "__main__":
