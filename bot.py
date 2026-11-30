@@ -2,8 +2,8 @@
 """THE CHRONO ARCHIVE — Watch-story Reel + Grid generator.
 
 REEL: Hodinkee article -> grounded 5-scene script -> AI vision image check
-      -> neural TTS + subtle music bed -> editorial card render + crossfades
-      -> GitHub Release asset -> Instagram Reels publish.
+      -> neural TTS + subtle music bed -> full-bleed editorial render + crossfades
+      -> loudness-normalised mix -> GitHub Release asset -> Instagram Reels publish.
 GRID: 3x2 numbered watch grid (1080x1350) -> Wikimedia Commons photos
       -> Gemini vision check -> JPG + JSON -> optional Instagram IMAGE publish.
 """
@@ -65,6 +65,7 @@ REPO = os.getenv("REPO", "").strip()
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 XFADE_SEC = 0.25
 MIN_ARTICLE_CHARS = 250
+LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
@@ -132,6 +133,18 @@ def prep_spoken_text(text):
     t = t.replace(" — ", ", ")
     t = re.sub(r"\s+([,.!?])", r"\1", t)
     return t.strip()
+
+
+def limit_scene(text, max_words=26):
+    """Keep each scene short so the whole Reel lands around 30-40 seconds."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    cut = " ".join(words[:max_words])
+    m = re.match(r"^(.*[.!?])\s", cut + " ")
+    if m and len(m.group(1).split()) >= 8:
+        return m.group(1)
+    return cut.rstrip(",;:-") + "."
 
 
 class ArticleParser(HTMLParser):
@@ -431,7 +444,7 @@ def fallback_script(article, topic_query=""):
     for idx in range(5):
         line = sentences[idx] if idx < len(sentences) else excerpt[:180]
         scenes.append({
-            "voice": prep_spoken_text(line),
+            "voice": limit_scene(prep_spoken_text(line)),
             "view": "detail" if idx % 2 else "front",
             "photo_hint": title,
         })
@@ -460,13 +473,14 @@ def generate_script(article, topic_query="", batch_idx=0):
 Stick closely to what the article actually says: names, references, numbers, auction/release details, and specific observations, rephrased into direct, conversational speech.
 {focus_instruction}
 GUIDELINES:
-- Scene 1 is a hook: one surprising, specific fact from the article, said like you're telling a friend. No greeting, no "did you know".
+- Scene 1 is a hook of 14 words or fewer: one surprising, specific fact from the article, said like you're telling a friend. No greeting, no "did you know", never start with the brand name alone.
+- Every scene is 14-24 words. Whole script 80-105 words. Shorter is better.
 - Use contractions and short sentences. Vary rhythm. Say numbers the way people speak them.
 - Scene 5 lands on a real opinion or one concrete detail worth remembering, not a summary.
 - Stay faithful to the article; never invent facts or specs.
 - Ban: "timeless", "game changer", "testament to", "in the world of watches", "iconic", "elevate", "journey".
-- ~95-125 words total across 5 scenes.
 - view must be one of: front, back, detail, wrist, people, workshop.
+- photo_hint: 3-6 words naming the exact watch part or moment the picture should show.
 - Caption: one punchy line + Hodinkee nod + 3-4 hashtags.
 - Return ONLY valid JSON:
 {{"title":"...", "caption":"...", "scenes":[{{"voice":"...", "view":"front", "photo_hint":"..."}}]}}
@@ -509,7 +523,7 @@ ARTICLE TEXT:
                 if len(scenes) != 5:
                     raise ValueError("Gemini did not return exactly five scenes.")
                 for scene in scenes:
-                    scene["voice"] = prep_spoken_text(scene.get("voice"))
+                    scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice")))
                     scene["photo_hint"] = clean_text(scene.get("photo_hint"))
                     view = str(scene.get("view", "detail")).lower()
                     scene["view"] = view if view in {
@@ -666,7 +680,11 @@ def make_backdrop(path, seed=0):
     image.save(path, "JPEG", quality=94)
 
 
-def compose_photo(source, output):
+VARIANT_ANCHORS = [(0.5, 0.5), (0.30, 0.35), (0.70, 0.65), (0.5, 0.28), (0.5, 0.72)]
+
+
+def compose_photo(source, output, variant=0):
+    """Full-bleed editorial frame. variant>0 re-crops the same photo into a new 'shot'."""
     source = ImageOps.exif_transpose(source).convert("RGB")
     if is_mostly_white_cutout(source):
         mx = int(source.width * 0.08)
@@ -674,53 +692,77 @@ def compose_photo(source, output):
         if source.width - 2 * mx > 240 and source.height - 2 * my > 240:
             source = source.crop((mx, my, source.width - mx, source.height - my))
 
-    background = ImageOps.fit(source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
-    background = background.filter(ImageFilter.GaussianBlur(38))
-    background = Image.blend(
-        background,
-        Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)),
-        0.76,
-    )
+    if variant:
+        ax, ay = VARIANT_ANCHORS[variant % len(VARIANT_ANCHORS)]
+        cw, ch = int(source.width * 0.62), int(source.height * 0.62)
+        if cw >= 480 and ch >= 340:
+            x0 = int((source.width - cw) * ax)
+            y0 = int((source.height - ch) * ay)
+            source = source.crop((x0, y0, x0 + cw, y0 + ch))
 
     aspect = source.width / max(1, source.height)
-    if aspect >= 1.25:
-        max_w, max_h = 1012, 1140
-    elif aspect <= 0.8:
-        max_w, max_h = 960, 1280
+
+    if aspect <= 0.8:
+        # Portrait photo: fill the whole screen, no frame, no dead space.
+        canvas = ImageOps.fit(
+            source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.4)
+        )
     else:
-        max_w, max_h = 990, 1220
+        bg = ImageOps.fit(source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
+        bg = bg.filter(ImageFilter.GaussianBlur(40))
+        bg = Image.blend(bg, Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)), 0.70)
+        fh = int(round(min(1500, max(1000, WIDTH / aspect))))
+        fg = ImageOps.fit(source, (WIDTH, fh), method=Image.Resampling.LANCZOS)
+        mask = Image.new("L", (WIDTH, fh), 255)
+        md = ImageDraw.Draw(mask)
+        fade = 70
+        for i in range(fade):
+            a = int(255 * i / fade)
+            md.line([(0, i), (WIDTH, i)], fill=a)
+            md.line([(0, fh - 1 - i), (WIDTH, fh - 1 - i)], fill=a)
+        canvas = bg
+        y = max(120, min((HEIGHT - fh) // 2 - 120, HEIGHT - fh - 420))
+        canvas.paste(fg, (0, y), mask)
 
-    scale = min(max_w / source.width, max_h / source.height, 1.32)
-    fg = source.resize(
-        (max(1, int(round(source.width * scale))), max(1, int(round(source.height * scale)))),
-        Image.Resampling.LANCZOS,
-    )
-    pad = 12
-    card = Image.new("RGB", (fg.width + pad * 2, fg.height + pad * 2), (29, 32, 39))
-    card.paste(fg, (pad, pad))
-    x = (WIDTH - card.width) // 2
-    y = max(140, min((HEIGHT - card.height) // 2 - 75, 1340 - card.height))
-    draw = ImageDraw.Draw(background)
-    draw.rectangle(
-        (x - 2, y - 2, x + card.width + 1, y + card.height + 1),
-        outline=(108, 112, 122),
-        width=2,
-    )
-    background.paste(card, (x, y))
-    background.save(output, "JPEG", quality=95)
+    # Bottom shade so captions are always readable.
+    gh = 820
+    grad = Image.new("L", (WIDTH, gh))
+    gd = ImageDraw.Draw(grad)
+    for yy in range(gh):
+        gd.line([(0, yy), (WIDTH, yy)], fill=int(205 * (yy / gh) ** 1.6))
+    canvas.paste(Image.new("RGB", (WIDTH, gh), (6, 8, 12)), (0, HEIGHT - gh), grad)
+
+    # Soft top shade for the brand mark.
+    th = 340
+    tgrad = Image.new("L", (WIDTH, th))
+    td = ImageDraw.Draw(tgrad)
+    for yy in range(th):
+        td.line([(0, yy), (WIDTH, yy)], fill=int(150 * (1 - yy / th) ** 1.5))
+    canvas.paste(Image.new("RGB", (WIDTH, th), (6, 8, 12)), (0, 0), tgrad)
+
+    canvas.save(output, "JPEG", quality=95)
 
 
-def download_scene_image(images, hint, title, view, voice_text, output, used_urls, verified_cache, seed):
-    """Pick a vision-verified article image; prefer unused + matching hint, with subject fallback."""
+def _open_bytes(raw):
+    with Image.open(io.BytesIO(raw)) as image:
+        image.load()
+        return image.copy()
+
+
+def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
+                         verified_cache, seed, use_counts=None):
+    """Pick a vision-verified article image; prefer unused + matching hint.
+    Reused photos get a different crop so each scene feels like a new shot."""
+    if use_counts is None:
+        use_counts = {}
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
-    subject_verified_unused = None
-    subject_verified_any = None
+    pool = []  # verified subject photos: (url, raw_bytes)
 
-    for item in ranked[:7]:
+    for item in ranked[:10]:
         url = item.get("url", "")
         if not url or not is_photo_url(url):
             continue
@@ -730,52 +772,42 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             response = SESSION.get(url, timeout=25)
             if not response.ok or len(response.content) < 12000:
                 continue
-            temp = output.with_suffix(".download")
-            temp.write_bytes(response.content)
-            try:
-                with Image.open(temp) as image:
-                    if not is_usable_photo(image):
-                        continue
-                    compose_photo(image, output)
-                    composed_bytes = output.read_bytes()
+            raw = response.content
+            src = _open_bytes(raw)
+            if not is_usable_photo(src):
+                continue
 
-                    if url not in used_urls and verify_image_with_gemini(
-                        output, title, voice_text, hint, strict_hint=True
-                    ):
-                        verified_cache[url] = True
-                        used_urls.add(url)
-                        log.info("Selected scene image (exact match): %s", url)
-                        return
+            compose_photo(src, output, variant=use_counts.get(url, 0))
 
-                    is_subj = (
-                        verified_cache[url]
-                        if url in verified_cache
-                        else verify_image_with_gemini(
-                            output, title, voice_text, hint, strict_hint=False
-                        )
-                    )
-                    verified_cache[url] = is_subj
-                    if is_subj:
-                        if url not in used_urls and subject_verified_unused is None:
-                            subject_verified_unused = (url, composed_bytes)
-                        if subject_verified_any is None:
-                            subject_verified_any = (url, composed_bytes)
-            finally:
-                temp.unlink(missing_ok=True)
+            if url not in used_urls and verify_image_with_gemini(
+                output, title, voice_text, hint, strict_hint=True
+            ):
+                verified_cache[url] = True
+                used_urls.add(url)
+                use_counts[url] = use_counts.get(url, 0) + 1
+                log.info("Selected scene image (exact match): %s", url)
+                return
+
+            is_subj = (
+                verified_cache[url]
+                if url in verified_cache
+                else verify_image_with_gemini(
+                    output, title, voice_text, hint, strict_hint=False
+                )
+            )
+            verified_cache[url] = is_subj
+            if is_subj:
+                pool.append((url, raw))
         except Exception as exc:
             log.warning("Image candidate failed (%s): %s", url, exc)
 
-    if subject_verified_unused is not None:
-        url, composed_bytes = subject_verified_unused
-        output.write_bytes(composed_bytes)
+    if pool:
+        fresh = [p for p in pool if p[0] not in used_urls]
+        url, raw = fresh[0] if fresh else min(pool, key=lambda p: use_counts.get(p[0], 0))
+        compose_photo(_open_bytes(raw), output, variant=use_counts.get(url, 0))
         used_urls.add(url)
-        log.info("Selected verified article subject image (unused): %s", url)
-        return
-
-    if subject_verified_any is not None:
-        url, composed_bytes = subject_verified_any
-        output.write_bytes(composed_bytes)
-        log.info("Reusing verified article subject image: %s", url)
+        use_counts[url] = use_counts.get(url, 0) + 1
+        log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
         return
 
     log.warning("No vision-verified article photo for scene %s; using editorial backdrop.", seed)
@@ -842,22 +874,41 @@ def ass_time(sec):
     return f"{h}:{m:02}:{s:02}.{cs:02}"
 
 
+def caption_chunks(text, max_words=4):
+    chunks, cur = [], []
+    for w in text.split():
+        cur.append(w)
+        if len(cur) >= max_words or re.search(r"[.,!?;:]$", w):
+            chunks.append(" ".join(cur))
+            cur = []
+    if cur:
+        if chunks and len(cur) == 1:
+            chunks[-1] += " " + cur[0]
+        else:
+            chunks.append(" ".join(cur))
+    return chunks or [text]
+
+
 def write_ass(text, dur, out_ass):
-    words = text.split()
-    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)] or [text]
-    total_w = max(1, len(words))
-    pos = 0
+    chunks = caption_chunks(text)
+    weights = [len(c) + 4 for c in chunks]
+    total = float(sum(weights))
+    pop = r"{\fad(60,0)\fscx88\fscy88\t(0,140,\fscx100\fscy100)}"
     events = []
-    for ch in chunks:
-        cnt = len(ch.split())
-        t0, t1 = dur * (pos / total_w), dur * ((pos + cnt) / total_w)
-        pos += cnt
+    t = 0.0
+    for ch, w in zip(chunks, weights):
+        t0, t1 = t, t + dur * (w / total)
+        t = t1
         safe = ch.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
-        events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{safe}")
+        events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{pop}{safe}")
+    events.append(
+        f"Dialogue: 0,{ass_time(0)},{ass_time(dur)},Brand,,0,0,0,,THE CHRONO ARCHIVE"
+    )
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,56,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,110,110,430,1\n"
+        "Style: Caption,DejaVu Sans,72,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
+        "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
         "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
@@ -867,13 +918,14 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
     total_frames = max(1, int(round(dur * FPS)))
     denom = max(1, total_frames - 1)
 
+    # Stronger move + a gentle drift so nothing ever sits still.
     if idx % 2 == 1:
-        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
+        zoom_expr = f"1.0+0.09*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
     else:
-        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
-
-    x_expr = "(iw-iw/zoom)/2"
-    y_expr = "(ih-ih/zoom)/2"
+        zoom_expr = f"1.09-0.09*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
+    y_expr = "(ih-ih/zoom)*0.42"
 
     vf = (
         f"scale=4320:-2:flags=lanczos,"
@@ -917,13 +969,14 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-shortest", str(out_mp4),
-    ], timeout=240)
+    ], timeout=300)
 
 
 def concat_clips_with_xfade(clips, durations, out_mp4):
     if len(clips) == 1:
         run([
             "ffmpeg", "-y", "-i", str(clips[0]),
+            "-af", LOUDNORM,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", str(out_mp4),
@@ -954,17 +1007,19 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
         a_prev = a_next
         elapsed = offset + durations[i]
 
+    parts.append(f"{a_prev}{LOUDNORM}[aout]")
+
     run([
         "ffmpeg", "-y",
         *inputs,
         "-filter_complex", ";".join(parts),
         "-map", v_prev,
-        "-map", a_prev,
+        "-map", "[aout]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         str(out_mp4),
-    ], timeout=240)
+    ], timeout=300)
 
 
 def upload_release_asset(path):
@@ -1044,6 +1099,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
     scene_dir.mkdir(parents=True, exist_ok=True)
 
     used_urls = set()
+    use_counts = {}
     verified_cache = {}
     scene_mp4s = []
     scene_durs = []
@@ -1070,6 +1126,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             used_urls,
             verified_cache,
             seed=idx + batch_idx,
+            use_counts=use_counts,
         )
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
