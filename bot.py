@@ -1,4 +1,4 @@
-"""THE CHRONO ARCHIVE - Pixabay video + photo watch explainer Reels."""
+"""THE CHRONO ARCHIVE - zero-upload, AI-scripted watch explainer Reels."""
 import asyncio
 import io
 import json
@@ -42,25 +42,31 @@ BEAT_PAD = 0.25
 TAIL = 1.0
 HASHTAGS = "#watches #horology #watchcollector #watchfacts #mechanicalwatch #watchnerd"
 
-SYSTEM_PROMPT = """You write 25-35 second Instagram Reel explainers for The Chrono Archive.
-Plain English, sharp hook in beat 1, no filler or hype cliches.
+SYSTEM_PROMPT = """You write high-retention 25-35 second Instagram Reel scripts for The Chrono Archive.
+Write like a sharp, calm watch nerd talking directly to a smart viewer.
+Banned phrases: "most people miss", "at the end of the day", "game changer", "let's dive in", "without further ado", "hype".
+
 Return ONLY valid JSON:
 {
-  "title": "...",
+  "title": "short 3-6 word title",
   "tag": "WATCH SCENE" or "NORMIE DECODER",
   "beats": [
     {
-      "say": "...",
+      "say": "spoken narration for this beat",
       "query": "1-2 word stock search like watch, clock, gears, metal, time",
       "label": "1-3 UPPERCASE WORDS"
     }
   ],
-  "caption": "..."
+  "caption": "2-3 sentence Instagram caption with a real takeaway"
 }
+
 Rules:
-- 5 to 6 beats telling a clear story: hook, context, mechanics/details, payoff.
-- Each "say" is 10-18 words.
-- Keep "query" to 1-2 simple words so Pixabay returns plenty of matching clips."""
+- 5 to 6 beats total.
+- Beat 1 must open with a concrete surprise, rule, or myth-bust—never throat-clearing.
+- Middle beats explain the actual mechanics, design choice, or history in plain, vivid English.
+- Final beat lands a crisp payoff or lasting takeaway.
+- Each "say" is 10-18 words so spoken pacing stays natural and punchy.
+- Keep "query" to 1-2 simple words so Pixabay returns plenty of matching footage."""
 
 
 def require_secrets():
@@ -119,16 +125,16 @@ def extract_json_object(text):
 def generate_script(topic):
     clean = re.sub(r"\s+", " ", topic or "mechanical watch movements").strip()
     fallback_beats = [
-        {"say": f"Most people miss what makes {clean} stand out until they look closer.",
-         "query": "watch", "label": "CLOSER LOOK"},
-        {"say": "Dial contrast, case proportions, and hand legibility set the tone immediately.",
-         "query": "clock", "label": "DIAL & CASE"},
-        {"say": "Inside, a coiled mainspring and gear train keep time without a battery.",
-         "query": "gears", "label": "INSIDE THE MOVEMENT"},
-        {"say": "Synthetic ruby bearings and smooth bevels cut friction over years of wear.",
-         "query": "metal", "label": "PRECISION DETAILS"},
-        {"say": "Great watchmaking holds up long after launch-day hype fades.",
-         "query": "time", "label": "BUILT TO LAST"},
+        {"say": f"A mechanical movement runs with zero battery—and {clean} proves why.",
+         "query": "watch", "label": "ZERO BATTERY"},
+        {"say": "Coiled spring power feeds a gear train that steps time forward steadily.",
+         "query": "gears", "label": "GEAR TRAIN"},
+        {"say": "Dial contrast and hand proportions keep readings instant at a glance.",
+         "query": "clock", "label": "DIAL CLARITY"},
+        {"say": "Hardened bearings and clean bevels cut friction across years of daily wear.",
+         "query": "metal", "label": "LOW FRICTION"},
+        {"say": "Real engineering outlasts trends because the physics stay honest.",
+         "query": "time", "label": "LASTING VALUE"},
     ]
     default_ep = {
         "tag": "NORMIE DECODER",
@@ -177,11 +183,12 @@ def generate_script(topic):
                     if len(say) >= 10:
                         beats.append({"say": say, "query": q, "label": lbl})
                 if len(beats) >= 4:
+                    print(f"      -> scripted via [{m}]", flush=True)
                     return {
                         "tag": str(parsed.get("tag") or "NORMIE DECODER").upper()[:20],
                         "title": str(parsed.get("title") or clean)[:65],
                         "beats": beats,
-                        "caption": str(parsed.get("caption") or default_ep["caption"])[:220],
+                        "caption": str(parsed.get("caption") or default_ep["caption"])[:260],
                     }
         except Exception as exc:
             print(f"      -> [{m}] error: {exc}", flush=True)
