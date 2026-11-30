@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""THE CHRONO ARCHIVE — Multi-outlet watch Reel + Grid generator.
+"""THE CHRONO ARCHIVE — Watch-story Reel + Grid generator.
 
 REEL: Watch articles -> grounded 5-scene script -> AI vision image check
       -> neural TTS + subtle music bed -> full-bleed editorial render + crossfades
@@ -36,15 +36,9 @@ USED_FILE = REELS / "used_articles.json"
 
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
+    "gemini-flash-lite-latest",
     "gemini-2.5-flash",
-]
-VISION_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
+    "gemini-flash-latest",
 ]
 
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
@@ -66,11 +60,13 @@ EDGE_VOICES = [
 ]
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
-IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip().strip('"').strip("'")
+IG_ACCESS_TOKEN = (
+    os.getenv("IG_ACCESS_TOKEN", "").strip() or os.getenv("IG_TOKEN", "").strip()
+).strip('"').strip("'")
 GRAPH_API_BASE = os.getenv("GRAPH_API_BASE", "https://graph.facebook.com/v27.0").rstrip("/")
 PUBLIC_REEL_BASE_URL = os.getenv("PUBLIC_REEL_BASE_URL", "").strip().rstrip("/")
-GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
-REPO = os.getenv("REPO", "").strip()
+GH_TOKEN = (os.getenv("GH_TOKEN", "").strip() or os.getenv("GITHUB_TOKEN", "").strip())
+REPO = (os.getenv("REPO", "").strip() or os.getenv("GITHUB_REPOSITORY", "").strip())
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 GRID_W, GRID_H = 1080, 1350
@@ -295,11 +291,11 @@ class ArticleParser(HTMLParser):
                 recent_p,
             ])
             chosen_url = ""
-            for key in ("src", "data-src", "data-lazy-src", "data-original"):
+            for key in ("data-orig-file", "data-full-url", "src", "data-src", "data-lazy-src", "data-original"):
                 if attrs.get(key):
                     chosen_url = attrs[key]
                     break
-            srcset = attrs.get("srcset") or attrs.get("data-srcset")
+            srcset = attrs.get("srcset") or attrs.get("data-srcset") or attrs.get("data-lazy-srcset")
             if srcset:
                 candidates = []
                 for item in srcset.split(","):
@@ -437,13 +433,19 @@ def fetch_candidates():
             for item in root.findall(".//item"):
                 title = clean_text(item.findtext("title"))
                 link = (item.findtext("link") or "").strip()
-                desc = clean_text(item.findtext("description"))
+                desc_raw = item.findtext("description") or ""
+                desc = clean_text(desc_raw)
+                rss_imgs = [
+                    m.group(1).strip()
+                    for m in re.finditer(r'<img[^>]+src=["\']([^"\']+)["\']', desc_raw, flags=re.I)
+                ]
                 if link and link not in seen:
                     seen.add(link)
                     candidates.append({
                         "title": title or "Watch industry story",
                         "url": link,
                         "summary": desc[:1200],
+                        "rss_images": rss_imgs[:6],
                     })
         except Exception as exc:
             log.warning("RSS fetch failed for %s: %s", feed, exc)
@@ -460,6 +462,7 @@ def fetch_candidates():
                     "title": "Hodinkee watch story",
                     "url": link,
                     "summary": "",
+                    "rss_images": [],
                 })
     except Exception as exc:
         log.warning("Latest-page discovery failed: %s", exc)
@@ -471,6 +474,11 @@ def scrape_article(candidate):
     url = candidate["url"]
     host = urlparse(url).netloc.lower()
     ref = f"https://{host}/" if host else "https://www.hodinkee.com/"
+    fallback_imgs = [
+        {"url": u, "meta": clean_text(candidate.get("title", "") + " " + u).lower(), "is_hero": True}
+        for u in (candidate.get("rss_images") or [])
+        if is_photo_url(u)
+    ]
     try:
         response = SESSION.get(url, headers={"Referer": ref}, timeout=25)
         response.raise_for_status()
@@ -480,11 +488,12 @@ def scrape_article(candidate):
         title = parser.title or candidate.get("title") or "Watchmaking story"
         if len(body) < MIN_ARTICLE_CHARS:
             body = candidate.get("summary") or body or title
+        imgs = parser.images[:35] or fallback_imgs
         return {
             "title": title,
             "url": response.url,
             "text": body,
-            "images": parser.images[:35],
+            "images": imgs,
         }
     except Exception as exc:
         log.warning("Article scrape failed: %s", exc)
@@ -492,7 +501,7 @@ def scrape_article(candidate):
             "title": candidate.get("title") or "Watchmaking story",
             "url": url,
             "text": candidate.get("summary") or candidate.get("title") or "",
-            "images": [],
+            "images": fallback_imgs,
         }
 
 
@@ -527,28 +536,29 @@ def choose_article(candidates, picked_urls, topic_query=""):
 
         ranked = sorted(candidates, key=match_score, reverse=True)
         for c in ranked:
-            if c.get("url") not in picked_urls and match_score(c) > -100:
+            if c.get("url") not in picked_urls and match_score(c) > 0:
                 log.info("Matched topic '%s' -> %s", q, c.get("url"))
                 return c
 
         for c in ranked:
             if c.get("url") not in picked_urls:
-                log.info("No unposted match for '%s'; using best candidate %s", q, c.get("url"))
+                log.info("No exact match for '%s'; using best candidate %s", q, c.get("url"))
                 return c
 
-    filtered = [
+    candidates = [
         c for c in candidates
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
     ] or candidates
-
     not_today = [
-        c for c in filtered
+        c for c in candidates
         if c.get("url") not in picked_urls
         and normalize_watch_key(title=c.get("title", "")) not in today_keys
     ]
-    fresh_not_today = [c for c in not_today if c.get("url") not in used]
-    unpicked = [c for c in filtered if c.get("url") not in picked_urls]
-    pool = fresh_not_today or not_today or unpicked or candidates
+    fresh = [c for c in not_today if c.get("url") not in used] or [
+        c for c in candidates if c.get("url") not in used and c.get("url") not in picked_urls
+    ]
+    unpicked = [c for c in candidates if c.get("url") not in picked_urls]
+    pool = fresh or not_today or unpicked or candidates
     if not pool:
         raise RuntimeError("No watch articles were discovered.")
 
@@ -737,7 +747,7 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
-        for model in VISION_MODELS:
+        for model in ["gemini-flash-lite-latest", "gemini-2.5-flash"]:
             try:
                 r = SESSION.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -785,9 +795,9 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
 
 def is_usable_photo(image):
     width, height = image.size
-    if width < 360 or height < 260:
+    if width < 300 or height < 220:
         return False
-    if width > height * 2.3 and height < 500:
+    if width > height * 2.5 and height < 450:
         return False
     return True
 
@@ -800,15 +810,6 @@ def is_mostly_white_cutout(image):
     return (bright / max(1, len(pixels))) > 0.52
 
 
-def make_backdrop(path, seed=0):
-    palettes = [(13, 16, 22), (20, 17, 15), (12, 19, 24)]
-    image = Image.new("RGB", (WIDTH, HEIGHT), palettes[seed % len(palettes)])
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((76, 280, WIDTH - 76, HEIGHT - 280), outline=(49, 54, 64), width=2)
-    draw.line((190, 1510, WIDTH - 190, 1510), fill=(184, 145, 75), width=3)
-    image.save(path, "JPEG", quality=94)
-
-
 VARIANT_ANCHORS = [(0.5, 0.5), (0.30, 0.35), (0.70, 0.65), (0.5, 0.28), (0.5, 0.72)]
 
 
@@ -818,13 +819,13 @@ def compose_photo(source, output, variant=0):
     if is_mostly_white_cutout(source):
         mx = int(source.width * 0.08)
         my = int(source.height * 0.08)
-        if source.width - 2 * mx > 240 and source.height - 2 * my > 240:
+        if source.width - 2 * mx > 220 and source.height - 2 * my > 220:
             source = source.crop((mx, my, source.width - mx, source.height - my))
 
     if variant:
         ax, ay = VARIANT_ANCHORS[variant % len(VARIANT_ANCHORS)]
         cw, ch = int(source.width * 0.62), int(source.height * 0.62)
-        if cw >= 480 and ch >= 340:
+        if cw >= 360 and ch >= 260:
             x0 = int((source.width - cw) * ax)
             y0 = int((source.height - ch) * ay)
             source = source.crop((x0, y0, x0 + cw, y0 + ch))
@@ -876,9 +877,9 @@ def _open_bytes(raw):
 
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
-                         verified_cache, seed, use_counts=None):
+                         verified_cache, seed, use_counts=None, fallback_images=None):
     """Pick a vision-verified article image; prefer unused + matching hint.
-    Reused photos get a different crop so each scene feels like a new shot."""
+    Reused photos get a different crop; always keeps a watch photo on screen."""
     if use_counts is None:
         use_counts = {}
     ranked = sorted(
@@ -887,6 +888,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         reverse=True,
     )
     pool = []
+    usable_raw = []
 
     for item in ranked[:12]:
         url = item.get("url", "")
@@ -896,12 +898,13 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             continue
         try:
             response = SESSION.get(url, timeout=25)
-            if not response.ok or len(response.content) < 12000:
+            if not response.ok or len(response.content) < 8000:
                 continue
             raw = response.content
             src = _open_bytes(raw)
             if not is_usable_photo(src):
                 continue
+            usable_raw.append((url, raw))
 
             compose_photo(src, output, variant=use_counts.get(url, 0))
 
@@ -936,12 +939,38 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         log.info("Selected verified article image (shot %d): %s", use_counts[url], url)
         return
 
-    log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
-    make_backdrop(output, seed)
+    if usable_raw:
+        url, raw = min(usable_raw, key=lambda p: use_counts.get(p[0], 0))
+        compose_photo(_open_bytes(raw), output, variant=use_counts.get(url, 0))
+        used_urls.add(url)
+        use_counts[url] = use_counts.get(url, 0) + 1
+        log.info("Selected article photo fallback (shot %d): %s", use_counts[url], url)
+        return
+
+    for item in (fallback_images or [])[:12]:
+        url = item.get("url", "")
+        if not url or not is_photo_url(url):
+            continue
+        try:
+            response = SESSION.get(url, timeout=20)
+            if not response.ok or len(response.content) < 8000:
+                continue
+            src = _open_bytes(response.content)
+            if not is_usable_photo(src):
+                continue
+            compose_photo(src, output, variant=use_counts.get(url, 0))
+            used_urls.add(url)
+            use_counts[url] = use_counts.get(url, 0) + 1
+            log.info("Selected feed watch photo fallback (shot %d): %s", use_counts[url], url)
+            return
+        except Exception:
+            continue
+
+    raise RuntimeError(f"Could not find any usable watch photo for scene {seed}.")
 
 
 def tts_mp3(text, output):
-    """Neural voiceover via edge-tts with retry on connection drops."""
+    """Neural voiceover via edge-tts."""
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
 
@@ -960,11 +989,11 @@ def tts_mp3(text, output):
                     cmd.append(f"--pitch={TTS_PITCH}")
                 run(cmd, timeout=90)
                 if output.exists() and output.stat().st_size > 1000:
-                    time.sleep(0.8)
+                    time.sleep(1.5)
                     return
             except Exception as exc:
                 log.warning("edge-tts (%s) attempt %d failed: %s", voice, attempt + 1, exc)
-                time.sleep(2.5 * (attempt + 1))
+                time.sleep(2.5 * (attempt + 1) + random.uniform(0.2, 1.0))
 
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
@@ -1001,22 +1030,41 @@ def ass_time(sec):
     return f"{h}:{m:02}:{s:02}.{cs:02}"
 
 
+def caption_chunks(text, max_words=4):
+    chunks, cur = [], []
+    for w in text.split():
+        cur.append(w)
+        if len(cur) >= max_words or re.search(r"[.,!?;:]$", w):
+            chunks.append(" ".join(cur))
+            cur = []
+    if cur:
+        if chunks and len(cur) == 1:
+            chunks[-1] += " " + cur[0]
+        else:
+            chunks.append(" ".join(cur))
+    return chunks or [text]
+
+
 def write_ass(text, dur, out_ass):
-    words = text.split()
-    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)] or [text]
-    total_w = max(1, len(words))
-    pos = 0
+    chunks = caption_chunks(text)
+    weights = [len(c) + 4 for c in chunks]
+    total = float(sum(weights))
+    pop = r"{\fad(60,0)\fscx88\fscy88\t(0,140,\fscx100\fscy100)}"
     events = []
-    for ch in chunks:
-        cnt = len(ch.split())
-        t0, t1 = dur * (pos / total_w), dur * ((pos + cnt) / total_w)
-        pos += cnt
+    t = 0.0
+    for ch, w in zip(chunks, weights):
+        t0, t1 = t, t + dur * (w / total)
+        t = t1
         safe = ch.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
-        events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{safe}")
+        events.append(f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,{pop}{safe}")
+    events.append(
+        f"Dialogue: 0,{ass_time(0)},{ass_time(dur)},Brand,,0,0,0,,THE CHRONO ARCHIVE"
+    )
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,56,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,4,2,2,110,110,430,1\n"
+        "Style: Caption,DejaVu Sans,72,&H00FFFFFF,&H0000FFFF,&H00101010,&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
+        "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
         "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
     )
     out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
@@ -1027,12 +1075,12 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
     denom = max(1, total_frames - 1)
 
     if idx % 2 == 1:
-        zoom_expr = f"1.0+0.045*(1-cos(PI*on/{denom}))/2"
+        zoom_expr = f"1.0+0.09*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
     else:
-        zoom_expr = f"1.045-0.045*(1-cos(PI*on/{denom}))/2"
-
-    x_expr = "(iw-iw/zoom)/2"
-    y_expr = "(ih-ih/zoom)/2"
+        zoom_expr = f"1.09-0.09*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
+    y_expr = "(ih-ih/zoom)*0.42"
 
     vf = (
         f"scale=4320:-2:flags=lanczos,"
@@ -1049,7 +1097,7 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
             f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0,{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
         )
     else:
         inputs = ["-loop", "1", "-i", str(jpg_path), "-i", str(mp3_path)]
@@ -1063,7 +1111,7 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.08[voice];"
             f"aevalsrc='{chord_expr}':s=44100:c=stereo:d={dur:.3f},"
             f"lowpass=f=480,afade=t=in:st=0:d=0.7,afade=t=out:st={fade_out_st:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0,{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:weights=1.0 {gain:.3f}:normalize=0[aout]"
         )
 
     run([
@@ -1076,13 +1124,14 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-shortest", str(out_mp4),
-    ], timeout=240)
+    ], timeout=300)
 
 
 def concat_clips_with_xfade(clips, durations, out_mp4):
     if len(clips) == 1:
         run([
             "ffmpeg", "-y", "-i", str(clips[0]),
+            "-af", LOUDNORM,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", str(out_mp4),
@@ -1113,21 +1162,24 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
         a_prev = a_next
         elapsed = offset + durations[i]
 
+    parts.append(f"{a_prev}{LOUDNORM}[aout]")
+
     run([
         "ffmpeg", "-y",
         *inputs,
         "-filter_complex", ";".join(parts),
         "-map", v_prev,
-        "-map", a_prev,
+        "-map", "[aout]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         str(out_mp4),
-    ], timeout=240)
+    ], timeout=300)
 
 
 # --- GRID MODE (3x2 numbered 1-6 watch grid, 1080x1350) ---
 
+GRID_W, GRID_H = 1080, 1350
 GRID_THEMES = [
     (
         "6 Shades of Blue",
@@ -1257,7 +1309,7 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
             continue
         try:
             resp = SESSION.get(url, timeout=20)
-            if not resp.ok or len(resp.content) < 12000:
+            if not resp.ok or len(resp.content) < 8000:
                 continue
             src = _open_bytes(resp.content)
             if not is_usable_photo(src):
@@ -1280,6 +1332,20 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
                 return _open_bytes(resp.content)
         except Exception as exc:
             log.warning("Grid image failed (%s): %s", url, exc)
+
+    for im, _ in candidate_imgs[:10]:
+        url = im.get("url", "")
+        if not url or not is_photo_url(url):
+            continue
+        try:
+            resp = SESSION.get(url, timeout=20)
+            if not resp.ok or len(resp.content) < 8000:
+                continue
+            src = _open_bytes(resp.content)
+            if is_usable_photo(src):
+                return src
+        except Exception:
+            continue
 
     return None
 
@@ -1371,19 +1437,19 @@ def render_grid_image(slots, palette, articles, out_jpg, tmp_dir, used_urls, ver
 
 # --- PUBLISHING ---
 
-def upload_release_asset(file_path):
+def upload_release_asset(path):
     if not (GH_TOKEN and REPO):
         return ""
     run([
-        "gh", "release", "upload", "latest-reel", str(file_path),
+        "gh", "release", "upload", "latest-reel", str(path),
         "--repo", REPO, "--clobber",
     ], timeout=120)
-    return f"https://github.com/{REPO}/releases/download/latest-reel/{file_path.name}"
+    return f"https://github.com/{REPO}/releases/download/latest-reel/{Path(path).name}"
 
 
 def publish_reel_to_instagram(video_url, caption):
     if not (PUBLISH and IG_USER_ID and IG_ACCESS_TOKEN and video_url):
-        log.info("Instagram Reel publishing skipped.")
+        log.info("Instagram publishing skipped (configure IG_USER_ID, IG_ACCESS_TOKEN, and public video_url to auto-post)")
         return
 
     create_r = SESSION.post(
@@ -1486,6 +1552,12 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             picked_urls.add(article["url"])
         save_used(article.get("url", ""), title=article.get("title", ""), topic_query=TOPIC_QUERY)
 
+    fallback_imgs = []
+    for c in candidates[:15]:
+        for u in (c.get("rss_images") or []):
+            if is_photo_url(u):
+                fallback_imgs.append({"url": u, "meta": u.lower(), "is_hero": False})
+
     script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
     music_track = pick_local_music_track()
 
@@ -1524,6 +1596,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             verified_cache,
             seed=idx + batch_idx,
             use_counts=use_counts,
+            fallback_images=fallback_imgs,
         )
         write_ass(voice_text, dur, ass)
         render_scene_clip(jpg, mp3, ass, dur, out_mp4, idx, music_track=music_track)
