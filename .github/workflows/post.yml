@@ -1,77 +1,79 @@
-name: THE CHRONO ARCHIVE
+name: post
 
 on:
   workflow_dispatch:
+    inputs:
+      content_mode:
+        description: "reel or grid"
+        type: choice
+        options: [reel, grid]
+        default: reel
+      count:
+        description: "How many posts (1-10)"
+        type: string
+        default: "1"
+      publish:
+        description: "Publish to Instagram"
+        type: boolean
+        default: true
+      topic_query:
+        description: "Reel topic (reel mode only)"
+        type: string
+        default: ""
   schedule:
-    - cron: "0 12,18 * * *"
+    - cron: "0 14 * * *"
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
-  group: chrono-archive
+  group: chrono-post
   cancel-in-progress: false
 
 jobs:
-  build:
+  post:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    timeout-minutes: 45
+    env:
+      CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
+      POST_COUNT: ${{ github.event.inputs.count || '1' }}
+      REEL_COUNT: ${{ github.event.inputs.count || '1' }}
+      PUBLISH: ${{ github.event.inputs.publish || 'true' }}
+      TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_TOKEN: ${{ secrets.IG_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TTS_VOICE: en-US-AndrewNeural
+      TTS_RATE: "+3%"
+      TTS_PITCH: "-2Hz"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg and fonts
+      - name: System deps
         run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-      - name: Install Python packages
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests pillow edge-tts
+      - name: Python deps
+        run: pip install requests pillow edge-tts
 
-      - name: Prepare public Reel release URL if IG secrets are set
-        id: ig_prep
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
+      - name: Run
         run: |
-          if [ -n "$IG_USER_ID" ] && [ -n "$IG_ACCESS_TOKEN" ]; then
-            gh release create latest-reel --repo "$REPO" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
-            echo "base_url=https://github.com/$REPO/releases/download/latest-reel" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          if [ "$CONTENT_MODE" = "grid" ]; then
+            python grid.py
           else
-            echo "base_url=" >> "$GITHUB_OUTPUT"
+            python bot.py
           fi
 
-      - name: Run bot
-        env:
-          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          TTS_VOICE: en-US-AndrewNeural
-          TTS_RATE: "+3%"
-          TTS_PITCH: "-2Hz"
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
-          GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
-          PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: python -u bot.py
-
-      - name: Upload Reel artifact
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v7
         with:
-          name: chrono-archive-reel
-          path: |
-            reels/*.mp4
-            reels/*.json
+          name: output
+          path: out/
           if-no-files-found: ignore
