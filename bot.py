@@ -39,34 +39,44 @@ RSS_FEEDS = [
     "https://www.watchtime.com/feed/",
 ]
 
+SKIP_TITLE_WORDS = (
+    "what's selling where",
+    "bring a loupe",
+    "talking watches",
+    "podcast",
+    "weekly roundup",
+    "deals",
+    "gift guide",
+)
+
 NORMIE_EXPLAINERS = [
     {
-        "title": "THE 18,000-BEAT HEARTBEAT",
-        "hook": "A mechanical watch has zero battery, yet a tiny wheel inside swings eighteen thousand times every single hour.",
+        "tag": "NORMIE DECODER",
+        "hook": "A mechanical watch has no battery—yet a tiny wheel inside swings eighteen thousand times an hour.",
         "series": "Episode {ep} of explaining watch stuff to normies without the snobby jargon.",
-        "explain": "That balance wheel acts like a high-speed pendulum. Every swing lets gears release energy one micro-step at a time using nothing but a wound mainspring.",
-        "payoff": "No software, no charging cable—just spring tension and metal keeping time.",
+        "explain": "That balance wheel acts like a high-speed pendulum. Each swing lets gears step forward using nothing but energy stored in a wound mainspring.",
+        "payoff": "No charger, no software—just tension, metal, and timing.",
     },
     {
-        "title": "WHY DIVE BEZELS LOCK ONE WAY",
-        "hook": "Touch a real dive watch bezel and it refuses to turn clockwise—and that one rule can save a diver's life.",
-        "series": "Episode {ep} of breaking down watch mechanics for normal people.",
-        "explain": "Divers line the bezel up with the minute hand to track time underwater. A one-way spring means a bump can only shorten remaining time, never fake extra air.",
-        "payoff": "Smart engineering exists so a mistake never lies to you underwater.",
+        "tag": "NORMIE DECODER",
+        "hook": "Touch a real dive watch bezel and it refuses to turn clockwise—and that rule protects divers.",
+        "series": "Episode {ep} of breaking down what's happening in the watch world for normal people.",
+        "explain": "Divers align the bezel with the minute hand to track elapsed time. One-way clicks mean a bump can only show less time left—never fake extra air.",
+        "payoff": "Good engineering keeps a mistake from lying to you underwater.",
     },
     {
-        "title": "REAL RUBIES INSIDE WATCHES",
-        "hook": "The red stones inside a luxury watch aren't there to look flashy—they're microscopic friction armor.",
-        "series": "Episode {ep} of teaching you what's actually going on in the watch world.",
-        "explain": "Tiny steel gear pivots spin thousands of times an hour. Synthetic corundum rubies are ultra-hard and smooth, holding a microscopic drop of oil so parts don't grind down.",
-        "payoff": "Those tiny rubies are why mechanical movements last for generations.",
+        "tag": "NORMIE DECODER",
+        "hook": "The red stones inside a luxury watch aren't decoration—they're microscopic friction armor.",
+        "series": "Episode {ep} of teaching you what's actually going on inside watchmaking.",
+        "explain": "Gear pivots spin constantly inside a movement. Synthetic rubies are super hard and smooth, holding tiny drops of oil so metal doesn't grind itself down.",
+        "payoff": "Tiny rubies are a big reason mechanical watches outlive trends.",
     },
     {
-        "title": "WHY WATCHES READ 10:10",
-        "hook": "Almost every watch ad on earth parks the hands at ten past ten—and it's a pure visual trick.",
-        "series": "Episode {ep} of decoding what's happening in watch culture for everyday people.",
-        "explain": "At other hours, the hands block the logo, sub-dials, or date window. Ten-ten frames the brand name cleanly and opens up the dial like a smile.",
-        "payoff": "Once you notice it, you see that framing trick on every billboard.",
+        "tag": "NORMIE DECODER",
+        "hook": "Almost every watch ad parks the hands at ten past ten—and it's a deliberate visual trick.",
+        "series": "Episode {ep} of decoding watch culture for everyday people.",
+        "explain": "At other hours, the hands cover the logo, sub-dials, or date window. Ten-ten frames the dial cleanly and opens up the symmetry.",
+        "payoff": "Once you spot it, you see that framing trick on every watch ad.",
     },
 ]
 
@@ -111,9 +121,31 @@ def extract_image_url(item, raw_xml=""):
     return m.group(1).strip() if m else ""
 
 
-def fetch_media_and_news():
-    articles = []
-    photo_candidates = []
+def is_likely_text_graphic(im, url=""):
+    """Filters out wide/square editorial promo banners and text-heavy graphics."""
+    lower_url = url.lower()
+    if any(k in lower_url for k in ("business", "promo", "banner", "newsletter", "header", "graphic", "collage")):
+        return True
+    w, h = im.size
+    if w < 500 or h < 350:
+        return True
+    ratio = w / max(h, 1)
+    # Reject ultra-wide horizontal banners that crop badly in vertical Reels
+    if ratio > 1.85:
+        return True
+    # Sample edge contrast to skip graphic cards with big flat color blocks + text
+    thumb = im.resize((120, 120))
+    pixels = list(thumb.getdata())
+    avg_luma = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in pixels) / len(pixels)
+    high_contrast = sum(
+        1 for r, g, b in pixels if abs((0.299 * r + 0.587 * g + 0.114 * b) - avg_luma) > 85
+    ) / len(pixels)
+    return high_contrast > 0.42
+
+
+def fetch_scene_stories_and_photos():
+    stories = []
+    photos = []
     feeds = list(RSS_FEEDS)
     random.shuffle(feeds)
 
@@ -121,7 +153,7 @@ def fetch_media_and_news():
         try:
             resp = requests.get(
                 feed_url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/7.0)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/8.0)"},
                 timeout=10,
             )
             if resp.status_code != 200 or not resp.text:
@@ -132,63 +164,58 @@ def fetch_media_and_news():
                 desc = clean_text(item.findtext("description"))
                 item_xml = ET.tostring(item, encoding="unicode", method="xml")
                 img_url = extract_image_url(item, item_xml)
-                if title and len(title) >= 12:
-                    articles.append((title, desc))
-                    if img_url:
-                        photo_candidates.append(img_url)
+                t_low = title.lower()
+                if len(title) >= 14 and not any(bad in t_low for bad in SKIP_TITLE_WORDS):
+                    stories.append((title, desc))
+                    if img_url and len(photos) < 3:
+                        try:
+                            ir = requests.get(
+                                img_url,
+                                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/8.0)"},
+                                timeout=10,
+                            )
+                            if ir.status_code == 200 and len(ir.content) > 20000:
+                                im = Image.open(io.BytesIO(ir.content)).convert("RGB")
+                                if not is_likely_text_graphic(im, img_url):
+                                    photos.append(im)
+                        except Exception:
+                            pass
         except Exception:
             continue
 
-    photos = []
-    random.shuffle(photo_candidates)
-    for url in photo_candidates:
-        try:
-            ir = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; ChronoArchiveBot/7.0)"},
-                timeout=10,
-            )
-            if ir.status_code == 200 and len(ir.content) > 15000:
-                im = Image.open(io.BytesIO(ir.content)).convert("RGB")
-                if im.width >= 400 and im.height >= 280:
-                    photos.append(im)
-                    if len(photos) >= 3:
-                        break
-        except Exception:
-            continue
-
-    return articles, photos
+    random.shuffle(stories)
+    return stories, photos
 
 
-def build_episode_script(ep_num):
-    articles, photos = fetch_media_and_news()
+def build_episode(ep_num):
+    scene_stories, photos = fetch_scene_stories_and_photos()
 
     if CUSTOM_TOPIC:
-        clean_topic = re.sub(r"\s+", " ", CUSTOM_TOPIC).strip()[:80]
-        hook = f"Nobody expected this—{clean_topic} just changed how I look at watches."
+        topic = re.sub(r"\s+", " ", CUSTOM_TOPIC).strip()[:75]
+        hook = f"Hot take in the watch world: {topic} is changing the conversation around what matters on wrist."
         series = f"Episode {ep_num} of breaking down what's happening in the watch scene."
         explain = (
-            f"When you dig into {clean_topic}, the real story is the proportions, mechanical detail, "
-            f"and how it actually feels on the wrist."
+            f"Looking closely at {topic}, collectors care most about case proportions, dial clarity, "
+            f"and whether the mechanics feel purposeful."
         )
-        payoff = "Hype fades fast—smart watch design is what sticks."
-        overlay_title = clean_topic.upper()[:46]
+        payoff = "Hype moves fast—clean design and solid mechanics hold up."
+        badge = f"EP. {ep_num}  •  WATCH SCENE"
         mode_used = "CUSTOM"
     else:
         use_scene = (EPISODE_MODE == "scene") or (EPISODE_MODE == "auto" and ep_num % 2 == 1)
-        if use_scene and articles:
-            title, desc = articles[0]
-            clean_title = re.sub(r"\s+", " ", title).strip()[:72]
-            clean_desc = re.sub(r"\s+", " ", desc).strip()[:130].rsplit(" ", 1)[0] if len(desc) > 45 else ""
-            hook = f"Nobody saw this coming in watches—{clean_title} just got the whole scene talking."
-            series = f"Episode {ep_num} of breaking down what's happening in the watch scene right now."
+        if use_scene and scene_stories:
+            title, desc = scene_stories[0]
+            clean_title = title[:68].rstrip(" .")
+            clean_desc = desc[:125].rsplit(" ", 1)[0].rstrip(" .") if len(desc) > 45 else ""
+            hook = f"The watch scene won't stop talking about {clean_title}—and there's a real reason why."
+            series = f"Episode {ep_num} of teaching you what's happening in the watch scene right now."
             explain = (
                 f"{clean_desc}."
                 if clean_desc
-                else "Collectors are looking past the hype to check case proportions, dial legibility, and what's actually driving the movement."
+                else "Collectors are looking past the launch noise to check sizing, dial execution, and what's happening inside the case."
             )
-            payoff = "A bold release is only half the story—how it wears on real wrists decides if it lasts."
-            overlay_title = clean_title.upper()[:46]
+            payoff = "A release only earns respect when the details hold up up close."
+            badge = f"EP. {ep_num}  •  WATCH SCENE"
             mode_used = "SCENE"
         else:
             item = random.choice(NORMIE_EXPLAINERS)
@@ -196,17 +223,12 @@ def build_episode_script(ep_num):
             series = item["series"].format(ep=ep_num)
             explain = item["explain"]
             payoff = item["payoff"]
-            overlay_title = f"EP. {ep_num}  •  {item['title']}"
+            badge = f"EP. {ep_num}  •  {item['tag']}"
             mode_used = "NORMIE"
 
     lines = [hook, series, explain, payoff]
-    print(f"[1/5] Episode {ep_num} ({mode_used}): {overlay_title}", flush=True)
-    return {
-        "ep_num": ep_num,
-        "overlay_title": overlay_title,
-        "lines": lines,
-        "photos": photos,
-    }
+    print(f"[1/5] Episode {ep_num} ({mode_used}): {badge} (photos={len(photos)})", flush=True)
+    return {"ep_num": ep_num, "badge": badge, "lines": lines, "photos": photos}
 
 
 async def _tts_stream(text, mp3_path, voice):
@@ -230,287 +252,11 @@ def get_duration(path):
     return float(out)
 
 
-def build_voice_track(story, mp3_path="voice.mp3"):
-    spoken = "  ".join(story["lines"])
+def build_voice(episode, mp3_path="voice.mp3"):
+    spoken = "  ".join(episode["lines"])
     words = spoken.split()
 
     if VOICE_FILE and os.path.isfile(VOICE_FILE):
         print(f"[2/5] Using repo voice file ({VOICE_FILE})...", flush=True)
         subprocess.run(
-            ["ffmpeg", "-y", "-i", VOICE_FILE, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", mp3_path],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        dur = max(6.0, get_duration(mp3_path))
-        step = dur / max(len(words), 1)
-        timings = [{"word": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(words)]
-        return spoken, timings
-
-    print(f"[2/5] Generating one-click voiceover ({VOICE_NAME})...", flush=True)
-    try:
-        timings = asyncio.run(_tts_stream(spoken, mp3_path, VOICE_NAME))
-    except Exception as exc:
-        print(f"      -> Fallback voice ({exc})", flush=True)
-        timings = asyncio.run(_tts_stream(spoken, mp3_path, "en-US-GuyNeural"))
-
-    if not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) < 2000:
-        raise RuntimeError("Voice generation failed.")
-
-    if not timings:
-        est = max(14.0, len(words) * 0.30)
-        step = est / max(len(words), 1)
-        timings = [{"word": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(words)]
-
-    return spoken, timings
-
-
-def build_warm_music_bed(wav_path="music.wav", duration_sec=22.0):
-    sr = 44100
-    total = int(sr * duration_sec)
-    chords = [
-        (130.81, 196.00, 246.94, 329.63),
-        (146.83, 220.00, 261.63, 329.63),
-        (164.81, 246.94, 293.66, 392.00),
-        (174.61, 220.00, 261.63, 349.23),
-    ]
-    with wave.open(wav_path, "w") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        chunk = 4410
-        for s in range(0, total, chunk):
-            e = min(s + chunk, total)
-            buf = bytearray()
-            for n in range(s, e):
-                t = n / sr
-                env = min(1.0, t / 1.0) * min(1.0, max(0.0, (duration_sec - t) / 1.4))
-                chord = chords[int(t / 3.6) % len(chords)]
-                val = 0.0
-                for idx, f in enumerate(chord):
-                    val += math.sin(2.0 * math.pi * f * t + idx * 0.35) / (idx + 1.3)
-                sample = int(max(-32767, min(32767, val * env * 1100)))
-                buf.extend(struct.pack("<h", sample))
-            wf.writeframes(buf)
-
-
-def load_font(size, bold=True):
-    paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
-    for p in paths:
-        if os.path.isfile(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
-
-
-def full_bleed_motion_bg(photo, t, total_dur, zoom_start=1.15, zoom_end=1.42):
-    u = min(1.0, max(0.0, t / max(total_dur, 0.1)))
-    zoom = zoom_start + (zoom_end - zoom_start) * u
-    zw = int(WIDTH * zoom)
-    zh = int(HEIGHT * zoom)
-    fitted = ImageOps.fit(photo, (zw, zh), method=Image.Resampling.LANCZOS)
-    max_dx = max(0, zw - WIDTH)
-    max_dy = max(0, zh - HEIGHT)
-    left = int(max_dx * (0.25 + 0.5 * u))
-    top = int(max_dy * (0.30 + 0.4 * math.sin(u * math.pi)))
-    left = max(0, min(max_dx, left))
-    top = max(0, min(max_dy, top))
-    crop = fitted.crop((left, top, left + WIDTH, top + HEIGHT))
-    warm_overlay = Image.new("RGB", (WIDTH, HEIGHT), (42, 28, 14))
-    return Image.blend(crop, warm_overlay, 0.22)
-
-
-def warm_fallback_motion_bg(t):
-    img = Image.new("RGB", (WIDTH, HEIGHT), (32, 22, 14))
-    draw = ImageDraw.Draw(img)
-    shift_x = int(math.sin(t * 0.7) * 140)
-    shift_y = int(math.cos(t * 0.5) * 120)
-    draw.ellipse((140 + shift_x, 420 + shift_y, 940 + shift_x, 1220 + shift_y), fill=(68, 46, 24))
-    draw.ellipse(
-        (270 - shift_x // 2, 550 - shift_y // 2, 810 - shift_x // 2, 1090 - shift_y // 2),
-        outline=(196, 154, 78),
-        width=4,
-    )
-    return img.filter(ImageFilter.GaussianBlur(radius=18))
-
-
-def render_goldammer_explainer(story, timings, voice_mp3="voice.mp3", out_mp4="reel.mp4"):
-    print("[3/5] Rendering one-click full-bleed Reel...", flush=True)
-    voice_dur = get_duration(voice_mp3)
-    total_dur = max(14.0, min(28.0, voice_dur + 1.0))
-    total_frames = int(total_dur * FPS)
-
-    music_wav = "music.wav"
-    build_warm_music_bed(music_wav, total_dur)
-
-    photos = story.get("photos") or []
-    chunks = []
-    for i in range(0, len(timings), 4):
-        grp = timings[i : i + 4]
-        chunks.append({"words": grp, "start": grp[0]["start"], "end": grp[-1]["end"] + 0.12})
-
-    font_top = load_font(38, True)
-    font_cap = load_font(50, True)
-    cream = (252, 248, 240)
-    gold = (232, 186, 92)
-    shadow = (14, 10, 6)
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS),
-        "-i", "-",
-        "-i", voice_mp3,
-        "-i", music_wav,
-        "-filter_complex",
-        "[1:a]volume=1.40[v];[2:a]volume=0.25[m];[v][m]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-        "-map", "0:v", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
-        "-t", f"{total_dur:.2f}",
-        out_mp4,
-    ]
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    for idx in range(total_frames):
-        t = idx / FPS
-        prog = t / total_dur
-
-        if photos:
-            p_idx = int(prog * len(photos)) % len(photos)
-            z0 = 1.12 if p_idx % 2 == 0 else 1.38
-            z1 = 1.40 if p_idx % 2 == 0 else 1.12
-            frame = full_bleed_motion_bg(photos[p_idx], t, total_dur, zoom_start=z0, zoom_end=z1)
-        else:
-            frame = warm_fallback_motion_bg(t)
-
-        draw = ImageDraw.Draw(frame)
-        draw.rectangle((0, 0, WIDTH, 230), fill=(18, 13, 8))
-        draw.rectangle((0, HEIGHT - 420, WIDTH, HEIGHT), fill=(18, 13, 8))
-
-        draw.text((WIDTH // 2 + 2, 122), story["overlay_title"], fill=shadow, font=font_top, anchor="mm")
-        draw.text((WIDTH // 2, 120), story["overlay_title"], fill=cream, font=font_top, anchor="mm")
-
-        active = next((c for c in chunks if c["start"] <= t <= c["end"]), None)
-        if active:
-            cap_text = " ".join(w["word"] for w in active["words"])
-            words = cap_text.split()
-            lines, cur = [], ""
-            for w in words:
-                test = f"{cur} {w}".strip()
-                if len(test) <= 24:
-                    cur = test
-                else:
-                    lines.append(cur)
-                    cur = w
-            if cur:
-                lines.append(cur)
-
-            y0 = HEIGHT - 310
-            for i_l, ln in enumerate(lines[:3]):
-                yy = y0 + i_l * 68
-                draw.text((WIDTH // 2 + 3, yy + 3), ln, fill=shadow, font=font_cap, anchor="mm")
-                draw.text((WIDTH // 2, yy), ln, fill=cream if i_l < len(lines) - 1 else gold, font=font_cap, anchor="mm")
-
-        draw.rectangle((0, HEIGHT - 8, int(prog * WIDTH), HEIGHT), fill=gold)
-        proc.stdin.write(frame.tobytes())
-
-    proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="ignore")
-    rc = proc.wait()
-    if rc != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 10000:
-        raise RuntimeError(f"FFmpeg render failed (rc={rc}): {err[-500:]}")
-
-    print(f"      -> Rendered {out_mp4} ({os.path.getsize(out_mp4) / (1024 * 1024):.2f} MB, {total_dur:.1f}s)", flush=True)
-
-
-def publish_reel_direct(video_path, caption):
-    print("[4/5] Uploading directly to Meta via Resumable Upload...", flush=True)
-    graph_host = "https://graph.instagram.com" if IG_TOKEN.startswith("IG") else "https://graph.facebook.com"
-    graph_base = f"{graph_host}/{GRAPH_VERSION}"
-
-    create_data = requests.post(
-        f"{graph_base}/{IG_USER_ID}/media",
-        data={
-            "media_type": "REELS",
-            "upload_type": "resumable",
-            "caption": caption,
-            "share_to_feed": "true",
-            "access_token": IG_TOKEN,
-        },
-        timeout=45,
-    ).json()
-    if "error" in create_data or not create_data.get("id"):
-        raise RuntimeError(f"Meta container failed: {create_data}")
-
-    creation_id = create_data["id"]
-    upload_uri = create_data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{creation_id}"
-
-    with open(video_path, "rb") as f:
-        video_bytes = f.read()
-
-    up_resp = requests.post(
-        upload_uri,
-        headers={
-            "Authorization": f"OAuth {IG_TOKEN}",
-            "offset": "0",
-            "file_size": str(len(video_bytes)),
-            "Content-Type": "application/octet-stream",
-        },
-        data=video_bytes,
-        timeout=240,
-    )
-    if up_resp.status_code >= 400:
-        raise RuntimeError(f"Meta upload failed (HTTP {up_resp.status_code}): {up_resp.text[:400]}")
-
-    print("[5/5] Waiting for Instagram processing & publishing...", flush=True)
-    status_url = f"{graph_base}/{creation_id}?fields=status_code,status&access_token={urllib.parse.quote(IG_TOKEN)}"
-    deadline = time.time() + 300
-    while time.time() < deadline:
-        time.sleep(8)
-        st_data = requests.get(status_url, timeout=30).json()
-        if "error" in st_data:
-            raise RuntimeError(f"Meta status error: {st_data}")
-        code = st_data.get("status_code")
-        print(f"      -> Status: {code}", flush=True)
-        if code == "FINISHED":
-            break
-        if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram processing failed: {st_data}")
-    else:
-        raise TimeoutError("Timed out waiting for Instagram video processing.")
-
-    pub_data = requests.post(
-        f"{graph_base}/{IG_USER_ID}/media_publish",
-        data={"creation_id": creation_id, "access_token": IG_TOKEN},
-        timeout=45,
-    ).json()
-    if "error" in pub_data or not pub_data.get("id"):
-        raise RuntimeError(f"Meta publish failed: {pub_data}")
-
-    print(f"SUCCESS! Published Reel ID: {pub_data['id']} to {HANDLE}", flush=True)
-
-
-def main():
-    require_secrets()
-    ep_num = load_episode_number()
-    story = build_episode_script(ep_num)
-    _, timings = build_voice_track(story, "voice.mp3")
-    render_goldammer_explainer(story, timings, "voice.mp3", "reel.mp4")
-    caption = (
-        f"{story['lines'][0]}\n\n{story['lines'][1]} {story['lines'][2]} {story['lines'][3]}\n\n"
-        f"{BRAND_NAME} ({HANDLE})\n#watches #horology #watchcollector #luxurywatches"
-    )
-    publish_reel_direct("reel.mp4", caption)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"FAILED: {exc}", file=sys.stderr, flush=True)
-        sys.exit(1)
+            ["ffmpeg",
