@@ -219,7 +219,7 @@ def call_github_models(prompt):
         )
         if r.ok:
             text = r.json()["choices"][0]["message"]["content"]
-            text = re.sub(r"```(?:json)?|```","",text).strip()
+            text = re.sub(r"(?:json)?|","",text).strip()
             return json.loads(text[text.find("{"):text.rfind("}")+1])
     except Exception as e:
         log("GitHub Models fallback: "+str(e))
@@ -496,7 +496,7 @@ def assemble(ep,visuals,voice_paths):
          "-shortest","-movflags","+faststart","reel.mp4"])
     return total
 
-```python
+python
 # ---------------- INSTAGRAM PUBLISHING ----------------
 
 def publish_reel(path,caption):
