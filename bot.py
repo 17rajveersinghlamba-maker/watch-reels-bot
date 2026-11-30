@@ -96,6 +96,18 @@ ARTICLE_DOMAINS = (
     "ablogtowatch.com",
 )
 
+KNOWN_WATCH_BRANDS = {
+    "rolex", "omega", "tudor", "seiko", "grand-seiko", "grand seiko", "citizen",
+    "orient", "tuseno", "tusenö", "fossil", "cartier", "longines", "tissot",
+    "hamilton", "casio", "g-shock", "gshock", "iwc", "breitling", "tag-heuer",
+    "tag heuer", "zenith", "patek", "audemars", "vacheron", "jaeger", "blancpain",
+    "breguet", "girard-perregaux", "panerai", "bell-ross", "bell ross", "sinn",
+    "damasko", "nomos", "junghans", "oris", "ball", "mido", "certina", "rado",
+    "bulova", "timex", "anoma", "f-p-journe", "journe", "laurent-ferrier", "laurent ferrier",
+    "mb-f", "de-bethune", "h-moser", "moser", "baltic", "farer", "christopher-ward",
+    "christopher ward", "halios", "zelos", "traska", "lorier", "serica", "atelier-wen",
+}
+
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
     "comparison", "banner", "header", "sponsor", "promo", "newsletter",
@@ -758,13 +770,14 @@ ARTICLE TEXT:
 def image_score(item, hint, title, view):
     meta = item.get("meta", "").lower()
     url = item.get("url", "").lower()
+    combined_meta = f"{meta} {url}"
     stop = {
         "the", "and", "for", "with", "from", "watch", "watches",
         "hodinkee", "look", "this", "that", "photo", "story", "news",
     }
     title_tokens = set(re.findall(r"[a-z0-9]{3,}", title.lower())) - stop
     hint_tokens = set(re.findall(r"[a-z0-9]{3,}", hint.lower())) - stop
-    meta_tokens = set(re.findall(r"[a-z0-9]{3,}", meta))
+    meta_tokens = set(re.findall(r"[a-z0-9]{3,}", combined_meta))
 
     score = 0
     if item.get("is_hero") or "hero" in url:
@@ -781,6 +794,12 @@ def image_score(item, hint, title, view):
         "workshop": {"workshop", "bench", "maker", "tools", "assembly"},
     }
     score += 3 * len(view_terms.get(view, set()) & meta_tokens)
+
+    # Penalize images whose URL/metadata explicitly names a conflicting watch brand/model
+    subject_blob = f"{title} {hint}".lower()
+    for brand in KNOWN_WATCH_BRANDS:
+        if brand in combined_meta and brand not in subject_blob:
+            score -= 150
 
     if any(term in meta for term in BAD_IMAGE_TERMS):
         score -= 100
@@ -803,12 +822,13 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
         if strict_hint:
             requirement = (
                 "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
-                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
+                f"the scene/hint ('{photo_hint}') without showing a different watch brand or model?"
             )
         else:
             requirement = (
-                "Does this image show the ACTUAL watch/subject of the article (even from a different "
-                "angle/view than the narration) rather than an unrelated watch brand/model or random photo?"
+                "Does this image show the ACTUAL watch/subject of the article rather than a "
+                "different watch brand/model (such as an unrelated brand in a multi-watch roundup) "
+                "or an unrelated photo?"
             )
 
         prompt = (
@@ -972,6 +992,8 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
     pool = []
 
     for item in ranked[:12]:
+        if image_score(item, hint, title, view) <= -100:
+            continue
         url = item.get("url", "")
         if not url or not is_photo_url(url):
             continue
@@ -1024,7 +1046,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
 
 
 def tts_mp3(text, output):
-    """Neural voiceover via edge-tts."""
+    """Neural voiceover via edge-tts with connection-drop retry and brief pacing."""
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
 
@@ -1034,7 +1056,7 @@ def tts_mp3(text, output):
             voices.append(voice)
 
     for voice in voices:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 cmd = ["edge-tts", "--voice", voice, "--text", spoken, "--write-media", str(output)]
                 if TTS_RATE:
@@ -1043,10 +1065,11 @@ def tts_mp3(text, output):
                     cmd.append(f"--pitch={TTS_PITCH}")
                 run(cmd, timeout=90)
                 if output.exists() and output.stat().st_size > 1000:
+                    time.sleep(0.8)
                     return
             except Exception as exc:
                 log.warning("edge-tts (%s) attempt %d failed: %s", voice, attempt + 1, exc)
-                time.sleep(2 * (attempt + 1))
+                time.sleep(2.5 * (attempt + 1))
 
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
@@ -1332,6 +1355,8 @@ def pick_grid_cell_image(articles, slot, used_urls, verified_cache, tmp_path):
     )
 
     for im, art_title in candidate_imgs[:14]:
+        if image_score(im, brand_q, art_title, "front") <= -100:
+            continue
         url = im.get("url", "")
         if not url or not is_photo_url(url) or url in used_urls:
             continue
