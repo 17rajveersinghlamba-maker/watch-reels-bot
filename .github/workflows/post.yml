@@ -1,69 +1,81 @@
-name: Auto Post Watch Reel
+
+name: THE CHRONO ARCHIVE
 
 on:
   workflow_dispatch:
-    inputs:
-      run_count:
-        description: "Number of Reels to generate and post (recommend 5-10)"
-        required: false
-        default: "8"
-      dry_run:
-        description: "Test render without posting to Instagram (true/false)"
-        required: false
-        default: "false"
   schedule:
-    - cron: "0 5 * * *"
+    - cron: "0 12,18 * * *"
 
 permissions:
-  contents: read
-  models: read
+  contents: write
+
+concurrency:
+  group: chrono-archive
+  cancel-in-progress: false
 
 jobs:
-  render-and-post:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 350
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Install ffmpeg and Python dependencies
+      - name: Install FFmpeg
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
-          pip install --upgrade pip
-          pip install edge-tts requests pillow
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
-      - name: Run watch Reel batch
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare directories and history
+        run: |
+          mkdir -p work reels
+          if [ ! -f history.json ]; then
+            echo '{"videos":{},"clips":[]}' > history.json
+          fi
+
+      - name: Run Chrono Archive
         env:
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          IG_TOKEN: ${{ secrets.IG_TOKEN }}
-          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
-          VOICE_NAME: "en-US-AndrewNeural"
-          OUTPUT_PATH: "output_reel.mp4"
-          ENABLE_SFX: "true"
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
-        run: |
-          COUNT="${{ inputs.run_count || '8' }}"
-          for i in $(seq 1 "$COUNT"); do
-            echo "=== Run $i of $COUNT ==="
-            python -u bot.py || echo "Run $i failed; continuing batch"
-            if [ "$i" -lt "$COUNT" ]; then
-              sleep $((90 + RANDOM % 60))
-            fi
-          done
+          GEMINI_MODEL: gemini-2.5-flash-lite
 
-      - name: Upload last rendered Reel and preview artifacts
+          CREATOR_CHANNEL_IDS: ${{ vars.CREATOR_CHANNEL_IDS }}
+
+          MAX_VIDEOS_PER_CHANNEL: "2"
+          MAX_CLIPS_PER_VIDEO: "2"
+          MIN_CLIP_SECONDS: "22"
+          MAX_CLIP_SECONDS: "45"
+
+          WHISPER_MODEL: "base"
+          MAX_TRANSCRIPT_CHARS: "24000"
+        run: python bot.py
+
+      - name: Upload rendered Reels
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: watch-reel-output
-          path: |
-            output_reel.mp4
-            storyboard.json
-            storyboard_sheet.png
+          name: chrono-archive-reels
+          path: reels/*.mp4
           if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save processing history
+        if: always()
+        run: |
+          git config user.name "chrono-archive-bot"
+          git config user.email "chrono-archive-bot@users.noreply.github.com"
+          git add history.json
+          git diff --cached --quiet || git commit -m "Update Chrono Archive history"
+          git push
