@@ -1,321 +1,677 @@
-import os, json, random, time, textwrap, asyncio, subprocess, requests
+import os
+import json
+import random
+import time
+import asyncio
+import subprocess
+import textwrap
+import requests
+
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 import edge_tts
 
-# ================= CONFIG =================
+# =========================================================
+# THE CHRONO ARCHIVE — AUTOMATIC REEL CREATOR
+# =========================================================
+
 IG_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
-GH_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 
-VERSION = os.getenv("GRAPH_VERSION", "v26.0")
-W, H = 1080, 1920
+GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v26.0")
 VOICE = "en-US-GuyNeural"
+
+W, H = 1080, 1920
+FPS = 30
 WORK = "work"
+
 os.makedirs(WORK, exist_ok=True)
 
 TOPICS = [
-    "Why the tourbillon was invented",
-    "The quartz crisis that nearly killed Swiss watchmaking",
-    "Why Rolex watches have the reputation they have",
-    "The weird history of the chronograph",
-    "How a mechanical watch actually keeps time",
-    "The story behind the GMT watch",
-    "Why watchmakers put jewels inside movements",
-    "The world's first wristwatch",
-    "Why the moonwatch went to the Moon",
+    "The tourbillon: the watch complication invented to fight gravity",
+    "The quartz crisis and how Switzerland almost lost watchmaking",
+    "The strange story of the first wristwatch",
+    "How a mechanical watch actually works",
+    "The invention of the chronograph",
+    "Why Rolex became a cultural phenomenon",
+    "The history of the dive watch",
+    "The watch that went to the Moon",
+    "How a GMT watch tracks two time zones",
+    "Why mechanical watches use jewels",
     "The mystery of the minute repeater",
-    "How the perpetual calendar works",
-    "Why watch movements have 28800 vibrations per hour",
-    "The battle between automatic and manual watches",
-    "The story of the dive watch",
-    "Why some watches cost more than houses",
-    "The history of the watch crown",
-    "The tiny balance wheel doing all the work",
-    "Why watches have 31 days when months don't",
-    "The watch complication nobody needs but everybody loves",
-    "How a watch can measure speed",
-    "Why the ticking sound isn't actually one second",
-    "The strange history of watchmaking patents",
-    "The world's thinnest mechanical watches",
-    "Why some watches run fast and some run slow",
-    "The secret behind a watch's power reserve",
+    "How perpetual calendars know the date",
+    "Why watch movements beat at different frequencies",
+    "The automatic rotor: a tiny spinning power plant",
+    "How a mainspring stores energy",
+    "The history of the watch escapement",
+    "Why a watch can gain or lose time",
+    "The weirdest watch complications ever invented",
+    "The story of the world's thinnest watches",
+    "Why some watches cost more than supercars",
+    "The watchmaking battle between Japan and Switzerland",
+    "How a chronograph measures elapsed time",
+    "The story of the helium escape valve",
+    "The history of the moonphase complication",
+    "The watch industry's most ridiculous inventions",
+    "Why vintage watches are so collectible",
+    "The invention that made pocket watches obsolete",
+    "How a watchmaker assembles a mechanical movement",
+    "The history of the iconic racing chronograph",
+    "What actually happens when you wind a watch"
 ]
 
-def run(cmd):
-    subprocess.run(cmd, check=True)
+# =========================================================
+# HELPERS
+# =========================================================
 
-def ask_gemini(prompt):
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_KEY secret is missing")
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    r = requests.post(url, params={"key": GEMINI_KEY}, json={
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.9}
-    }, timeout=120)
-    r.raise_for_status()
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+def cmd(args):
+    print("RUN:", " ".join(str(x) for x in args))
+    subprocess.run(args, check=True)
 
-def research(topic):
-    # Gather background from Wikipedia search and extract a useful article.
-    try:
-        sr = requests.get("https://en.wikipedia.org/w/api.php", params={
-            "action": "query", "list": "search", "srsearch": topic,
-            "format": "json"
-        }, timeout=30).json()
-        results = sr["query"]["search"]
-        if results:
-            title = results[0]["title"]
-            page = requests.get("https://en.wikipedia.org/w/api.php", params={
-                "action": "query", "prop": "extracts", "explaintext": 1,
-                "exchars": 6000, "titles": title, "format": "json"
-            }, timeout=30).json()
-            pages = page["query"]["pages"]
-            return list(pages.values())[0].get("extract", "")
-    except Exception as e:
-        print("Research warning:", e)
-    return ""
-
-def make_episode(topic, research_text):
-    prompt = f"""
-You are a hilarious, knowledgeable watch enthusiast making an Instagram Reel for THE CHRONO ARCHIVE.
-
-TOPIC: {topic}
-
-BACKGROUND RESEARCH:
-{research_text[:6000]}
-
-Create an original 45-60 second mini-documentary.
-Sound like a clever human talking to a friend, NOT a robot, advertiser, textbook, or AI.
-Use genuinely funny jokes, surprising facts, analogies, story and personality.
-Avoid fake facts. If unsure about a claim, leave it out.
-No generic "welcome back". No forced follow/like CTA.
-
-Return ONLY valid JSON:
-{{
- "title":"short punchy title",
- "caption":"Instagram caption with hashtags",
- "scenes":[
-  {{
-   "narration":"spoken natural narration, about 8-15 seconds",
-   "visual_query":"specific real-world photo search terms",
-   "screen_text":"short readable phrase, max 6 words"
-  }}
- ]
-}}
-Create 5 or 6 scenes. Give the story a strong hook, explain the problem, reveal the history, explain how it works, and end with a memorable payoff. Vary sentence length. Be funny but accurate.
-"""
-    raw = ask_gemini(prompt)
-    raw = raw.strip().replace("```json", "").replace("```", "")
-    data = json.loads(raw)
-    if not data.get("scenes"):
-        raise ValueError("Gemini returned no scenes")
-    return data
-
-def pixabay_photo(query):
-    if PIXABAY_KEY:
-        try:
-            r = requests.get("https://pixabay.com/api/", params={
-                "key": PIXABAY_KEY, "q": query, "image_type": "photo",
-                "orientation": "vertical", "safesearch": "true",
-                "per_page": 15
-            }, timeout=30)
-            r.raise_for_status()
-            hits = r.json().get("hits", [])
-            if hits:
-                hit = random.choice(hits)
-                url = hit.get("largeImageURL") or hit.get("webformatURL")
-                img = requests.get(url, timeout=40)
-                img.raise_for_status()
-                return Image.open(BytesIO(img.content)).convert("RGB")
-        except Exception as e:
-            print("Pixabay warning:", e)
-
-    # Wikimedia Commons fallback
-    try:
-        r = requests.get("https://commons.wikimedia.org/w/api.php", params={
-            "action": "query", "generator": "search", "gsrsearch": query,
-            "gsrnamespace": 6, "gsrlimit": 8,
-            "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 1200,
-            "format": "json
-        }, timeout=30).json()
-        pages = list(r.get("query", {}).get("pages", {}).values())
-        pages = [p for p in pages if p.get("imageinfo")]
-        if pages:
-            p = random.choice(pages)
-            url = p["imageinfo"][0].get("thumburl") or p["imageinfo"][0]["url"]
-            rr = requests.get(url, timeout=40)
-            rr.raise_for_status()
-            return Image.open(BytesIO(rr.content)).convert("RGB")
-    except Exception as e:
-        print("Commons fallback warning:", e)
-
-    # Last resort: create a clean cinematic graphic
-    img = Image.new("RGB", (W, H), (12, 16, 23))
-    d = ImageDraw.Draw(img)
-    for _ in range(80):
-        x, y = random.randint(0, W), random.randint(0, H)
-        rad = random.randint(2, 18)
-        d.ellipse((x-rad, y-rad, x+rad, y+rad), fill=(35, 42, 52))
-    d.ellipse((180, 520, 900, 1240), outline=(180, 145, 80), width=12)
-    d.ellipse((240, 580, 840, 1180), outline=(120, 120, 120), width=5)
-    return img
-
-def get_font(size):
-    for p in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+def get_font(size, bold=True):
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
-    ]:
+    ]
+    for p in paths:
         if os.path.exists(p):
             return ImageFont.truetype(p, size)
     return ImageFont.load_default()
 
-def prepare_image(img, text, path):
-    img = img.resize((W, H))
-    # Dark gradient overlay for legible text
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
-    for y in range(950, H):
-        alpha = min(210, int((y-950)*0.25))
-        od.line((0, y, W, y), fill=(0, 0, 0, alpha))
-    img = Image.alpha_composite(img.convert("RGBA"), overlay)
-    d = ImageDraw.Draw(img)
-    font = get_font(66)
-    lines = textwrap.wrap((text or "").upper(), width=23)[:3]
-    y = 1450
-    for line in lines:
-        box = d.textbbox((0, 0), line, font=font, stroke_width=2)
-        x = (W-(box[2]-box[0]))//2
-        d.text((x, y), line, font=font, fill=(255,255,255),
-               stroke_width=2, stroke_fill=(0,0,0))
-        y += 90
-    # brand mark
-    brandfont = get_font(38)
-    d.text((55, 65), "THE CHRONO ARCHIVE", font=brandfont,
-           fill=(220, 185, 110), stroke_width=1, stroke_fill=(0,0,0))
-    img.convert("RGB").save(path, quality=94)
+def clean_json(text):
+    text = text.strip()
+    text = text.replace("```json", "").replace("```", "").strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start:end+1]
+    return json.loads(text)
 
-async def create_voice(text, output):
-    communicate = edge_tts.Communicate(text, VOICE, rate="+3%", pitch="+0Hz")
+# =========================================================
+# RESEARCH
+# =========================================================
+
+def research_topic(topic):
+    print("Researching:", topic)
+    chunks = []
+
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": topic,
+                "format": "json"
+            },
+            headers={"User-Agent": "ChronoArchiveReelBot/1.0"},
+            timeout=30
+        )
+        r.raise_for_status()
+
+        results = r.json().get("query", {}).get("search", [])
+
+        for item in results[:3]:
+            title = item["title"]
+            page = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "explaintext": 1,
+                    "exchars": 3500,
+                    "titles": title,
+                    "format": "json"
+                },
+                headers={"User-Agent": "ChronoArchiveReelBot/1.0"},
+                timeout=30
+            )
+            page.raise_for_status()
+
+            pages = page.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                extract = p.get("extract", "")
+                if extract:
+                    chunks.append(extract)
+
+    except Exception as e:
+        print("Research fallback:", e)
+
+    return "\n\n".join(chunks)[:10000]
+
+# =========================================================
+# AI SCRIPT WRITER
+# =========================================================
+
+def generate_episode(topic, facts):
+    prompt = f"""
+You are the creative director, researcher, comedy writer and watch expert
+for THE CHRONO ARCHIVE, a watch-history Instagram documentary account.
+
+TOPIC:
+{topic}
+
+RESEARCH MATERIAL:
+{facts[:9000]}
+
+Write a fascinating 45-60 second mini-documentary.
+
+IMPORTANT STYLE:
+- Sound like a real watch enthusiast talking to a friend.
+- Be genuinely funny. Use clever jokes, unexpected comparisons and personality.
+- Do NOT sound like a school presentation or AI.
+- No "welcome back", "in today's video", or generic filler.
+- No fake quotes or invented historical facts.
+- Explain technical ideas so an ordinary person gets them.
+- Use a compelling opening hook.
+- Build a story, not a list of facts.
+- Finish with a memorable punchline, twist, or payoff.
+- Make every scene visually different.
+- Keep narration natural and easy to say out loud.
+
+Create 6 scenes.
+
+Return ONLY valid JSON in this format:
+{{
+"title": "short title",
+"caption": "caption and hashtags",
+"scenes": [
+ {{
+ "narration": "spoken narration for this scene",
+ "visual_query": "specific image search query for the visual",
+ "screen_text": "short bold overlay, maximum 6 words"
+ }}
+]}"""
+
+    if not GEMINI_KEY:
+        raise RuntimeError("GEMINI_KEY secret is missing")
+
+    models = [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash"
+    ]
+
+    for model in models:
+        try:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/"
+                f"models/{model}:generateContent"
+            )
+
+            response = requests.post(
+                url,
+                params={"key": GEMINI_KEY},
+                json={
+                    "contents": [
+                        {"parts": [{"text": prompt}]}
+                    ],
+                    "generationConfig": {
+                        "temperature": 0.9,
+                        "responseMimeType": "application/json"
+                    }
+                },
+                timeout=120
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+            raw = result["candidates"][0]["content"]["parts"][0]["text"]
+            episode = clean_json(raw)
+
+            if len(episode.get("scenes", [])) >= 4:
+                return episode
+
+        except Exception as e:
+            print("AI model failed:", model, e)
+
+    raise RuntimeError("AI script generation failed with all models")
+
+# =========================================================
+# VISUAL SOURCES
+# =========================================================
+
+def download_image(url):
+    r = requests.get(url, timeout=45, headers={
+        "User-Agent": "ChronoArchiveBot/1.0"
+    })
+    r.raise_for_status()
+    img = Image.open(BytesIO(r.content)).convert("RGB")
+    return img
+
+def pixabay_image(query):
+    if not PIXABAY_KEY:
+        return None
+
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/",
+            params={
+                "key": PIXABAY_KEY,
+                "q": query,
+                "image_type": "photo",
+                "orientation": "vertical",
+                "safesearch": "true",
+                "per_page": 20
+            },
+            timeout=30
+        )
+        r.raise_for_status()
+
+        hits = r.json().get("hits", [])
+        if not hits:
+            return None
+
+        hit = random.choice(hits)
+        url = hit.get("largeImageURL") or hit.get("webformatURL")
+        if url:
+            return download_image(url)
+
+    except Exception as e:
+        print("Pixabay failed:", e)
+
+    return None
+
+def commons_image(query):
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrnamespace": 6,
+                "gsrlimit": 12,
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": 1200,
+                "format": "json"
+            },
+            headers={"User-Agent": "ChronoArchiveBot/1.0"},
+            timeout=30
+        )
+        r.raise_for_status()
+
+        pages = list(r.json().get("query", {}).get("pages", {}).values())
+        valid = [p for p in pages if p.get("imageinfo")]
+
+        if not valid:
+            return None
+
+        p = random.choice(valid)
+        info = p["imageinfo"][0]
+        url = info.get("thumburl") or info.get("url")
+
+        if url:
+            return download_image(url)
+
+    except Exception as e:
+        print("Wikimedia failed:", e)
+
+    return None
+
+def fallback_art(query):
+    # Stylized mechanical-watch-inspired background when image APIs fail.
+    img = Image.new("RGB", (W, H), (11, 15, 22))
+    d = ImageDraw.Draw(img)
+
+    for _ in range(110):
+        x = random.randint(0, W)
+        y = random.randint(0, H)
+        rad = random.randint(2, 16)
+        d.ellipse(
+            (x-rad, y-rad, x+rad, y+rad),
+            fill=(random.randint(20, 48), 35, 40)
+        )
+
+    cx, cy = W//2, H//2
+    d.ellipse((cx-360, cy-360, cx+360, cy+360),
+              outline=(190, 145, 65), width=12)
+    d.ellipse((cx-280, cy-280, cx+280, cy+280),
+              outline=(100, 120, 130), width=5)
+
+    for a in range(0, 360, 30):
+        import math
+        rad = math.radians(a)
+        x1 = cx + int(310*math.cos(rad))
+        y1 = cy + int(310*math.sin(rad))
+        x2 = cx + int(340*math.cos(rad))
+        y2 = cy + int(340*math.sin(rad))
+        d.line((x1, y1, x2, y2), fill=(200, 170, 100), width=5)
+
+    d.line((cx, cy, cx+130, cy-180), fill=(225, 220, 205), width=12)
+    d.line((cx, cy, cx-170, cy+70), fill=(225, 220, 205), width=9)
+    d.ellipse((cx-15, cy-15, cx+15, cy+15), fill=(220, 180, 100))
+
+    return img
+
+def get_visual(query):
+    img = pixabay_image(query)
+    if img:
+        return img
+
+    img = commons_image(query)
+    if img:
+        return img
+
+    return fallback_art(query)
+
+# =========================================================
+# VISUAL DESIGN / TEXT
+# =========================================================
+
+def fit_background(img):
+    img = img.convert("RGB")
+    iw, ih = img.size
+    scale = max(W/iw, H/ih)
+    nw, nh = int(iw*scale), int(ih*scale)
+    img = img.resize((nw, nh))
+    left = (nw-W)//2
+    top = (nh-H)//2
+    return img.crop((left, top, left+W, top+H))
+
+def draw_overlay(img, screen_text, scene_number):
+    img = fit_background(img).convert("RGBA")
+
+    # Dark lower gradient
+    gradient = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(gradient)
+
+    for y in range(900, H):
+        alpha = min(220, int((y-900)*0.24))
+        gd.line((0, y, W, y), fill=(0, 0, 0, alpha))
+
+    img = Image.alpha_composite(img, gradient)
+    d = ImageDraw.Draw(img)
+
+    # Brand
+    brand_font = get_font(36)
+    d.text(
+        (60, 70),
+        "THE CHRONO ARCHIVE",
+        font=brand_font,
+        fill=(225, 188, 120),
+        stroke_width=2,
+        stroke_fill=(0, 0, 0)
+    )
+
+    # Scene indicator
+    small_font = get_font(30)
+    d.text(
+        (60, 140),
+        f"EPISODE  /  {scene_number:02d}",
+        font=small_font,
+        fill=(230, 230, 230)
+    )
+
+    # Main text
+    font = get_font(76)
+    words = (screen_text or "").upper()
+    lines = textwrap.wrap(words, width=20)[:3]
+    y = 1440
+
+    for line in lines:
+        box = d.textbbox((0, 0), line, font=font, stroke_width=3)
+        tw = box[2]-box[0]
+        x = (W-tw)//2
+
+        d.text(
+            (x, y),
+            line,
+            font=font,
+            fill=(255, 255, 255),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0)
+        )
+        y += 100
+
+    return img.convert("RGB")
+
+# =========================================================
+# VOICE AND VIDEO
+# =========================================================
+
+async def make_voice(text, output):
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=VOICE,
+        rate="+3%",
+        pitch="+0Hz"
+    )
     await communicate.save(output)
 
-def make_scene(image_path, audio_path, out_path):
-    # determine narration length from audio
-    probe = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", audio_path
-    ]).decode().strip()
-    dur = max(4.0, float(probe) + 0.4)
-    frames = int(dur * 30)
-    run([
-        "ffmpeg", "-y", "-loop", "1", "-i", image_path, "-i", audio_path,
-        "-vf", f"scale=1200:2134,zoompan=z='min(zoom+0.00045,1.12)':d={frames}:s=1080x1920:fps=30,format=yuv420p",
-        "-r", "30", "-t", str(dur), "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "24", "-c:a", "aac", "-b:a", "128k", "-shortest", out_path
+def audio_duration(path):
+    result = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        path
     ])
-    return dur
+    return float(result.decode().strip())
 
-def render_episode(scenes):
-    clips = []
-    total = 0
+def render_scene(image_path, audio_path, output_path):
+    duration = audio_duration(audio_path) + 0.25
+    frames = max(60, int(duration*FPS))
+
+    cmd([
+        "ffmpeg", "-y",
+        "-loop", "1",
+        "-i", image_path,
+        "-i", audio_path,
+        "-vf",
+        (
+            f"scale=1200:2134,"
+            f"zoompan=z='min(zoom+0.00035,1.12)':"
+            f"d={frames}:s=1080x1920:fps={FPS},"
+            f"format=yuv420p"
+        ),
+        "-r", str(FPS),
+        "-t", str(duration),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-c:a", "aac",
+        "-b:a", "160k",
+        "-shortest",
+        output_path
+    ])
+
+    return duration
+
+def render_all_scenes(scenes):
+    clip_paths = []
+
     for i, scene in enumerate(scenes):
-        print(f"Rendering scene {i+1}/{len(scenes)}")
-        img = pixabay_photo(scene.get("visual_query", "luxury mechanical watch close up"))
-        imgpath = f"{WORK}/img{i}.jpg"
-        audiopath = f"{WORK}/voice{i}.mp3"
-        clip = f"{WORK}/clip{i}.mp4"
-        prepare_image(img, scene.get("screen_text", ""), imgpath)
-        asyncio.run(create_voice(scene["narration"], audiopath))
-        total += make_scene(imgpath, audiopath, clip)
-        clips.append(clip)
+        print(f"Scene {i+1}/{len(scenes)}")
 
-    with open(f"{WORK}/concat.txt", "w") as f:
-        for c in clips:
-            f.write(f"file '{os.path.abspath(c)}'\n")
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0",
-         "-i", f"{WORK}/concat.txt", "-c", "copy", f"{WORK}/reel.mp4"])
-    print(f"Finished video: {total:.1f}s")
-    return f"{WORK}/reel.mp4"
+        narration = scene.get("narration", "").strip()
+        query = scene.get("visual_query", "mechanical wristwatch macro photography")
+        screen_text = scene.get("screen_text", "")
 
-def publish_reel(video, caption):
+        if not narration:
+            continue
+
+        image = get_visual(query)
+        image = draw_overlay(image, screen_text, i+1)
+
+        image_path = f"{WORK}/image_{i}.jpg"
+        audio_path = f"{WORK}/audio_{i}.mp3"
+        clip_path = f"{WORK}/scene_{i}.mp4"
+
+        image.save(image_path, quality=94)
+
+        asyncio.run(make_voice(narration, audio_path))
+        render_scene(image_path, audio_path, clip_path)
+
+        clip_paths.append(clip_path)
+
+    if len(clip_paths) < 4:
+        raise RuntimeError("Not enough scenes rendered")
+
+    concat_file = f"{WORK}/concat.txt"
+
+    with open(concat_file, "w", encoding="utf-8") as f:
+        for path in clip_paths:
+            f.write("file '" + os.path.abspath(path) + "'\n")
+
+    final_video = f"{WORK}/final_reel.mp4"
+
+    cmd([
+        "ffmpeg", "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", concat_file,
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        final_video
+    ])
+
+    print("Final video:", final_video)
+    print("Video length:", audio_duration(final_video))
+    return final_video
+
+# =========================================================
+# INSTAGRAM REEL UPLOAD
+# =========================================================
+
+def publish(video_path, caption):
     if not IG_ID or not IG_TOKEN:
-        raise RuntimeError("IG_USER_ID or IG_TOKEN missing")
+        raise RuntimeError("Instagram credentials missing")
 
-    base = f"https://graph.facebook.com/{VERSION}"
-    size = os.path.getsize(video)
+    base = f"https://graph.facebook.com/{GRAPH_VERSION}"
+    file_size = os.path.getsize(video_path)
 
-    # Start resumable Reel upload session
-    r = requests.post(f"{base}/{IG_ID}/media", data={
-        "media_type": "REELS",
-        "upload_type": "resumable",
-        "caption": caption,
-        "share_to_feed": "true",
-        "access_token": IG_TOKEN
-    }, timeout=60)
-    print("Container response:", r.text)
+    # Create resumable upload container
+    r = requests.post(
+        f"{base}/{IG_ID}/media",
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": IG_TOKEN
+        },
+        timeout=90
+    )
+
+    print("Create container:", r.text)
     r.raise_for_status()
-    container = r.json()["id"]
 
-    # Upload file directly to Meta's upload endpoint
-    upload_url = f"https://rupload.facebook.com/ig-api-upload/{VERSION}/{container}"
-    with open(video, "rb") as f:
-        upload = requests.post(upload_url, headers={
-            "Authorization": f"OAuth {IG_TOKEN}",
-            "offset": "0",
-            "file_size": str(size),
-            "Content-Type": "video/mp4"
-        }, data=f, timeout=300)
-    print("Upload response:", upload.text)
+    data = r.json()
+    container_id = data.get("id")
+    upload_uri = data.get("uri")
+
+    if not container_id or not upload_uri:
+        raise RuntimeError(
+            "Meta did not return upload container ID and URI: "
+            + json.dumps(data)
+        )
+
+    # Upload binary to returned Meta URI
+    with open(video_path, "rb") as f:
+        upload = requests.post(
+            upload_uri,
+            headers={
+                "Authorization": f"OAuth {IG_TOKEN}",
+                "offset": "0",
+                "file_size": str(file_size),
+                "Content-Type": "application/octet-stream"
+            },
+            data=f,
+            timeout=300
+        )
+
+    print("Upload:", upload.status_code, upload.text)
     upload.raise_for_status()
 
-    # Wait for processing
-    for attempt in range(30):
-        status = requests.get(f"{base}/{container}", params={
-            "fields": "status_code,status",
-            "access_token": IG_TOKEN
-        }, timeout=60)
-        status.raise_for_status()
-        info = status.json()
-        print("Processing:", info)
-        code = info.get("status_code")
-        if code == "FINISHED":
-            break
-        if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram processing failed: {info}")
-        time.sleep(10)
-    else:
-        raise TimeoutError("Instagram video processing timed out")
+    # Wait for Instagram processing
+    for attempt in range(36):
+        status_response = requests.get(
+            f"{base}/{container_id}",
+            params={
+                "fields": "status_code,status",
+                "access_token": IG_TOKEN
+            },
+            timeout=60
+        )
 
-    # Publish
-    r = requests.post(f"{base}/{IG_ID}/media_publish", data={
-        "creation_id": container,
-        "access_token": IG_TOKEN
-    }, timeout=120)
-    print("Publish response:", r.text)
-    r.raise_for_status()
-    return r.json().get("id")
+        status_response.raise_for_status()
+        status = status_response.json()
+
+        print(f"Processing attempt {attempt+1}:", status)
+
+        if status.get("status_code") == "FINISHED":
+            break
+
+        if status.get("status_code") in ("ERROR", "EXPIRED"):
+            raise RuntimeError("Instagram processing error: " + str(status))
+
+        time.sleep(10)
+
+    else:
+        raise TimeoutError("Instagram processing timed out")
+
+    # Publish finished Reel
+    response = requests.post(
+        f"{base}/{IG_ID}/media_publish",
+        data={
+            "creation_id": container_id,
+            "access_token": IG_TOKEN
+        },
+        timeout=120
+    )
+
+    print("Publish:", response.text)
+    response.raise_for_status()
+
+    return response.json()
+
+# =========================================================
+# MAIN
+# =========================================================
 
 def main():
-    print("=== THE CHRONO ARCHIVE AUTOMATIC REEL BOT ===")
+    print("="*50)
+    print("THE CHRONO ARCHIVE REEL BOT")
+    print("="*50)
+
     topic = random.choice(TOPICS)
-    print("Topic:", topic)
+    print("Chosen topic:", topic)
 
-    facts = research(topic)
-    print("Research length:", len(facts))
-    episode = make_episode(topic, facts)
+    research = research_topic(topic)
+    print("Research collected:", len(research), "characters")
 
-    scenes = episode["scenes"][:7]
+    episode = generate_episode(topic, research)
+    scenes = episode.get("scenes", [])[:7]
+
     if len(scenes) < 4:
-        raise RuntimeError("Episode needs at least 4 scenes")
+        raise RuntimeError("AI created fewer than 4 scenes")
 
-    caption = episode.get("caption", f"{episode.get('title', topic)}\\n\\n#watchmaking #watches #horology #thechronoarchive")
-    video = render_episode(scenes)
+    title = episode.get("title", topic)
+    caption = episode.get(
+        "caption",
+        f"{title}\n\n#watchmaking #horology #watches #thechronoarchive"
+    )
 
-    print("Video ready. Publishing...")
-    media_id = publish_reel(video, caption)
-    print("SUCCESS! Instagram media ID:", media_id)
+    print("Episode:", title)
+    print("Scenes:", len(scenes))
+
+    video = render_all_scenes(scenes)
+
+    print("Publishing Reel...")
+    result = publish(video, caption)
+
+    print("="*50)
+    print("SUCCESS — REEL PUBLISHED")
+    print("Instagram media ID:", result.get("id"))
+    print("="*50)
 
 if __name__ == "__main__":
     main()
