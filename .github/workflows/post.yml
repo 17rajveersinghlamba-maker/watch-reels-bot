@@ -1,4 +1,4 @@
-name: post
+name: THE CHRONO ARCHIVE
 
 on:
   workflow_dispatch:
@@ -12,68 +12,89 @@ on:
         description: "How many posts (1-10)"
         type: string
         default: "1"
-      publish:
-        description: "Publish to Instagram"
-        type: boolean
-        default: true
       topic_query:
-        description: "Reel topic (reel mode only)"
+        description: "Optional topic (reel: Hodinkee match, grid: theme)"
         type: string
         default: ""
+      publish:
+        description: "Post to Instagram"
+        type: boolean
+        default: true
   schedule:
-    - cron: "0 14 * * *"
+    - cron: "0 12,18 * * *"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: chrono-post
+  group: chrono-archive
   cancel-in-progress: false
 
 jobs:
-  post:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
-      POST_COUNT: ${{ github.event.inputs.count || '1' }}
-      REEL_COUNT: ${{ github.event.inputs.count || '1' }}
-      PUBLISH: ${{ github.event.inputs.publish || 'true' }}
-      TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
-      IG_USER_ID: ${{ secrets.IG_USER_ID }}
-      IG_TOKEN: ${{ secrets.IG_TOKEN }}
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TTS_VOICE: en-US-AndrewNeural
-      TTS_RATE: "+3%"
-      TTS_PITCH: "-2Hz"
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: System deps
+      - name: Install FFmpeg and fonts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
 
-      - name: Python deps
-        run: pip install requests pillow edge-tts
-
-      - name: Run
+      - name: Install Python packages
         run: |
-          mkdir -p out
-          if [ "$CONTENT_MODE" = "grid" ]; then
-            python grid.py
+          python -m pip install --upgrade pip
+          pip install requests pillow edge-tts
+
+      - name: Prepare public release URL if IG secrets are set
+        id: ig_prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
+        run: |
+          if [ -n "$IG_USER_ID" ] && [ -n "$IG_ACCESS_TOKEN" ]; then
+            gh release create latest-reel --repo "$REPO" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
+            echo "base_url=https://github.com/$REPO/releases/download/latest-reel" >> "$GITHUB_OUTPUT"
           else
-            python bot.py
+            echo "base_url=" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Run bot
+        env:
+          CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
+          REEL_COUNT: ${{ github.event.inputs.count || '1' }}
+          TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
+          PUBLISH: ${{ github.event.inputs.publish || 'true' }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          TTS_VOICE: en-US-AndrewNeural
+          TTS_RATE: "+3%"
+          TTS_PITCH: "-2Hz"
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
+          GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
+          PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python -u bot.py
+
+      - name: Upload artifact
         if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: output
-          path: out/
+          name: chrono-archive-output
+          path: |
+            reels/*.mp4
+            reels/*.jpg
+            reels/*.json
           if-no-files-found: ignore
