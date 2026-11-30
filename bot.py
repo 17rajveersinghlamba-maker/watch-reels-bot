@@ -3,18 +3,22 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
-import textwrap
 import time
+import textwrap
+from datetime import datetime, timezone, timedelta
 from io import BytesIO
+from urllib.parse import quote
 
 import edge_tts
 import requests
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# =========================================================
-# THE CHRONO ARCHIVE — AUTOMATIC REEL CREATOR
-# =========================================================
+# ============================================================
+# THE CHRONO ARCHIVE — AUTONOMOUS HOROLOGY DOCUMENTARY ENGINE
+# ============================================================
 
 IG_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
@@ -22,177 +26,191 @@ GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
 GH_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 TOPIC = os.getenv("TOPIC", "").strip()
-
 GRAPH_VERSION = os.getenv("GRAPH_VERSION", "v24.0").strip()
 VOICE = os.getenv("VOICE_NAME", "en-US-GuyNeural").strip()
 DRY_RUN = os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 
-W, H = 1080, 1920
-FPS = 30
+W, H, FPS = 1080, 1920, 30
 WORK = "work"
-
 os.makedirs(WORK, exist_ok=True)
 
-TOPICS = [
-    "The tourbillon: the watch complication invented to fight gravity",
-    "The quartz crisis and how Switzerland almost lost watchmaking",
-    "The strange story of the first wristwatch",
-    "How a mechanical watch actually works",
-    "The invention of the chronograph",
-    "Why Rolex became a cultural phenomenon",
-    "The history of the dive watch",
-    "The watch that went to the Moon",
-    "How a GMT watch tracks two time zones",
-    "Why mechanical watches use jewels",
-    "The mystery of the minute repeater",
-    "How perpetual calendars know the date",
-    "Why watch movements beat at different frequencies",
-    "The automatic rotor: a tiny spinning power plant",
-    "How a mainspring stores energy",
-    "The history of the watch escapement",
-    "Why a watch can gain or lose time",
-    "The weirdest watch complications ever invented",
-    "The story of the world's thinnest watches",
-    "Why some watches cost more than supercars",
-    "The watchmaking battle between Japan and Switzerland",
-    "How a chronograph measures elapsed time",
-    "The story of the helium escape valve",
-    "The history of the moonphase complication",
-    "The watch industry's most ridiculous inventions",
-    "Why vintage watches are so collectible",
-    "The invention that made pocket watches obsolete",
-    "How a watchmaker assembles a mechanical movement",
-    "The history of the iconic racing chronograph",
-    "What actually happens when you wind a watch",
+TIMEOUT = 35
+UA = {"User-Agent": "TheChronoArchive/2.0 (documentary research bot)"}
+SESSION = requests.Session()
+SESSION.headers.update(UA)
+
+# ============================================================
+# RECENT TOPIC DISCOVERY — NO STATIC TOPIC ROTATION
+# ============================================================
+
+NEWS_SEARCHES = [
+    "watchmaking horology watch industry news",
+    "new watch releases independent watchmaker",
+    "watch brand announcement complication",
+    "watch industry auction record vintage watch",
+    "watchmaking innovation movement technology",
+    "watch restoration discovery historical watch",
+    "Swiss watch industry recent news",
 ]
 
-# =========================================================
-# HELPERS
-# =========================================================
+def get_recent_watch_stories():
+    """Discover recent stories from multiple RSS feeds and search sources."""
+    stories = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=21)
 
-def log(msg):
-    print(msg, flush=True)
-
-
-def cmd(args):
-    log("RUN: " + " ".join(str(x) for x in args))
-    subprocess.run(args, check=True)
-
-
-def get_font(size, bold=True):
-    paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    rss_feeds = [
+        "https://news.google.com/rss/search?q=watchmaking+horology+when%3A21d&hl=en-CA&gl=CA&ceid=CA%3Aen",
+        "https://news.google.com/rss/search?q=watch+industry+new+release+when%3A21d&hl=en-CA&gl=CA&ceid=CA%3Aen",
+        "https://news.google.com/rss/search?q=independent+watchmaker+when%3A21d&hl=en-CA&gl=CA&ceid=CA%3Aen",
+        "https://news.google.com/rss/search?q=mechanical+watch+innovation+when%3A21d&hl=en-CA&gl=CA&ceid=CA%3Aen",
     ]
-    for p in paths:
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
+
+    for feed in rss_feeds:
+        try:
+            r = SESSION.get(feed, timeout=TIMEOUT)
+            r.raise_for_status()
+
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(r.content)
+
+            for item in root.findall(".//item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                desc = (item.findtext("description") or "").strip()
+
+                if not title or not link:
+                    continue
+
+                try:
+                    from email.utils import parsedate_to_datetime
+                    dt = parsedate_to_datetime(pub).astimezone(timezone.utc)
+                except Exception:
+                    dt = datetime.now(timezone.utc)
+
+                if dt < cutoff:
+                    continue
+
+                clean_desc = re.sub(r"<[^>]+>", " ", desc)
+                clean_desc = re.sub(r"\s+", " ", clean_desc).strip()
+
+                stories.append({
+                    "title": title,
+                    "url": link,
+                    "published": dt.isoformat(),
+                    "description": clean_desc[:700],
+                    "source": "Google News RSS",
+                })
+        except Exception as e:
+            print(f"RSS discovery warning: {e}", flush=True)
+
+    # Deduplicate by normalized title
+    seen = set()
+    unique = []
+    for story in stories:
+        key = re.sub(r"[^a-z0-9]", "", story["title"].lower())[:90]
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(story)
+
+    unique.sort(key=lambda s: s["published"], reverse=True)
+    print(f"Recent story candidates discovered: {len(unique)}", flush=True)
+    return unique[:60]
 
 
-def clean_json(text):
-    text = (text or "").strip()
-    text = text.replace("```json", "").replace("```", "").strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start >= 0 and end > start:
-        text = text[start:end + 1]
-    return json.loads(text)
+# ============================================================
+# RESEARCH — OPEN WEB ARTICLES + WIKIPEDIA
+# ============================================================
 
-
-# =========================================================
-# RESEARCH
-# =========================================================
-
-def research_topic(topic):
-    log(f"Researching: {topic}")
-    chunks = []
-
+def fetch_article_text(url):
     try:
-        r = requests.get(
+        from bs4 import BeautifulSoup
+
+        r = SESSION.get(url, timeout=TIMEOUT)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+            tag.decompose()
+
+        text = soup.get_text(" ", strip=True)
+        return re.sub(r"\s+", " ", text)[:6000]
+    except Exception as e:
+        print(f"Article extraction skipped: {e}", flush=True)
+        return ""
+
+
+def research_story(story):
+    parts = []
+    parts.append(
+        "NEWS STORY:\n"
+        + story["title"]
+        + "\nPublished: "
+        + story["published"]
+        + "\nURL: "
+        + story["url"]
+        + "\n"
+        + story["description"]
+    )
+
+    article = fetch_article_text(story["url"])
+    if article:
+        parts.append("ARTICLE TEXT:\n" + article)
+
+    # Wikipedia contextual research
+    try:
+        r = SESSION.get(
             "https://en.wikipedia.org/w/api.php",
             params={
                 "action": "query",
                 "list": "search",
-                "srsearch": topic,
+                "srsearch": story["title"],
                 "format": "json",
             },
-            headers={"User-Agent": "ChronoArchiveReelBot/1.0"},
-            timeout=30,
+            timeout=TIMEOUT,
         )
         r.raise_for_status()
-        results = r.json().get("query", {}).get("search", [])
-
-        for item in results[:3]:
-            title = item["title"]
-            page = requests.get(
+        hits = r.json().get("query", {}).get("search", [])
+        for hit in hits[:2]:
+            p = SESSION.get(
                 "https://en.wikipedia.org/w/api.php",
                 params={
                     "action": "query",
                     "prop": "extracts",
                     "explaintext": 1,
-                    "exchars": 3500,
-                    "titles": title,
+                    "exchars": 2500,
+                    "titles": hit["title"],
                     "format": "json",
                 },
-                headers={"User-Agent": "ChronoArchiveReelBot/1.0"},
-                timeout=30,
+                timeout=TIMEOUT,
             )
-            page.raise_for_status()
-            pages = page.json().get("query", {}).get("pages", {})
-            for p in pages.values():
-                extract = p.get("extract", "")
-                if extract:
-                    chunks.append(extract)
-
+            p.raise_for_status()
+            pages = p.json().get("query", {}).get("pages", {})
+            for page in pages.values():
+                if page.get("extract"):
+                    parts.append("HISTORICAL CONTEXT:\n" + page["extract"])
     except Exception as e:
-        log(f"Research fallback: {e}")
+        print(f"Wikipedia context unavailable: {e}", flush=True)
 
-    return "\n\n".join(chunks)[:10000]
-
-
-# =========================================================
-# AI SCRIPT WRITER
-# =========================================================
-
-def build_prompt(topic, facts):
-    return f"""
-You are the creative director, researcher, and watch nerd for THE CHRONO ARCHIVE,
-a sharp Instagram Reels horology series.
-
-TOPIC:
-{topic}
-
-RESEARCH MATERIAL:
-{facts[:8000]}
-
-Write an engaging 30-45 second script with 5 to 6 scenes.
-Rules:
-- Open immediately with a surprising fact, hook, or myth-bust (never "welcome back" or "in today's video").
-- Explain real watch mechanics, history, or design clearly without robotic textbook phrasing.
-- Each scene's "narration" should be 10-18 natural spoken words.
-- Each scene's "visual_query" MUST be 1-2 simple English words for Pixabay image search (e.g. "watch", "gears", "clock", "metal", "time").
-- Each scene's "screen_text" must be punchy uppercase, max 5 words.
-- End with a memorable takeaway.
-
-Return ONLY valid JSON:
-{{
-  "title": "short 3-6 word title",
-  "caption": "2-3 sentence caption with a real takeaway and hashtags",
-  "scenes": [
-    {{
-      "narration": "spoken line",
-      "visual_query": "watch",
-      "screen_text": "SHORT PUNCHY TEXT"
-    }}
-  ]
-}}"""
+    return "\n\n".join(parts)[:12000]
 
 
-def call_github_models(prompt):
+# ============================================================
+# AI PROVIDERS
+# ============================================================
+
+def clean_json(raw):
+    raw = (raw or "").strip()
+    raw = re.sub(r"```(?:json)?", "", raw).strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("AI response contained no JSON object")
+    return json.loads(raw[start:end + 1])
+
+
+def github_ai(prompt):
     if not GH_TOKEN:
-        log("GH_MODELS_TOKEN is empty; skipping GitHub Models.")
         return None
 
     models = [
@@ -200,396 +218,681 @@ def call_github_models(prompt):
         "openai/gpt-4.1-mini",
         "meta/Llama-3.3-70B-Instruct",
     ]
-    headers = {
-        "Authorization": f"Bearer {GH_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "Content-Type": "application/json",
-    }
 
     for model in models:
-        if not model:
-            continue
         try:
-            r = requests.post(
+            r = SESSION.post(
                 "https://models.github.ai/inference/chat/completions",
-                headers=headers,
+                headers={
+                    "Authorization": f"Bearer {GH_TOKEN}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": "application/json",
+                },
                 json={
                     "model": model,
-                    "temperature": 0.8,
+                    "temperature": 0.9,
                     "messages": [{"role": "user", "content": prompt}],
                 },
-                timeout=60,
+                timeout=90,
             )
-            if r.status_code != 200 or not r.text.strip():
-                log(f"GitHub Models [{model}] HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code != 200:
+                print(f"GitHub Models {model}: HTTP {r.status_code} {r.text[:250]}", flush=True)
                 continue
-            data = r.json()
-            raw = data["choices"][0]["message"]["content"]
-            ep = clean_json(raw)
-            if isinstance(ep, dict) and len(ep.get("scenes", [])) >= 4:
-                log(f"AI script generated via GitHub Models [{model}].")
+            ep = clean_json(r.json()["choices"][0]["message"]["content"])
+            if isinstance(ep, dict):
+                print(f"Script created by {model}", flush=True)
                 return ep
         except Exception as e:
-            log(f"GitHub Models [{model}] error: {e}")
-
+            print(f"GitHub AI error {model}: {e}", flush=True)
     return None
 
 
-def call_gemini(prompt):
+def gemini_ai(prompt):
     if not GEMINI_KEY:
-        log("GEMINI_KEY is empty; skipping Gemini.")
         return None
 
-    for model in ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"):
+    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            r = requests.post(
+            r = SESSION.post(
                 url,
                 params={"key": GEMINI_KEY},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
-                        "temperature": 0.85,
+                        "temperature": 0.9,
                         "responseMimeType": "application/json",
                     },
                 },
                 timeout=90,
             )
-            if r.status_code != 200 or not r.text.strip():
-                log(f"Gemini [{model}] HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code != 200:
+                print(f"Gemini {model}: HTTP {r.status_code} {r.text[:250]}", flush=True)
                 continue
-            raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            ep = clean_json(raw)
-            if isinstance(ep, dict) and len(ep.get("scenes", [])) >= 4:
-                log(f"AI script generated via Gemini [{model}].")
+            ep = clean_json(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+            if isinstance(ep, dict):
+                print(f"Script created by Gemini {model}", flush=True)
                 return ep
         except Exception as e:
-            log(f"Gemini [{model}] error: {e}")
-
+            print(f"Gemini error {model}: {e}", flush=True)
     return None
 
 
-def fallback_episode(topic, facts):
-    clean_fact = " ".join((facts or "").split())[:160]
+def pick_story(stories):
+    if not stories:
+        return None
+
+    candidates = stories[:30]
+    prompt = f"""
+You are the editorial chief of THE CHRONO ARCHIVE, an elite watchmaking documentary Reels account.
+
+Choose ONE real, genuinely interesting, RECENT story from these candidates.
+Prioritize:
+- actual recent announcements, discoveries, controversies, records, innovations, launches
+- stories with a surprising angle and a strong visual explanation
+- stories viewers would genuinely care about
+- avoid generic product listing articles, SEO fluff, duplicates, and boring press releases
+- do not invent a story or facts beyond candidate information
+
+Return JSON only:
+{{"index":0,"reason":"short editorial reason","angle":"specific storytelling angle"}}
+
+Candidates:
+{json.dumps(candidates, ensure_ascii=False)}
+"""
+    ep = gemini_ai(prompt) or github_ai(prompt)
+    if ep:
+        try:
+            idx = int(ep.get("index", 0))
+            idx = max(0, min(idx, len(candidates) - 1))
+            selected = candidates[idx]
+            selected["editorial_reason"] = str(ep.get("reason", ""))
+            selected["angle"] = str(ep.get("angle", ""))
+            return selected
+        except Exception:
+            pass
+
+    # Fallback: pick newest candidate, not a hardcoded topic
+    return candidates[0]
+
+
+def make_script(story, research):
+    prompt = f"""
+You write exceptional short horology documentaries for THE CHRONO ARCHIVE.
+This episode must be based on THIS REAL RECENT STORY, not a generic watch topic.
+
+STORY:
+{json.dumps(story, ensure_ascii=False)}
+
+RESEARCH:
+{research[:9000]}
+
+Create an approximately 45-65 second Reel, 6-8 beats.
+The style is premium documentary / cinematic watch journalism. Natural, intelligent,
+enthusiastic, conversational, with occasional genuinely funny lines. Never sound
+like an advertisement or AI encyclopedia.
+
+OPENING:
+First beat must be a 1-2 second attention-grabbing line, paradox, surprise,
+or bold factual statement. Never welcome viewers. Never waste time with setup.
+
+STRUCTURE:
+1. Hook immediately.
+2. Reveal what actually happened in this recent story.
+3. Explain why it matters to watch enthusiasts or industry.
+4. Include verified mechanics/history/context when relevant.
+5. End with a satisfying payoff or smart final thought.
+
+VOICE:
+- Mix journalist narration and conversational watch nerd explaining it to a friend.
+- Some episodes can start with 2-4 seconds of music/no narration. If so, first
+  scene narration may be empty, duration_hint 2-4, visual_mode photo/diagram.
+- No forced jokes. A funny line when natural.
+- Sentences should vary in length.
+- Avoid generic CTA.
+- Do not fabricate quotes, dates, prices, technical specifications, or claims.
+- If research does not confirm a detail, don't state it as fact.
+
+VISUAL BEATS:
+Each scene needs metadata:
+narration, visual_mode (diagram/photo/split/timeline/title/macro),
+visual_query (specific 2-5 words describing what's shown),
+screen_text (max 5 words),
+callout (brief extra label or empty),
+duration_hint (2-8 seconds).
+
+Use visuals related to the actual story—not random gears for every scene.
+Provide varied scene ideas:
+real product/brand imagery cutaway,
+technical animated diagram,
+macro mechanical detail,
+timeline,
+comparison split,
+editorial headline card.
+No more than two consecutive same visual_mode.
+
+Return JSON only:
+{{
+"title":"short editorial title",
+"caption":"engaging 2-3 sentence caption and hashtags",
+"scenes":[
+{{"narration":"...","visual_mode":"photo","visual_query":"specific image query","screen_text":"SHORT WORDS","callout":"small label","duration_hint":4}}
+]
+}}
+"""
+    return gemini_ai(prompt) or github_ai(prompt)
+
+
+# ============================================================
+# SCRIPT FALLBACK — STORY SPECIFIC
+# ============================================================
+
+def fallback_script(story):
+    title = story["title"]
+    desc = story.get("description", "")
     return {
-        "title": topic[:50],
-        "caption": f"{topic} — inside The Chrono Archive.\n\n#watches #horology #watchcollector #watchfacts #mechanicalwatch",
+        "title": title[:55],
+        "caption": f"{title}\n\nA recent horology story worth a closer look. #watches #horology #watchmaking #thechronoarchive",
         "scenes": [
-            {"narration": f"Here is why {topic} still matters on a modern wrist.", "visual_query": "watch", "screen_text": "BUILT FOR SPEED"},
-            {"narration": "Timing split intervals mechanically meant coupling precision gears with instant start-stop control.", "visual_query": "gears", "screen_text": "MEASURED SECONDS"},
-            {"narration": "High-contrast dials and tachymeter scales turned every wrist glance into quick mental math.", "visual_query": "clock", "screen_text": "READ AT A GLANCE"},
-            {"narration": "Every pusher click triggers cams and levers working together in fractions of a second.", "visual_query": "metal", "screen_text": "CAMS AND LEVERS"},
-            {"narration": clean_fact if len(clean_fact) > 35 else "Reliability under vibration and heat separated serious instruments from ordinary timepieces.", "visual_query": "watch", "screen_text": "PROVEN UNDER PRESSURE"},
-            {"narration": "Pure mechanics with zero battery—still ticking decades later.", "visual_query": "gears", "screen_text": "THE CHRONO ARCHIVE"},
+            {"narration": f"Here's the watch story that caught our eye: {title}.", "visual_mode": "photo", "visual_query": title[:90], "screen_text": "THE LATEST STORY", "callout": "", "duration_hint": 5},
+            {"narration": desc[:180] or "The details matter here, and the story goes deeper than the headline.", "visual_mode": "photo", "visual_query": title[:80], "screen_text": "WHAT HAPPENED", "callout": "", "duration_hint": 6},
+            {"narration": "The bigger question is what this means for the people actually making and wearing watches.", "visual_mode": "diagram", "visual_query": "watch movement mechanism", "screen_text": "WHY IT MATTERS", "callout": "", "duration_hint": 6},
+            {"narration": "Because in this industry, the smallest detail can carry a century of history.", "visual_mode": "macro", "visual_query": "watchmaking tools movement", "screen_text": "BEYOND THE HEADLINE", "callout": "", "duration_hint": 6},
+            {"narration": "And that's why this one is worth keeping an eye on.", "visual_mode": "photo", "visual_query": title[:80], "screen_text": "WATCH THIS SPACE", "callout": "", "duration_hint": 5},
         ],
     }
 
 
-def generate_episode(topic, facts):
-    prompt = build_prompt(topic, facts)
-    ep = call_gemini(prompt)
-    if ep:
+def generate_episode(story, research):
+    ep = make_script(story, research)
+    if ep and len(ep.get("scenes", [])) >= 4:
         return ep
-    ep = call_github_models(prompt)
-    if ep:
-        return ep
-    log("All AI providers failed; using researched fallback script.")
-    return fallback_episode(topic, facts)
+    print("AI script fallback engaged.", flush=True)
+    return fallback_script(story)
 
 
-# =========================================================
-# VISUAL SOURCES (PIXABAY IMAGES)
-# =========================================================
+def fallback_story():
+    return {
+        "title": "Horology story: mechanical watches",
+        "url": "https://www.google.com/search?q=watchmaking+news",
+        "published": datetime.now(timezone.utc).isoformat(),
+        "description": "No recent story could be verified. This episode will be an evergreen explainer.",
+        "source": "Fallback",
+    }
+
+# ============================================================
+# IMAGE DISCOVERY
+# ============================================================
 
 def download_image(url):
-    r = requests.get(
-        url,
-        timeout=45,
-        headers={"User-Agent": "ChronoArchiveBot/1.0"},
-    )
+    r = SESSION.get(url, timeout=50)
     r.raise_for_status()
-    img = Image.open(BytesIO(r.content)).convert("RGB")
-    if img.width < 400 or img.height < 300:
-        raise ValueError(f"Image too small: {img.size}")
-    return img
+    im = Image.open(BytesIO(r.content)).convert("RGB")
+    if im.width < 360 or im.height < 260:
+        raise ValueError("Image resolution too small")
+    return im
 
 
-def pixabay_image(query, used_urls):
+def pixabay_image(query, used):
     if not PIXABAY_KEY:
-        log("PIXABAY_API_KEY is empty; skipping Pixabay.")
         return None
 
-    cleaned = " ".join((query or "watch").split()[:2]).strip() or "watch"
-    candidates = [cleaned]
-    words = [w for w in cleaned.lower().split() if len(w) > 2]
-    if words:
-        candidates.append(words[-1])
-    for fallback_q in ("watch", "clock", "gears", "metal"):
-        if fallback_q not in candidates:
-            candidates.append(fallback_q)
-
-    for q in candidates:
+    terms = [
+        query,
+        " ".join(query.split()[-2:]),
+        "watch mechanism",
+        "luxury watch macro",
+        "watchmaker",
+    ]
+    for term in terms:
+        term = (term or "").strip()
+        if not term:
+            continue
         try:
-            r = requests.get(
+            r = SESSION.get(
                 "https://pixabay.com/api/",
                 params={
                     "key": PIXABAY_KEY,
-                    "q": q,
+                    "q": term,
                     "image_type": "photo",
                     "safesearch": "true",
-                    "per_page": 20,
+                    "per_page": 18,
                 },
                 timeout=30,
             )
             if r.status_code != 200:
-                log(f"Pixabay query='{q}' HTTP {r.status_code}: {r.text[:180]}")
                 continue
-
             hits = r.json().get("hits", [])
-            log(f"Pixabay query='{q}' -> {len(hits)} hits")
             random.shuffle(hits)
-
             for hit in hits:
                 url = hit.get("largeImageURL") or hit.get("webformatURL")
-                if not url or url in used_urls:
+                if not url or url in used:
                     continue
                 try:
-                    img = download_image(url)
-                    used_urls.add(url)
-                    log(f"  Using Pixabay image ({img.width}x{img.height}) for query='{q}'")
-                    return img
-                except Exception as e:
-                    log(f"  Pixabay image download failed ({url}): {e}")
-
+                    im = download_image(url)
+                    used.add(url)
+                    print(f"Pixabay photo selected: {term}", flush=True)
+                    return im
+                except Exception:
+                    pass
         except Exception as e:
-            log(f"Pixabay request failed for '{q}': {e}")
-
+            print(f"Pixabay error: {e}", flush=True)
     return None
 
 
-def fallback_art(query):
-    log(f"Falling back to drawn watch art for query='{query}'")
-    img = Image.new("RGB", (W, H), (14, 10, 7))
-    d = ImageDraw.Draw(img)
-
-    for _ in range(90):
-        x = random.randint(0, W)
-        y = random.randint(0, H)
-        rad = random.randint(2, 14)
-        d.ellipse((x - rad, y - rad, x + rad, y + rad), fill=(36, 26, 16))
-
-    cx, cy = W // 2, H // 2
-    d.ellipse((cx - 360, cy - 360, cx + 360, cy + 360), outline=(214, 168, 84), width=12)
-    d.ellipse((cx - 280, cy - 280, cx + 280, cy + 280), outline=(132, 92, 36), width=5)
-
-    for a in range(0, 360, 30):
-        rad = math.radians(a)
-        x1 = cx + int(310 * math.cos(rad))
-        y1 = cy + int(310 * math.sin(rad))
-        x2 = cx + int(345 * math.cos(rad))
-        y2 = cy + int(345 * math.sin(rad))
-        d.line((x1, y1, x2, y2), fill=(248, 220, 152), width=5)
-
-    d.line((cx, cy, cx + 130, cy - 180), fill=(252, 247, 238), width=12)
-    d.line((cx, cy, cx - 170, cy + 70), fill=(248, 220, 152), width=9)
-    d.ellipse((cx - 16, cy - 16, cx + 16, cy + 16), fill=(214, 168, 84))
-    return img
-
-
-def get_visual(query, used_urls):
-    img = pixabay_image(query, used_urls)
-    if img:
-        return img
-    return fallback_art(query)
-
-
-# =========================================================
-# VISUAL DESIGN / TEXT
-# =========================================================
-
-def fit_background(img):
-    img = img.convert("RGB")
-    iw, ih = img.size
-    scale = max(W / iw, H / ih)
-    nw, nh = int(iw * scale), int(ih * scale)
-    img = img.resize((nw, nh), Image.Resampling.LANCZOS)
-    left = (nw - W) // 2
-    top = (nh - H) // 2
-    return img.crop((left, top, left + W, top + H))
-
-
-def draw_overlay(img, screen_text, scene_number):
-    img = fit_background(img).convert("RGBA")
-
-    gradient = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(gradient)
-    for y in range(950, H):
-        alpha = min(220, int((y - 950) * 0.23))
-        gd.line((0, y, W, y), fill=(0, 0, 0, alpha))
-
-    img = Image.alpha_composite(img, gradient)
-    d = ImageDraw.Draw(img)
-
-    brand_font = get_font(36)
-    d.text(
-        (60, 70),
-        "THE CHRONO ARCHIVE",
-        font=brand_font,
-        fill=(225, 188, 120),
-        stroke_width=2,
-        stroke_fill=(0, 0, 0),
-    )
-
-    small_font = get_font(30)
-    d.text(
-        (60, 140),
-        f"SCENE  /  {scene_number:02d}",
-        font=small_font,
-        fill=(235, 235, 235),
-    )
-
-    overlay_font = get_font(74)
-    words = (screen_text or "").upper()
-    lines = textwrap.wrap(words, width=20)[:3]
-    y = 1440
-
-    for line in lines:
-        box = d.textbbox((0, 0), line, font=overlay_font, stroke_width=3)
-        tw = box[2] - box[0]
-        x = (W - tw) // 2
-        d.text(
-            (x, y),
-            line,
-            font=overlay_font,
-            fill=(255, 255, 255),
-            stroke_width=3,
-            stroke_fill=(0, 0, 0),
+def wikimedia_image(query, used):
+    try:
+        r = SESSION.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:bitmap {query}",
+                "gsrnamespace": 6,
+                "gsrlimit": 12,
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": 1200,
+                "format": "json",
+            },
+            timeout=35,
         )
-        y += 98
+        r.raise_for_for_status()
+        pages = r.json().get("query", {}).get("pages", {})
+        entries = list(pages.values())
+        random.shuffle(entries)
+        for p in entries:
+            info = p.get("imageinfo", [{}])[0]
+            url = info.get("thumburl") or info.get("url")
+            if not url or url in used:
+                continue
+            try:
+                im = download_image(url)
+                used.add(url)
+                return im
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"Wikimedia search error: {e}", flush=True)
+    return None
 
-    return img.convert("RGB")
+
+def get_photo(query, used):
+    im = pixabay_image(query, used)
+    if im is not None:
+        return im
+    im = wikimedia_image(query, used)
+    if im is not None:
+        return im
+    return None
 
 
-# =========================================================
-# VOICE AND VIDEO
-# =========================================================
+# ============================================================
+# MOTION GRAPHICS ENGINE — PIL FRAME GENERATION
+# ============================================================
 
-async def make_voice(text, output):
-    comm = edge_tts.Communicate(text=text, voice=VOICE, rate="+3%", pitch="+0Hz")
-    await comm.save(output)
+GOLD = (221, 180, 106)
+CREAM = (242, 237, 223)
+INK = (8, 11, 17)
+BLUE = (70, 159, 205)
+RED = (203, 86, 73)
+
+def font(size, bold=True):
+    choices = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    ]
+    for p in choices:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
 
 
-def audio_duration(path):
-    out = subprocess.check_output([
+def crop_cover(im, size=(W, H)):
+    im = im.convert("RGB")
+    sw, sh = size
+    scale = max(sw / im.width, sh / im.height)
+    im = im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.LANCZOS)
+    x = (im.width - sw) // 2
+    y = (im.height - sh) // 2
+    return im.crop((x, y, x + sw, y + sh))
+
+
+def darken(im, amount=0.48):
+    overlay = Image.new("RGBA", im.size, (0, 0, 0, int(255 * amount)))
+    return Image.alpha_composite(im.convert("RGBA"), overlay)
+
+
+def draw_brand(draw, scene_num):
+    draw.text((55, 55), "THE CHRONO ARCHIVE", font=font(32), fill=GOLD)
+    draw.text((55, 108), f"FIELD NOTE  /  {scene_num:02d}", font=font(24, False), fill=CREAM)
+
+
+def wrap_text(draw, text, fnt, max_width):
+    words = str(text or "").split()
+    lines, current = [], ""
+    for word in words:
+        test = (current + " " + word).strip()
+        if draw.textbbox((0, 0), test, font=fnt)[2] <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def rounded(draw, box, radius, fill, outline=None, width=2):
+    draw.rounded_rectangle(box, radius=radius, fill=fill, outline=outline, width=width)
+
+
+def base_graphic(scene, index, frame, duration):
+    """Dark editorial background with animated radial sweep and grain."""
+    t = frame / max(1, duration * FPS)
+    im = Image.new("RGB", (W, H), INK)
+    d = ImageDraw.Draw(im)
+    # radial concentric rings
+    cx, cy = W // 2, H // 2
+    for rad in range(160, 1000, 110):
+        d.ellipse((cx-rad, cy-rad, cx+rad, cy+rad), outline=(25, 31, 40), width=2)
+    # Animated sweep line
+    angle = math.radians((frame / max(1, duration * FPS)) * 360 + index * 43)
+    x2 = cx + int(700 * math.cos(angle))
+    y2 = cy + int(700 * math.sin(angle))
+    d.line((cx, cy, x2, y2), fill=(80, 68, 48), width=3)
+    # grain
+    for _ in range(80):
+        x, y = random.randrange(W), random.randrange(H)
+        d.point((x, y), fill=(random.randrange(12, 30), random.randrange(12, 30), random.randrange(12, 30)))
+    return im
+
+
+def draw_gears(draw, center, frame, duration):
+    cx, cy = center
+    for k, radius in enumerate((270, 190, 125)):
+        teeth = 14 + k * 4
+        rotation = frame * (0.035 if k % 2 == 0 else -0.05)
+        pts = []
+        for n in range(teeth * 2):
+            a = rotation + n * math.pi / teeth
+            r = radius if n % 2 == 0 else radius * 0.86
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        draw.polygon(pts, outline=(110, 87, 56))
+        draw.ellipse((cx-radius*0.7, cy-radius*0.7, cx+radius*0.7, cy+radius*0.7), outline=GOLD, width=4)
+        draw.ellipse((cx-radius*0.24, cy-radius*0.24, cx+radius*0.24, cy+radius*0.24), outline=CREAM, width=3)
+
+
+def draw_timeline(draw, frame, duration):
+    x0, x1 = 120, 960
+    y = 1000
+    draw.line((x0, y, x1, y), fill=GOLD, width=8)
+    labels = ["ORIGIN", "BREAKTHROUGH", "TODAY"]
+    for i, label in enumerate(labels):
+        x = x0 + i * (x1 - x0) // 2
+        draw.ellipse((x-20, y-20, x+20, y+20), fill=GOLD)
+        draw.text((x-80, y+60), label, font=font(26), fill=CREAM)
+    progress = min(1.0, frame / max(1, duration * FPS))
+    px = x0 + int((x1-x0)*progress)
+    draw.ellipse((px-24, y-24, px+24, y+24), fill=RED, outline=CREAM, width=3)
+
+
+def draw_balance(draw, frame):
+    cx, cy = W // 2, 900
+    r = 260
+    draw.ellipse((cx-r, cy-r, cx+r, cy+r), outline=GOLD, width=8)
+    draw.ellipse((cx-r+35, cy-r+35, cx+r-35, cy+r-35), outline=(100, 110, 125), width=3)
+    angle = math.sin(frame * 0.15) * 0.6
+    draw.line((cx-180, cy, cx+180, cy), fill=CREAM, width=10)
+    draw.line((cx, cy-180, cx, cy+180), fill=GOLD, width=8)
+    draw.arc((cx-r+40, cy-r+40, cx+r-40, cy+r-40), start=20+frame*3, end=140+frame*3, fill=BLUE, width=10)
+    draw.ellipse((cx-20, cy-20, cx+20, cy+20), fill=GOLD)
+
+
+def diagram_frame(scene, index, frame, duration):
+    im = base_graphic(scene, index, frame, duration)
+    d = ImageDraw.Draw(im)
+    mode = (scene.get("visual_mode") or "diagram").lower()
+
+    if mode == "timeline":
+        draw_timeline(d, frame, duration)
+    elif mode in ("diagram", "macro", "split"):
+        draw_gears(d, (W//2, H//2), frame, duration)
+        draw_balance(d, frame)
+        if mode == "split":
+            d.rectangle((40, 500, W//2-10, 1400), outline=BLUE, width=5)
+            d.rectangle((W//2+10, 500, W-40, 1400), outline=GOLD, width=5)
+
+    draw_brand(d, index + 1)
+
+    callout = (scene.get("callout") or "").strip()
+    if callout:
+        rounded(d, (70, 350, W-70, 470), 24, (12, 17, 25), outline=GOLD, width=3)
+        d.text((95, 382), callout[:55], font=font(30), fill=CREAM)
+
+    return im
+
+
+# ============================================================
+# EDITORIAL PHOTO CUTAWAYS + MOTION
+# ============================================================
+
+def photo_frame(photo, scene, index, frame, duration):
+    im = crop_cover(photo)
+    # Static crisp photo: no zoompan. Only editorial framing / timed inserts.
+    mode = (scene.get("visual_mode") or "photo").lower()
+    if mode == "split":
+        im = im.resize((W, H))
+        # lower band becomes graphic panel
+        graphic = diagram_frame(scene, index, frame, duration)
+        im.paste(graphic.crop((0, 1000, W, H)), (0, 1000))
+    elif mode == "macro":
+        # Crisp macro crop, not a slow zoom.
+        im = crop_cover(photo, (W, 1300))
+        canvas = Image.new("RGB", (W, H), INK)
+        canvas.paste(im, (0, 300))
+        im = canvas
+
+    im = darken(im, 0.34)
+    d = ImageDraw.Draw(im)
+    draw_brand(d, index + 1)
+
+    text = (scene.get("screen_text") or "").upper()
+    if text:
+        f = font(72)
+        lines = wrap_text(d, text, f, W-130)[:3]
+        y = 1370
+        for line in lines:
+            d.text((65, y), line, font=f, fill=CREAM, stroke_width=3, stroke_fill=INK)
+            y += 95
+
+    callout = (scene.get("callout") or "").strip()
+    if callout:
+        rounded(d, (70, 300, W-70, 420), 24, (10, 13, 18), outline=GOLD, width=2)
+        d.text((95, 338), callout[:55], font=font(30), fill=GOLD)
+    return im
+
+
+# ============================================================
+# CAPTIONS / AUDIO / RENDER
+# ============================================================
+
+async def tts(text, path):
+    communicate = edge_tts.Communicate(text=text, voice=VOICE, rate="+2%", pitch="+0Hz")
+    await communicate.save(path)
+
+
+def probe_duration(path):
+    raw = subprocess.check_output([
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        path,
+        "-of", "default=noprint_wrappers=1:nokey=1", path
     ])
-    return float(out.decode().strip())
+    return float(raw.decode().strip())
 
 
-def render_scene(image_path, audio_path, output_path):
-    dur = audio_duration(audio_path) + 0.25
-    frames = max(60, int(dur * FPS))
+def create_soundbed(duration, output):
+    """Synthetic warm cinematic bed and mechanical ticks, entirely generated."""
+    sr = 44100
+    n = int(sr * duration)
+    t = np.arange(n) / sr
 
-    cmd([
+    # Quiet warm harmonic drone
+    bed = 0.05 * np.sin(2 * np.pi * 55 * t)
+    bed += 0.025 * np.sin(2 * np.pi * 82.4 * t)
+    bed += 0.018 * np.sin(2 * np.pi * 110 * t)
+
+    # Slow pulse
+    pulse = 0.5 + 0.5 * np.sin(2 * np.pi * 0.18 * t)
+    bed *= (0.72 + 0.28 * pulse)
+
+    # Soft generated ticks, slightly irregular
+    tick = np.zeros(n, dtype=np.float32)
+    rng = np.random.default_rng(2026)
+    positions = []
+    pos = 0.25
+    while pos < duration:
+        positions.append(pos)
+        pos += rng.uniform(0.38, 0.68)
+
+    for pos in positions:
+        start = int(pos * sr)
+        length = min(int(0.035 * sr), n - start)
+        if length <= 0:
+            continue
+        env = np.exp(-np.linspace(0, 8, length))
+        wave = rng.normal(0, 1, length) * env * 0.09
+        tick[start:start+length] += wave
+
+    mix = bed + tick
+    mix = np.clip(mix, -0.65, 0.65)
+    pcm = (mix * 32767).astype(np.int16)
+
+    import wave
+    with wave.open(output, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+def add_caption(im, word, progress=0):
+    d = ImageDraw.Draw(im)
+    word = (word or "").upper()
+    if not word:
+        return im
+    f = font(52)
+    box = d.textbbox((0, 0), word, font=f)
+    tw = box[2] - box[0]
+    x = (W - tw) // 2
+    y = 1580
+    rounded(d, (x-28, y-15, x+tw+28, y+80), 20, (0, 0, 0, 190))
+    d.text((x, y), word, font=f, fill=GOLD)
+    return im
+
+
+def make_scene_video(scene, index, photo, audio, output):
+    voice_duration = probe_duration(audio)
+    duration = max(2.5, voice_duration + 0.18)
+    frames = int(duration * FPS)
+    mode = (scene.get("visual_mode") or "photo").lower()
+
+    # One frame per second graphic/photo variation. No artificial zoom.
+    frame_dir = f"{WORK}/frames_{index}"
+    os.makedirs(frame_dir, exist_ok=True)
+
+    for f in range(frames):
+        second = f // FPS
+        switch = (second % 3 == 2 and photo is not None and mode not in ("photo", "fullbleed"))
+        if photo is not None and (mode in ("photo", "fullbleed", "macro", "split") or switch):
+            base = photo_frame(photo, scene, index, f, duration)
+        else:
+            base = diagram_frame(scene, index, f, duration)
+
+        # Captions are phrase captions, timed to the scene. Actual words from narration.
+        narration_words = (scene.get("narration") or "").split()
+        if narration_words:
+            count = max(1, int((f / FPS) / duration * len(narration_words)))
+            phrase = " ".join(narration_words[max(0, count-3):count])
+            base = add_caption(base, phrase)
+
+        base.save(f"{frame_dir}/frame_{f:05d}.jpg", quality=90)
+
+    # Encode frames + scene audio
+    subprocess.run([
         "ffmpeg", "-y",
-        "-loop", "1",
-        "-i", image_path,
-        "-i", audio_path,
-        "-vf",
-        (
-            f"scale=1200:2134,"
-            f"zoompan=z='min(zoom+0.00035,1.12)':"
-            f"d={frames}:s=1080x1920:fps={FPS},"
-            f"format=yuv420p"
-        ),
-        "-r", str(FPS),
-        "-t", str(dur),
+        "-framerate", str(FPS),
+        "-i", f"{frame_dir}/frame_%05d.jpg",
+        "-i", audio,
+        "-vf", "format=yuv420p",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "23",
+        "-crf", "22",
         "-c:a", "aac",
         "-b:a", "160k",
         "-shortest",
-        output_path,
-    ])
+        output,
+    ], check=True)
 
 
-def render_all_scenes(scenes):
-    clip_paths = []
-    used_urls = set()
-    pixabay_count = 0
-
+def render_episode(scenes):
+    used = set()
+    clips = []
     for i, scene in enumerate(scenes):
-        log(f"Scene {i + 1}/{len(scenes)}")
         narration = (scene.get("narration") or "").strip()
-        query = (scene.get("visual_query") or "watch").strip()
-        screen_text = (scene.get("screen_text") or "").strip()
-
         if not narration:
             continue
 
-        before_len = len(used_urls)
-        image = get_visual(query, used_urls)
-        if len(used_urls) > before_len:
-            pixabay_count += 1
+        print(f"Rendering scene {i+1}/{len(scenes)}", flush=True)
+        query = scene.get("visual_query") or "watch movement"
+        photo = get_photo(query, used)
+        audio = f"{WORK}/voice_{i}.mp3"
+        clip = f"{WORK}/clip_{i}.mp4"
 
-        image = draw_overlay(image, screen_text, i + 1)
+        asyncio.run(tts(narration, audio))
+        make_scene_video(scene, i, photo, audio, clip)
+        clips.append(clip)
 
-        image_path = f"{WORK}/image_{i}.jpg"
-        audio_path = f"{WORK}/audio_{i}.mp3"
-        clip_path = f"{WORK}/scene_{i}.mp4"
-
-        image.save(image_path, quality=94)
-        asyncio.run(make_voice(narration, audio_path))
-        render_scene(image_path, audio_path, clip_path)
-        clip_paths.append(clip_path)
-
-    log(f"Pixabay images used: {pixabay_count}/{len(clip_paths)} scenes")
-
-    if len(clip_paths) < 4:
-        raise RuntimeError("Not enough scenes rendered")
+    if len(clips) < 4:
+        raise RuntimeError("Episode needs at least four rendered scenes")
 
     concat_file = f"{WORK}/concat.txt"
     with open(concat_file, "w", encoding="utf-8") as f:
-        for path in clip_paths:
-            f.write("file '" + os.path.abspath(path) + "'\n")
+        for clip in clips:
+            f.write(f"file '{os.path.abspath(clip)}'\n")
 
-    final_video = f"{WORK}/final_reel.mp4"
-    cmd([
+    out = f"{WORK}/final_reel.mp4"
+    subprocess.run([
         "ffmpeg", "-y",
-        "-f", "concat",
-        "-safe", "0",
+        "-f", "concat", "-safe", "0",
         "-i", concat_file,
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "23",
+        "-crf", "22",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-movflags", "+faststart",
-        final_video,
-    ])
+        out,
+    ], check=True)
 
-    log(f"Final video: {final_video} ({audio_duration(final_video):.1f}s)")
-    return final_video
+    print(f"Rendered: {out}", flush=True)
+    return out
 
 
-# =========================================================
-# INSTAGRAM REEL UPLOAD
-# =========================================================
+# ============================================================
+# INSTAGRAM RESUMABLE REELS PUBLISH
+# ============================================================
 
 def publish(video_path, caption):
     if not IG_ID or not IG_TOKEN:
         raise RuntimeError("Instagram credentials missing")
 
-    graph_host = "https://graph.instagram.com" if IG_TOKEN.startswith("IG") else "https://graph.facebook.com"
-    base = f"{graph_host}/{GRAPH_VERSION}"
-    file_size = os.path.getsize(video_path)
+    base = f"https://graph.facebook.com/{GRAPH_VERSION}"
+    size = os.path.getsize(video_path)
 
-    r = requests.post(
+    create = SESSION.post(
         f"{base}/{IG_ID}/media",
         data={
             "media_type": "REELS",
@@ -600,109 +903,111 @@ def publish(video_path, caption):
         },
         timeout=90,
     )
-    log(f"Create container: {r.text}")
-    r.raise_for_status()
+    print("Create upload container:", create.text, flush=True)
+    create.raise_for_status()
+    data = create.json()
+    cid = data.get("id")
+    uri = data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{cid}"
 
-    data = r.json()
-    container_id = data.get("id")
-    upload_uri = data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{container_id}"
-
-    if not container_id:
-        raise RuntimeError("Meta did not return container ID: " + json.dumps(data))
+    if not cid:
+        raise RuntimeError("No Instagram container ID returned")
 
     with open(video_path, "rb") as f:
-        upload = requests.post(
-            upload_uri,
+        uploaded = SESSION.post(
+            uri,
             headers={
                 "Authorization": f"OAuth {IG_TOKEN}",
                 "offset": "0",
-                "file_size": str(file_size),
+                "file_size": str(size),
                 "Content-Type": "application/octet-stream",
             },
             data=f,
             timeout=300,
         )
-    log(f"Upload: {upload.status_code} {upload.text}")
-    upload.raise_for_status()
+    print("Upload response:", uploaded.status_code, uploaded.text, flush=True)
+    uploaded.raise_for_status()
 
-    for attempt in range(36):
-        status_response = requests.get(
-            f"{base}/{container_id}",
+    for attempt in range(40):
+        status = SESSION.get(
+            f"{base}/{cid}",
             params={"fields": "status_code,status", "access_token": IG_TOKEN},
             timeout=60,
         )
-        status_response.raise_for_status()
-        status = status_response.json()
-        log(f"Processing attempt {attempt + 1}: {status}")
+        status.raise_for_status()
+        info = status.json()
+        print("Processing:", info, flush=True)
 
-        if status.get("status_code") == "FINISHED":
+        if info.get("status_code") == "FINISHED":
             break
-        if status.get("status_code") in ("ERROR", "EXPIRED"):
-            raise RuntimeError("Instagram processing error: " + str(status))
+        if info.get("status_code") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram processing failed: {info}")
         time.sleep(10)
     else:
-        raise TimeoutError("Instagram processing timed out")
+        raise TimeoutError("Instagram video processing timed out")
 
-    response = requests.post(
+    pub = SESSION.post(
         f"{base}/{IG_ID}/media_publish",
-        data={"creation_id": container_id, "access_token": IG_TOKEN},
+        data={"creation_id": cid, "access_token": IG_TOKEN},
         timeout=120,
     )
-    log(f"Publish: {response.text}")
-    response.raise_for_status()
-    return response.json()
+    print("Publish response:", pub.text, flush=True)
+    pub.raise_for_status()
+    return pub.json()
 
 
-# =========================================================
-# MAIN
-# =========================================================
+# ============================================================
+# MAIN — FIND A RECENT STORY, RESEARCH IT, MAKE A REEL
+# ============================================================
 
 def main():
-    log("=" * 50)
-    log("THE CHRONO ARCHIVE REEL BOT")
-    log(
-        f"Secrets -> GH_MODELS={bool(GH_TOKEN)} | GEMINI={bool(GEMINI_KEY)} | "
-        f"PIXABAY={bool(PIXABAY_KEY)} | IG={bool(IG_ID and IG_TOKEN)} | DRY_RUN={DRY_RUN}"
-    )
-    log("=" * 50)
+    print("=" * 70, flush=True)
+    print("THE CHRONO ARCHIVE — CURRENT STORY EDITION", flush=True)
+    print("Gemini:", bool(GEMINI_KEY), "| GitHub Models:", bool(GH_TOKEN), "| Pixabay:", bool(PIXABAY_KEY), flush=True)
+    print("=" * 70, flush=True)
 
     if not DRY_RUN and (not IG_ID or not IG_TOKEN):
-        raise RuntimeError("Missing IG_USER_ID or IG_TOKEN GitHub secret.")
+        raise RuntimeError("IG_USER_ID or IG_TOKEN secret is missing")
 
-    topic = TOPIC or random.choice(TOPICS)
-    log(f"Chosen topic: {topic}")
+    # 1) Discover CURRENT stories online
+    stories = get_recent_watch_stories()
+    if not stories:
+        print("No RSS stories found. Searching current web results...", flush=True)
+        story = fallback_story()
+    else:
+        # AI editorial selection based on recency + interest
+        story = pick_story(stories)
+    print("Selected current story:", story.get("title"), flush=True)
+    print("Source:", story.get("url"), flush=True)
 
-    research = research_topic(topic)
-    log(f"Research collected: {len(research)} chars")
+    # 2) Research story
+    research = research_story(story)
+    print("Research chars:", len(research), flush=True)
 
-    episode = generate_episode(topic, research)
-    scenes = episode.get("scenes", [])[:7]
-
+    # 3) Script based on researched facts
+    episode = generate_episode(story, research)
+    scenes = episode.get("scenes", [])[:8]
     if len(scenes) < 4:
-        raise RuntimeError("AI created fewer than 4 scenes")
+        episode = fallback_script(story)
+        scenes = episode["scenes"]
 
-    title = episode.get("title", topic)
-    caption = episode.get(
-        "caption",
-        f"{title}\n\n#watchmaking #horology #watches #thechronoarchive",
-    )
+    # 4) Render video
+    print("Episode:", episode.get("title"), "| scenes:", len(scenes), flush=True)
+    video = render_episode(scenes)
 
-    log(f"Episode: {title} ({len(scenes)} scenes)")
-    video = render_all_scenes(scenes)
-
+    # 5) Publish
     if DRY_RUN:
-        log("DRY_RUN enabled: skipping Instagram publish.")
+        print("DRY_RUN: video generated, Instagram publishing skipped.", flush=True)
         return
 
-    result = publish(video, caption)
-    log("=" * 50)
-    log(f"SUCCESS — PUBLISHED REEL ID: {result.get('id')}")
-    log("=" * 50)
+    result = publish(video, episode.get("caption", episode.get("title", "")))
+    print("=" * 70, flush=True)
+    print("PUBLISHED:", result.get("id"), flush=True)
+    print("=" * 70)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:
-        log(f"FATAL ERROR: {e}")
+    except Exception as exc:
+        print("FATAL:", str(exc), flush=True)
         raise
