@@ -1,3 +1,4 @@
+
 name: THE CHRONO ARCHIVE
 
 on:
@@ -16,71 +17,98 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
 
       - name: Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Install generator dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests edge-tts
 
-      - name: Verify code and required tools before running
+      - name: Verify environment
         run: |
+          python --version
           python -m py_compile bot.py
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
           edge-tts --help >/dev/null
+          echo "Environment verified."
 
-      - name: Prepare output folders
+      - name: Prepare folders
         run: |
           mkdir -p work reels
           if [ ! -f history.json ]; then
-            printf '{"stories":{},"reels":[]}\n' > history.json
+            printf '{"stories":{},"clips":[],"videos":{}}\n' > history.json
           fi
 
-      - name: Research and generate Reel
+      - name: Research and generate documentary Reel
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GEMINI_MODEL: gemini-3.5-flash-lite
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           MAX_STORIES_PER_RUN: "1"
-        run: python bot.py
+          MAX_CANDIDATES: "24"
+          TTS_VOICE: en-US-AndrewNeural
+        run: |
+          python bot.py
 
-      - name: Upload finished reels, credits, and run diagnostics
+      - name: Verify generated video
+        if: success()
+        run: |
+          echo "Checking generated MP4 files..."
+          COUNT=$(find reels -maxdepth 1 -type f -name '*.mp4' | wc -l)
+
+          if [ "$COUNT" -lt 1 ]; then
+            echo "::error::The generator finished without producing an MP4."
+            exit 1
+          fi
+
+          for FILE in reels/*.mp4; do
+            [ -f "$FILE" ] || continue
+            echo "Checking $FILE"
+            ffprobe -v error -show_entries format=duration \
+              -of default=noprint_wrappers=1:nokey=1 "$FILE"
+          done
+
+          echo "Verified $COUNT Reel(s)."
+
+      - name: Upload Reels and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chrono-archive-reels
+          name: chrono-archive-${{ github.run_number }}
           path: |
-            reels/*.mp4
-            reels/*.json
+            reels/
             history.json
+            work/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
 
-      - name: Save run history to repository
+      - name: Save research history
         if: always()
         run: |
-          if [ ! -f history.json ]; then
-            printf '{"stories":{},"reels":[]}\n' > history.json
-          fi
           git config user.name "chrono-archive-bot"
           git config user.email "chrono-archive-bot@users.noreply.github.com"
+
           git add -f history.json
+
           if git diff --cached --quiet; then
-            echo "History unchanged."
+            echo "No history changes to save."
           else
-            git commit -m "Update Chrono Archive history"
-            git push
+            git commit -m "Update Chrono Archive research history"
+            git push origin HEAD:${GITHUB_REF_NAME}
           fi
