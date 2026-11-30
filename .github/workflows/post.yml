@@ -1,8 +1,64 @@
-- name: Run bot
+name: Auto Post Watch Reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_count:
+        description: "Number of Reels to generate and post (recommend 5-10)"
+        required: false
+        default: "8"
+      dry_run:
+        description: "Test render without posting to Instagram (true/false)"
+        required: false
+        default: "false"
+  schedule:
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  render-and-post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg and Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install --upgrade pip
+          pip install edge-tts requests pillow
+
+      - name: Run watch Reel batch
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GH_MODELS_TOKEN: ${{ secrets.GH_MODELS_TOKEN }}
-        run: python -u bot.py
+          VOICE_NAME: "en-US-AndrewNeural"
+          OUTPUT_PATH: "output_reel.mp4"
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          COUNT="${{ inputs.run_count || '8' }}"
+          for i in $(seq 1 "$COUNT"); do
+            echo "=== Run $i of $COUNT ==="
+            python -u bot.py || echo "Run $i failed; continuing batch"
+            if [ "$i" -lt "$COUNT" ]; then
+              sleep $((90 + RANDOM % 60))
+            fi
+          done
+
+      - name: Upload last rendered Reel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-reel-output
+          path: output_reel.mp4
+          if-no-files-found: ignore
