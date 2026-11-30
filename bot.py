@@ -19,6 +19,7 @@ import edge_tts
 IG_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
+GH_TOKEN = os.getenv("GH_MODELS_TOKEN", "").strip()
 PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 TOPIC = os.getenv("TOPIC", "").strip()
 
@@ -69,7 +70,7 @@ TOPICS = [
 # =========================================================
 
 def cmd(args):
-    print("RUN:", " ".join(str(x) for x in args))
+    print("RUN:", " ".join(str(x) for x in args), flush=True)
     subprocess.run(args, check=True)
 
 def get_font(size, bold=True):
@@ -84,7 +85,7 @@ def get_font(size, bold=True):
     return ImageFont.load_default()
 
 def clean_json(text):
-    text = text.strip()
+    text = (text or "").strip()
     text = text.replace("```json", "").replace("```", "").strip()
     start = text.find("{")
     end = text.rfind("}")
@@ -97,7 +98,7 @@ def clean_json(text):
 # =========================================================
 
 def research_topic(topic):
-    print("Researching:", topic)
+    print("Researching:", topic, flush=True)
     chunks = []
 
     try:
@@ -140,13 +141,52 @@ def research_topic(topic):
                     chunks.append(extract)
 
     except Exception as e:
-        print("Research fallback:", e)
+        print("Research fallback:", e, flush=True)
 
     return "\n\n".join(chunks)[:10000]
 
 # =========================================================
 # AI SCRIPT WRITER
 # =========================================================
+
+def fallback_episode(topic, facts):
+    clean_fact = " ".join((facts or "").split())[:220]
+    return {
+        "title": topic[:50],
+        "caption": f"{topic} — inside The Chrono Archive.\n\n#watches #horology #watchcollector #watchfacts #mechanicalwatch",
+        "scenes": [
+            {
+                "narration": f"Here is why {topic} changes how you look at what sits on your wrist.",
+                "visual_query": "watch",
+                "screen_text": "ZERO BATTERY MAGIC"
+            },
+            {
+                "narration": "Every millimeter inside a mechanical movement has to earn its keep without wasting torque.",
+                "visual_query": "gears",
+                "screen_text": "TIGHTER TOLERANCES"
+            },
+            {
+                "narration": "Thin cases force watchmakers to rethink bridges, barrels, and gear geometry from scratch.",
+                "visual_query": "clock",
+                "screen_text": "REBUILT FROM SCRATCH"
+            },
+            {
+                "narration": "One slip in rigidity or friction can stall a movement that is barely thicker than a coin.",
+                "visual_query": "watchmaker",
+                "screen_text": "RAZOR-THIN PHYSICS"
+            },
+            {
+                "narration": clean_fact[:140] if len(clean_fact) > 40 else "When physics gets pushed to the edge, simplicity is the hardest part to engineer.",
+                "visual_query": "gears",
+                "screen_text": "ENGINEERING AT THE LIMIT"
+            },
+            {
+                "narration": "Real horology isn't about big numbers—it's about making tight spaces behave.",
+                "visual_query": "watch",
+                "screen_text": "THE CHRONO ARCHIVE"
+            }
+        ]
+    }
 
 def generate_episode(topic, facts):
     prompt = f"""
@@ -159,7 +199,7 @@ TOPIC:
 RESEARCH MATERIAL:
 {facts[:9000]}
 
-Write a fascinating 45-60 second mini-documentary.
+Write a fascinating 35-55 second mini-documentary.
 
 IMPORTANT STYLE:
 - Sound like a real watch enthusiast talking to a friend.
@@ -188,49 +228,66 @@ Return ONLY valid JSON in this format:
  }}
 ]}}"""
 
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_KEY secret is missing")
+    if GEMINI_KEY:
+        for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                url = (
+                    "https://generativelanguage.googleapis.com/v1beta/"
+                    f"models/{model}:generateContent"
+                )
+                response = requests.post(
+                    url,
+                    params={"key": GEMINI_KEY},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": 0.9,
+                            "responseMimeType": "application/json"
+                        }
+                    },
+                    timeout=120
+                )
+                response.raise_for_status()
+                result = response.json()
+                raw = result["candidates"][0]["content"]["parts"][0]["text"]
+                episode = clean_json(raw)
+                if len(episode.get("scenes", [])) >= 4:
+                    print(f"Script generated via Gemini ({model}).", flush=True)
+                    return episode
+            except Exception as e:
+                print("Gemini model failed:", model, e, flush=True)
+    else:
+        print("GEMINI_KEY not set; skipping Gemini.", flush=True)
 
-    models = [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash"
-    ]
+    if GH_TOKEN:
+        for model in ("openai/gpt-4o-mini", "openai/gpt-4.1-mini", "meta/Llama-3.3-70B-Instruct"):
+            try:
+                response = requests.post(
+                    "https://models.github.ai/inference/chat/completions",
+                    headers={
+                        "Authorization": "Bearer " + GH_TOKEN,
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "model": model,
+                        "temperature": 0.85,
+                        "messages": [{"role": "user", "content": prompt}]
+                    },
+                    timeout=60
+                )
+                response.raise_for_status()
+                raw = response.json()["choices"][0]["message"]["content"]
+                episode = clean_json(raw)
+                if len(episode.get("scenes", [])) >= 4:
+                    print(f"Script generated via GitHub Models ({model}).", flush=True)
+                    return episode
+            except Exception as e:
+                print("GitHub model failed:", model, e, flush=True)
+    else:
+        print("GH_MODELS_TOKEN not set; skipping GitHub Models.", flush=True)
 
-    for model in models:
-        try:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/"
-                f"models/{model}:generateContent"
-            )
-
-            response = requests.post(
-                url,
-                params={"key": GEMINI_KEY},
-                json={
-                    "contents": [
-                        {"parts": [{"text": prompt}]}
-                    ],
-                    "generationConfig": {
-                        "temperature": 0.9,
-                        "responseMimeType": "application/json"
-                    }
-                },
-                timeout=120
-            )
-
-            response.raise_for_status()
-            result = response.json()
-
-            raw = result["candidates"][0]["content"]["parts"][0]["text"]
-            episode = clean_json(raw)
-
-            if len(episode.get("scenes", [])) >= 4:
-                return episode
-
-        except Exception as e:
-            print("AI model failed:", model, e)
-
-    raise RuntimeError("AI script generation failed with all models")
+    print("Using built-in researched fallback script.", flush=True)
+    return fallback_episode(topic, facts)
 
 # =========================================================
 # VISUAL SOURCES
@@ -256,7 +313,6 @@ def pixabay_image(query):
                     "key": PIXABAY_KEY,
                     "q": q,
                     "image_type": "photo",
-                    "orientation": "vertical",
                     "safesearch": "true",
                     "per_page": 20
                 },
@@ -274,7 +330,7 @@ def pixabay_image(query):
                 return download_image(url)
 
         except Exception as e:
-            print(f"Pixabay failed ({q}):", e)
+            print(f"Pixabay failed ({q}):", e, flush=True)
 
     return None
 
@@ -312,7 +368,7 @@ def commons_image(query):
             return download_image(url)
 
     except Exception as e:
-        print("Wikimedia failed:", e)
+        print("Wikimedia failed:", e, flush=True)
 
     return None
 
@@ -482,7 +538,7 @@ def render_all_scenes(scenes):
     clip_paths = []
 
     for i, scene in enumerate(scenes):
-        print(f"Scene {i+1}/{len(scenes)}")
+        print(f"Scene {i+1}/{len(scenes)}", flush=True)
 
         narration = scene.get("narration", "").strip()
         query = scene.get("visual_query", "watch")
@@ -530,8 +586,8 @@ def render_all_scenes(scenes):
         final_video
     ])
 
-    print("Final video:", final_video)
-    print("Video length:", audio_duration(final_video))
+    print("Final video:", final_video, flush=True)
+    print("Video length:", audio_duration(final_video), flush=True)
     return final_video
 
 # =========================================================
@@ -557,7 +613,7 @@ def publish(video_path, caption):
         timeout=90
     )
 
-    print("Create container:", r.text)
+    print("Create container:", r.text, flush=True)
     r.raise_for_status()
 
     data = r.json()
@@ -583,7 +639,7 @@ def publish(video_path, caption):
             timeout=300
         )
 
-    print("Upload:", upload.status_code, upload.text)
+    print("Upload:", upload.status_code, upload.text, flush=True)
     upload.raise_for_status()
 
     for attempt in range(36):
@@ -599,7 +655,7 @@ def publish(video_path, caption):
         status_response.raise_for_status()
         status = status_response.json()
 
-        print(f"Processing attempt {attempt+1}:", status)
+        print(f"Processing attempt {attempt+1}:", status, flush=True)
 
         if status.get("status_code") == "FINISHED":
             break
@@ -621,7 +677,7 @@ def publish(video_path, caption):
         timeout=120
     )
 
-    print("Publish:", response.text)
+    print("Publish:", response.text, flush=True)
     response.raise_for_status()
 
     return response.json()
@@ -631,15 +687,15 @@ def publish(video_path, caption):
 # =========================================================
 
 def main():
-    print("="*50)
-    print("THE CHRONO ARCHIVE REEL BOT")
-    print("="*50)
+    print("="*50, flush=True)
+    print("THE CHRONO ARCHIVE REEL BOT", flush=True)
+    print("="*50, flush=True)
 
     topic = TOPIC or random.choice(TOPICS)
-    print("Chosen topic:", topic)
+    print("Chosen topic:", topic, flush=True)
 
     research = research_topic(topic)
-    print("Research collected:", len(research), "characters")
+    print("Research collected:", len(research), "characters", flush=True)
 
     episode = generate_episode(topic, research)
     scenes = episode.get("scenes", [])[:7]
@@ -653,18 +709,18 @@ def main():
         f"{title}\n\n#watchmaking #horology #watches #thechronoarchive"
     )
 
-    print("Episode:", title)
-    print("Scenes:", len(scenes))
+    print("Episode:", title, flush=True)
+    print("Scenes:", len(scenes), flush=True)
 
     video = render_all_scenes(scenes)
 
-    print("Publishing Reel...")
+    print("Publishing Reel...", flush=True)
     result = publish(video, caption)
 
-    print("="*50)
-    print("SUCCESS — REEL PUBLISHED")
-    print("Instagram media ID:", result.get("id"))
-    print("="*50)
+    print("="*50, flush=True)
+    print("SUCCESS — REEL PUBLISHED", flush=True)
+    print("Instagram media ID:", result.get("id"), flush=True)
+    print("="*50, flush=True)
 
 if __name__ == "__main__":
     main()
