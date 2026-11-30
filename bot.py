@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """THE CHRONO ARCHIVE — Watch-story Reel generator.
 
-Hodinkee article -> grounded 5-scene script -> neural TTS + subtle music bed
--> editorial card render + crossfades -> GitHub Release asset -> Instagram Reels publish.
+Hodinkee article -> grounded 5-scene script -> AI vision image check
+-> neural TTS + subtle music bed -> editorial card render + crossfades
+-> GitHub Release asset -> Instagram Reels publish.
 """
 
 import hashlib
 import html
 import json
 import logging
+import mimetypes
 import os
 import random
 import re
@@ -43,7 +45,7 @@ TTS_VOICES = [
 ]
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
-IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip()
+IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "").strip().strip('"').strip("'")
 GRAPH_API_BASE = os.getenv("GRAPH_API_BASE", "https://graph.instagram.com/v22.0").rstrip("/")
 PUBLIC_REEL_BASE_URL = os.getenv("PUBLIC_REEL_BASE_URL", "").strip().rstrip("/")
 GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
@@ -56,7 +58,8 @@ MIN_ARTICLE_CHARS = 250
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
     "comparison", "banner", "header", "sponsor", "promo", "newsletter",
-    "shop-banner", "related", "placeholder",
+    "shop-banner", "related", "placeholder", "recommended", "trending",
+    "more-stories", "sidebar",
 )
 
 HOOK_STYLES = [
@@ -107,11 +110,13 @@ def clean_text(value):
 
 class ArticleParser(HTMLParser):
     SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "aside"}
+    RELATED_CONTAINERS = {"related", "recommended", "trending", "sidebar", "more-from", "promo", "newsletter"}
 
     def __init__(self, base_url):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.skip_depth = 0
+        self.related_depth = 0
         self.in_p = False
         self.in_h1 = False
         self.paragraph = []
@@ -122,8 +127,17 @@ class ArticleParser(HTMLParser):
         self.links = []
         self.title = ""
 
-    def add_image(self, raw_url, context=""):
-        if not raw_url:
+    def _is_related_attrs(self, attrs):
+        blob = " ".join([
+            str(attrs.get("class") or ""),
+            str(attrs.get("id") or ""),
+            str(attrs.get("data-testid") or ""),
+            str(attrs.get("aria-label") or ""),
+        ]).lower()
+        return any(tok in blob for tok in self.RELATED_CONTAINERS)
+
+    def add_image(self, raw_url, context="", is_hero=False):
+        if not raw_url or self.related_depth:
             return
         raw_url = raw_url.strip()
         if raw_url.startswith(("data:", "blob:")):
@@ -140,6 +154,7 @@ class ArticleParser(HTMLParser):
             self.images.append({
                 "url": full,
                 "meta": clean_text(context + " " + full).lower(),
+                "is_hero": is_hero,
             })
 
     def handle_starttag(self, tag, attrs):
@@ -149,6 +164,9 @@ class ArticleParser(HTMLParser):
             self.skip_depth += 1
             return
         if self.skip_depth:
+            return
+        if self._is_related_attrs(attrs):
+            self.related_depth += 1
             return
 
         if tag == "h1":
@@ -160,18 +178,23 @@ class ArticleParser(HTMLParser):
         elif tag == "meta":
             prop = (attrs.get("property") or attrs.get("name") or "").lower()
             if prop in ("og:image", "twitter:image", "twitter:image:src"):
-                self.add_image(attrs.get("content"), attrs.get("alt", ""))
+                self.add_image(attrs.get("content"), attrs.get("alt", ""), is_hero=True)
             if prop in ("og:title", "twitter:title") and not self.title:
                 self.title = clean_text(attrs.get("content"))
         elif tag == "img":
+            if self.related_depth:
+                return
+            recent_p = self.paragraphs[-1][-180:] if self.paragraphs else ""
             context = " ".join([
                 attrs.get("alt", ""),
                 attrs.get("title", ""),
                 attrs.get("class", ""),
+                recent_p,
             ])
+            chosen_url = ""
             for key in ("src", "data-src", "data-lazy-src", "data-original"):
                 if attrs.get(key):
-                    self.add_image(attrs[key], context)
+                    chosen_url = attrs[key]
                     break
             srcset = attrs.get("srcset") or attrs.get("data-srcset")
             if srcset:
@@ -181,7 +204,10 @@ class ArticleParser(HTMLParser):
                     if bits:
                         candidates.append(bits[0])
                 if candidates:
-                    self.add_image(candidates[-1], context)
+                    chosen_url = candidates[-1]
+            if chosen_url:
+                is_hero = "hero" in chosen_url.lower() or "hero" in context.lower()
+                self.add_image(chosen_url, context, is_hero=is_hero)
         elif tag == "a":
             href = attrs.get("href", "").strip()
             if href:
@@ -200,6 +226,8 @@ class ArticleParser(HTMLParser):
             return
         if self.skip_depth:
             return
+        if self.related_depth and tag in {"div", "section", "ul", "ol", "article"}:
+            self.related_depth -= 1
         if tag == "h1" and self.in_h1:
             self.in_h1 = False
             self.title = clean_text("".join(self.heading)) or self.title
@@ -210,7 +238,7 @@ class ArticleParser(HTMLParser):
                 self.paragraphs.append(paragraph)
 
     def handle_data(self, data):
-        if self.skip_depth:
+        if self.skip_depth or self.related_depth:
             return
         if self.in_h1:
             self.heading.append(data)
@@ -434,6 +462,8 @@ ARTICLE TEXT:
                 if response.status_code in (429, 500, 502, 503, 504):
                     time.sleep(4 * (attempt + 1))
                     continue
+                if response.status_code == 404:
+                    break
                 response.raise_for_status()
                 parts = response.json().get("candidates", [{}])[0].get(
                     "content", {}
@@ -468,13 +498,21 @@ ARTICLE TEXT:
 
 def image_score(item, hint, title, view):
     meta = item.get("meta", "").lower()
+    url = item.get("url", "").lower()
     stop = {
         "the", "and", "for", "with", "from", "watch", "watches",
-        "hodinkee", "look", "this", "that", "photo",
+        "hodinkee", "look", "this", "that", "photo", "story", "news",
     }
-    tokens = set(re.findall(r"[a-z0-9]{3,}", (hint + " " + title).lower())) - stop
+    title_tokens = set(re.findall(r"[a-z0-9]{3,}", title.lower())) - stop
+    hint_tokens = set(re.findall(r"[a-z0-9]{3,}", hint.lower())) - stop
     meta_tokens = set(re.findall(r"[a-z0-9]{3,}", meta))
-    score = 7 * len(tokens & meta_tokens)
+
+    score = 0
+    if item.get("is_hero") or "hero" in url:
+        score += 12
+    score += 8 * len(title_tokens & meta_tokens)
+    score += 5 * len(hint_tokens & meta_tokens)
+
     view_terms = {
         "front": {"dial", "face", "front", "hands"},
         "back": {"back", "caseback", "movement", "calibre", "caliber", "rotor"},
@@ -483,10 +521,74 @@ def image_score(item, hint, title, view):
         "people": {"watchmaker", "founder", "collector", "portrait", "interview"},
         "workshop": {"workshop", "bench", "maker", "tools", "assembly"},
     }
-    score += 5 * len(view_terms.get(view, set()) & meta_tokens)
+    score += 3 * len(view_terms.get(view, set()) & meta_tokens)
+
     if any(term in meta for term in BAD_IMAGE_TERMS):
         score -= 100
     return score
+
+
+def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
+    """Ask Gemini vision if the image matches the article subject and scene narration."""
+    if not GEMINI_KEY:
+        return True
+
+    mime = mimetypes.guess_type(str(img_path))[0] or "image/jpeg"
+    try:
+        with Image.open(img_path) as im:
+            preview = im.copy()
+            preview.thumbnail((768, 768))
+            tmp_prev = img_path.with_name(f"{img_path.stem}_vision.jpg")
+            preview.convert("RGB").save(tmp_prev, "JPEG", quality=80)
+    except Exception:
+        return True
+
+    try:
+        img_bytes = tmp_prev.read_bytes()
+        import base64
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        prompt = (
+            "You are checking visual correspondence for a watch Reel.\n"
+            f"Article title: {article_title}\n"
+            f"Scene narration: {voice_text}\n"
+            f"Desired visual hint: {photo_hint}\n\n"
+            "Does this image show a watch or subject that genuinely fits the article and scene "
+            "without being an unrelated watch brand/model or random/off-topic image?\n"
+            "Reply with JSON only: {\"match\": true/false, \"reason\": \"short phrase\"}"
+        )
+        for model in ["gemini-flash-latest", "gemini-flash-lite-latest"]:
+            resp = SESSION.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": GEMINI_KEY},
+                json={
+                    "contents": [{
+                        "role": "user",
+                        "parts": [
+                            {"text": prompt},
+                            {"inline_data": {"mime_type": mime, "data": b64}},
+                        ],
+                    }],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                },
+                timeout=30,
+            )
+            if not resp.ok:
+                continue
+            parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            raw = "".join(p.get("text", "") for p in parts).strip()
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+            start, end = raw.find("{"), raw.rfind("}")
+            if start != -1 and end != -1:
+                verdict = json.loads(raw[start:end + 1])
+                matched = bool(verdict.get("match"))
+                log.info("Vision check (%s): %s (%s)", model, matched, verdict.get("reason", ""))
+                return matched
+    except Exception as exc:
+        log.warning("Vision check skipped: %s", exc)
+    finally:
+        tmp_prev.unlink(missing_ok=True)
+
+    return True
 
 
 def is_usable_photo(image):
@@ -559,14 +661,16 @@ def compose_photo(source, output):
     background.save(output, "JPEG", quality=95)
 
 
-def download_scene_image(images, hint, title, view, output, used_urls, seed):
+def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
+    fallback_composed = None
+
     for allow_reuse in (False, True):
-        for item in ranked:
+        for item in ranked[:10]:
             url = item.get("url", "")
             if not url or (url in used_urls and not allow_reuse):
                 continue
@@ -580,13 +684,21 @@ def download_scene_image(images, hint, title, view, output, used_urls, seed):
                     with Image.open(temp) as image:
                         if is_usable_photo(image):
                             compose_photo(image, output)
-                            used_urls.add(url)
-                            log.info("Selected scene image: %s", url)
-                            return
+                            if fallback_composed is None:
+                                fallback_composed = output.read_bytes()
+                            if verify_image_with_gemini(output, title, voice_text, hint):
+                                used_urls.add(url)
+                                log.info("Selected scene image: %s", url)
+                                return
                 finally:
                     temp.unlink(missing_ok=True)
             except Exception as exc:
                 log.warning("Image candidate failed: %s", exc)
+
+    if fallback_composed:
+        output.write_bytes(fallback_composed)
+        log.warning("Vision check fell back to best-scored image for scene %s.", seed)
+        return
 
     log.warning("No usable article photo for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
@@ -842,6 +954,7 @@ def main():
             photo_hint,
             article.get("title") or "",
             view_pref,
+            voice_text,
             jpg,
             used_urls,
             seed=idx,
