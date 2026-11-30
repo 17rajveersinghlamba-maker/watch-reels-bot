@@ -4,8 +4,8 @@
 Supports:
 - Topic / article selection via TOPIC_QUERY (keyword or Hodinkee URL)
 - Batch generation of 1 to 10 Reels at once via REEL_COUNT
-- Conversational scripts + free Piper neural TTS (with free edge-tts backup) + warm music bed
-- Scene-matched article photos with global web image fallback & word-to-image vision check
+- Tight story-driven scripts + free Piper neural TTS (with free edge-tts backup) + warm music bed
+- Article-first image selection with word-to-image vision check
 - Editorial card framing + crossfades + GitHub Release + Instagram Reels publish
 """
 
@@ -73,13 +73,10 @@ BAD_IMAGE_TERMS = (
     "more-stories", "sidebar",
 )
 
-HOOK_STYLES = [
-    "Drop a punchy collector tension or surprising article fact in the first 6 words—no throat-clearing.",
-    "Open like a sharp watch friend pointing out a detail everyone else walked past.",
-    "Start right on the weirdest or boldest design/engineering choice in the story.",
-    "Open with a quick 'wait a second' contrast from the article that makes people lean in.",
-    "Start mid-thought with real momentum—short, punchy, zero hype or buzzwords.",
-]
+NON_RASTER_EXTS = (
+    ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
+    ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
+)
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -118,6 +115,15 @@ def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def is_photo_url(url):
+    if not url:
+        return False
+    path = urlparse(url).path.lower()
+    if any(path.endswith(ext) for ext in NON_RASTER_EXTS):
+        return False
+    return True
 
 
 def prep_spoken_text(text):
@@ -166,7 +172,7 @@ class ArticleParser(HTMLParser):
             return
         full = urljoin(self.base_url, raw_url)
         parsed = urlparse(full)
-        if parsed.scheme not in ("http", "https"):
+        if parsed.scheme not in ("http", "https") or not is_photo_url(full):
             return
         low = full.lower()
         if any(term in low for term in BAD_IMAGE_TERMS):
@@ -417,43 +423,22 @@ def choose_article(candidates, picked_urls, topic_query=""):
 
 def fallback_script(article, topic_query=""):
     title = article["title"]
-    excerpt = clean_text(article["text"])[:500]
+    excerpt = clean_text(article["text"])[:650]
     if not excerpt:
-        excerpt = "The article digs into a watchmaking choice that most people miss."
-    focus_line = f" Focusing on {topic_query}." if topic_query else ""
+        excerpt = title
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", excerpt) if len(s.strip()) > 20]
+    scenes = []
+    for idx in range(5):
+        line = sentences[idx] if idx < len(sentences) else excerpt[:180]
+        scenes.append({
+            "voice": prep_spoken_text(line),
+            "view": "detail" if idx % 2 else "front",
+            "photo_hint": title,
+        })
     return {
         "title": title[:85],
-        "caption": (
-            f"{title[:120]} — worth a closer look. "
-            "#watches #horology #watchmaking #watchcollector"
-        ),
-        "scenes": [
-            {
-                "voice": f"Wait a second—look closely at {title}.{focus_line} Something here isn't ordinary.",
-                "view": "front",
-                "photo_hint": f"{title} {topic_query}".strip(),
-            },
-            {
-                "voice": excerpt[:210],
-                "view": "front",
-                "photo_hint": f"{title} dial {topic_query}".strip(),
-            },
-            {
-                "voice": "What's cool is why they made that call—and what it changes on the wrist.",
-                "view": "back",
-                "photo_hint": f"{title} caseback movement {topic_query}".strip(),
-            },
-            {
-                "voice": "Small design calls like this are usually what separate a forgettable watch from a keeper.",
-                "view": "detail",
-                "photo_hint": f"{title} detail {topic_query}".strip(),
-            },
-            {
-                "voice": "Would you wear this as-is, or is there one detail you'd change?",
-                "view": "front",
-                "photo_hint": title,
-            },
-        ],
+        "caption": f"{title[:130]} #watches #horology #watchcollecting",
+        "scenes": scenes,
     }
 
 
@@ -466,42 +451,29 @@ def generate_script(article, topic_query="", batch_idx=0):
         clean_text(image.get("meta", ""))[:160]
         for image in article.get("images", [])[:12]
     ]
-    hook = HOOK_STYLES[(batch_idx + random.randint(0, len(HOOK_STYLES) - 1)) % len(HOOK_STYLES)]
     focus_instruction = (
-        f"USER TOPIC FOCUS: Lean into '{topic_query}' where supported by the article.\n"
+        f"USER TOPIC FOCUS: Emphasize '{topic_query}' where covered in the article.\n"
         if topic_query else ""
     )
 
-    prompt = f"""You are a sharp, knowledgeable watch enthusiast writing a spoken script for an Instagram Reel.
-Write like a real person talking to a fellow collector—natural, conversational, observant, never stiff or salesy.
-
-USE ONLY THE SUPPLIED ARTICLE:
-- Every fact, number, name, or detail must come straight from the article text.
-- Never invent prices, specs, dates, materials, movements, quotes, or availability.
-- Do not guess a watch brand or model if the article doesn't state it.
+    prompt = f"""Rewrite the core story and concrete details from this watch article into a tight, natural 5-part spoken Reel script.
+Stick closely to what the article actually says—names, references, numbers, auction/release details, and specific observations—rephrased into direct, conversational speech as if telling a friend what stood out in the piece.
 {focus_instruction}
-HOW TO WRITE FOR SPOKEN AUDIO:
-- Exactly 5 scenes, ~36–46 seconds total spoken (roughly 95–120 words).
-- Scene 1 (Hook): Grab attention immediately with a real detail, tension, or surprise from the article. No "Hey guys", no "In the world of watches", no clickbait fluff.
-- Scene 2: Plain-spoken setup of what the story is actually about.
-- Scene 3: The sharpest technical, design, historical, or human detail from the piece.
-- Scene 4: Why watch people actually care—the collector takeaway.
-- Scene 5: A natural, specific question that invites a real comment.
-- Use contractions ("it's", "don't", "there's"), short sentences, and varied rhythm so it sounds spoken, not read.
-- Ban cliché AI/marketing phrases ("timeless elegance", "game changer", "testament to", "pinnacle", "elevates").
-- Each scene must move the story forward without repeating earlier points.
-- photo_hint must describe a concrete visual subject matching what's spoken in that scene.
+GUIDELINES:
+- Stay faithful to the article text; do not invent facts or specs not in the article.
+- Do not force a rigid formula or generic filler ("timeless elegance", "game changer", "testament to", "in the world of watches").
+- Keep each scene concise and natural to say out loud (~95–125 words total across 5 scenes).
+- Match photo_hint closely to the actual subject of the article and what is said in that scene.
 - view must be one of: front, back, detail, wrist, people, workshop.
-- Caption: one crisp hook line, brief Hodinkee credit, and 3–5 relevant hashtags.
+- Caption: punchy summary + Hodinkee nod + 3–4 hashtags.
 - Return ONLY valid JSON:
 {{"title":"...", "caption":"...", "scenes":[{{"voice":"...", "view":"front", "photo_hint":"..."}}]}}
 
-HOOK DIRECTION: {hook}
 ARTICLE TITLE: {article['title']}
 ARTICLE URL: {article['url']}
-IMAGE CONTEXTS: {json.dumps(image_context)}
+ARTICLE IMAGE CAPTIONS: {json.dumps(image_context)}
 ARTICLE TEXT:
-{article['text'][:7600]}"""
+{article['text'][:8000]}"""
 
     for model in MODELS:
         for attempt in range(2):
@@ -513,7 +485,7 @@ ARTICLE TEXT:
                         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                         "generationConfig": {
                             "responseMimeType": "application/json",
-                            "temperature": 0.85,
+                            "temperature": 0.9,
                         },
                     },
                     timeout=55,
@@ -541,7 +513,7 @@ ARTICLE TEXT:
                     scene["view"] = view if view in {
                         "front", "back", "detail", "wrist", "people", "workshop"
                     } else "detail"
-                    if len(scene["voice"]) < 15:
+                    if len(scene["voice"]) < 12:
                         raise ValueError("A scene has insufficient narration.")
                 data["scenes"] = scenes
                 data["title"] = clean_text(data.get("title")) or article["title"]
@@ -588,7 +560,7 @@ def image_score(item, hint, title, view):
 
 
 def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
-    """Check if the image actually lines up with the scene words & subject."""
+    """Check if the image aligns with the scene words & story context."""
     if not GEMINI_KEY:
         return True
 
@@ -602,12 +574,12 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
 
         b64 = base64.b64encode(tmp_prev.read_bytes()).decode("ascii")
         prompt = (
-            "You are checking word-to-image correspondence for a watch Reel scene.\n"
-            f"Article topic: {article_title}\n"
-            f"Spoken narration: {voice_text}\n"
-            f"Visual hint: {photo_hint}\n\n"
-            "Does this image line up well with what is being spoken and shown in this scene "
-            "(matching the watch/subject/detail rather than a mismatched or unrelated photo)?\n"
+            "Check if this image fits the spoken scene and article context.\n"
+            f"Article title: {article_title}\n"
+            f"Spoken scene: {voice_text}\n"
+            f"Scene hint: {photo_hint}\n\n"
+            "Does this image make sense alongside what is being said (no broken graphics, "
+            "unrelated junk, or obvious mismatch)?\n"
             'Reply with JSON only: {"match": true/false, "reason": "short phrase"}'
         )
 
@@ -644,60 +616,6 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint):
         tmp_prev.unlink(missing_ok=True)
 
     return True
-
-
-def search_web_images(query, limit=6):
-    """Search Wikimedia Commons & Openverse for public images matching a scene topic."""
-    results = []
-    q = clean_text(query)[:100]
-    if not q:
-        return results
-
-    try:
-        r = SESSION.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrnamespace": "6",
-                "gsrsearch": q,
-                "gsrlimit": str(limit),
-                "prop": "imageinfo",
-                "iiprop": "url|extmetadata",
-                "format": "json",
-            },
-            timeout=15,
-        )
-        if r.ok:
-            pages = (r.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                infos = page.get("imageinfo") or []
-                if not infos:
-                    continue
-                u = infos[0].get("url", "")
-                desc = clean_text(
-                    ((infos[0].get("extmetadata") or {}).get("ImageDescription") or {}).get("value", "")
-                )
-                if u:
-                    results.append({"url": u, "meta": f"{page.get('title', '')} {desc}".lower()})
-    except Exception as exc:
-        log.warning("Wikimedia image search failed: %s", exc)
-
-    try:
-        r = SESSION.get(
-            "https://api.openverse.org/v1/images/",
-            params={"q": q, "page_size": str(limit)},
-            timeout=15,
-        )
-        if r.ok:
-            for item in (r.json().get("results") or []):
-                u = item.get("url", "")
-                if u:
-                    results.append({"url": u, "meta": clean_text(item.get("title", "")).lower()})
-    except Exception as exc:
-        log.warning("Openverse image search failed: %s", exc)
-
-    return results[: limit * 2]
 
 
 def is_usable_photo(image):
@@ -771,7 +689,7 @@ def compose_photo(source, output):
 
 
 def _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
-    if not url:
+    if not url or not is_photo_url(url):
         return False
     try:
         response = SESSION.get(url, timeout=25)
@@ -795,14 +713,15 @@ def _try_download_and_compose(url, title, voice_text, hint, output, check_vision
 
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls, seed):
+    """Use photos from the article itself so visuals stay tied to the story."""
     ranked = sorted(
         images,
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
 
-    # 1. Try top article images that match the scene words
-    for item in ranked[:7]:
+    # 1. Prefer unused article photos that pass the word/context check
+    for item in ranked:
         url = item.get("url", "")
         if url in used_urls:
             continue
@@ -811,37 +730,32 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
             log.info("Selected article image: %s", url)
             return
 
-    # 2. Search web for a better match when article shots don't line up
-    queries = [q for q in [hint, f"{title} watch", "mechanical watch movement"] if q]
-    for q in queries:
-        log.info("Searching web for scene %s image: %s", seed, q)
-        for item in search_web_images(q, limit=6):
-            url = item.get("url", "")
-            if url in used_urls:
-                continue
-            if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
-                used_urls.add(url)
-                log.info("Selected web image: %s", url)
-                return
+    # 2. Allow reusing an article photo if it matches the scene and no unused ones passed
+    for item in ranked:
+        url = item.get("url", "")
+        if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=True):
+            used_urls.add(url)
+            log.info("Matched article image: %s", url)
+            return
 
-    # 3. Always prefer an actual usable photo over a blank dark backdrop
+    # 3. Fallback to any clean article photo rather than a random web photo or blank box
     for item in ranked:
         url = item.get("url", "")
         if url in used_urls and len(ranked) > 1:
             continue
         if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
             used_urls.add(url)
-            log.info("Selected fallback article photo: %s", url)
+            log.info("Fallback article image: %s", url)
             return
 
     for item in ranked:
         url = item.get("url", "")
         if _try_download_and_compose(url, title, voice_text, hint, output, check_vision=False):
             used_urls.add(url)
-            log.info("Reused fallback article photo: %s", url)
+            log.info("Reused article image: %s", url)
             return
 
-    log.warning("No usable image found for scene %s; using editorial backdrop.", seed)
+    log.warning("No usable article image for scene %s; using editorial backdrop.", seed)
     make_backdrop(output, seed)
 
 
@@ -851,7 +765,6 @@ def tts_mp3(text, output):
     output.unlink(missing_ok=True)
     wav_tmp = output.with_suffix(".wav")
 
-    # 1. Free local Piper neural TTS
     if PIPER_MODEL and Path(PIPER_MODEL).exists():
         try:
             run(
@@ -873,7 +786,6 @@ def tts_mp3(text, output):
         finally:
             wav_tmp.unlink(missing_ok=True)
 
-    # 2. Free edge-tts fallback
     voices = []
     for voice in EDGE_VOICES:
         if voice and voice not in voices:
