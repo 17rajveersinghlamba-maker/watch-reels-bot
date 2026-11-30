@@ -1,4 +1,3 @@
-
 name: THE CHRONO ARCHIVE
 
 on:
@@ -29,10 +28,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg and fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install Python dependencies
         run: |
@@ -57,11 +56,11 @@ jobs:
       - name: Research and generate documentary Reel
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          GEMINI_MODEL: gemini-3.5-flash-lite
+          GEMINI_MODEL: gemini-2.5-flash
           MAX_STORIES_PER_RUN: "1"
           MAX_CANDIDATES: "24"
           TTS_VOICE: en-US-AndrewNeural
-        run: python bot.py
+        run: python -u bot.py
 
       - name: Verify generated video
         if: success()
@@ -79,36 +78,13 @@ jobs:
               -of default=noprint_wrappers=1:nokey=1 "$FILE"
           done
 
-          echo "Verified $COUNT Reel(s)."
-
-      - name: Upload Reels and diagnostics
+      - name: Upload generated Reels and metadata
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chrono-archive-${{ github.run_number }}
+          name: chrono-archive-reels
           path: |
-            reels/
+            reels/*.mp4
+            reels/*.json
             history.json
-            work/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Save research history
-        if: always()
-        continue-on-error: true
-        run: |
-          git config user.name "chrono-archive-bot"
-          git config user.email "chrono-archive-bot@users.noreply.github.com"
-
-          git add -f history.json
-
-          if git diff --cached --quiet; then
-            echo "No history changes."
-            exit 0
-          fi
-
-          git commit -m "Update Chrono Archive research history"
-          git fetch origin "$GITHUB_REF_NAME"
-
-          git rebase "origin/$GITHUB_REF_NAME"
-          git push origin "HEAD:$GITHUB_REF_NAME"
+          if-no-files-found: ignore
