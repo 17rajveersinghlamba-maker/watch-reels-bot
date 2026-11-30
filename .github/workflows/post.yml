@@ -3,8 +3,13 @@ name: Post Watch Reel Now
 on:
   workflow_dispatch:
     inputs:
+      topic:
+        description: "Any watch, design, brand or concept to explain (blank = pick a fresh watch-news story)"
+        required: false
+        default: ""
+        type: string
       episode_pick:
-        description: "Force a script 1-6 (leave blank = next in order)"
+        description: "Optional: force one of the 6 built-in scripts (1-6)"
         required: false
         default: ""
         type: string
@@ -21,6 +26,7 @@ on:
 
 permissions:
   contents: write
+  models: read
 
 jobs:
   build:
@@ -46,6 +52,8 @@ jobs:
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          GH_MODELS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOPIC: ${{ inputs.topic }}
           EPISODE_PICK: ${{ inputs.episode_pick }}
           VOICE_FILE: ${{ inputs.voice_file }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
@@ -56,7 +64,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: reel
-          path: reel.mp4
+          path: |
+            reel.mp4
+            ffmpeg.log
           if-no-files-found: ignore
 
       - name: Save episode counter
