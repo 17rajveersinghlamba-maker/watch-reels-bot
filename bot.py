@@ -6,12 +6,13 @@ PIPELINE:
 2. Scrape the COMPLETE article text and images.
 3. Gemini reads the entire article and extracts exact watch identities,
    factual details, visual characteristics, and a five-scene story.
-4. Each scene gets its own targeted image searches.
-5. Download multiple candidates per scene.
-6. Gemini vision judges every candidate against the article + scene.
-7. Select the best matching image, not simply the first result.
-8. Edge TTS + music + captions + motion + crossfades.
-9. Save Reel + JSON, upload to GitHub Release, optionally publish to Instagram.
+4. Gemini matches the article's own images to the five scenes FIRST.
+5. Reuse article images whenever they genuinely match a scene.
+6. Only uncovered scenes use external image searches.
+7. Gemini vision judges external image candidates.
+8. Stop external candidate judging immediately at score >= 90.
+9. Edge TTS + music + captions + motion + crossfades.
+10. Save Reel + JSON, upload to GitHub Release, optionally publish to Instagram.
 
 Required:
     GEMINI_KEY
@@ -113,6 +114,9 @@ LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 35
 VISION_MIN_SCORE = 72
+ARTICLE_IMAGE_LIMIT = 18
+ARTICLE_IMAGE_MIN_SCORE = 70
+EXTERNAL_EARLY_STOP_SCORE = 90
 
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge", "collage",
@@ -162,7 +166,7 @@ def run(cmd, timeout=240, check=True):
     )
     if check and result.returncode:
         raise RuntimeError(
-            f"Command failed ({result.returncode}): {' '.join(map(str, cmd))}\n"
+            f"Command failed ({result.returncode}): {' '..join(map(str, cmd))}\n"
             f"{result.stderr[-2500:]}"
         )
     return result
@@ -926,7 +930,6 @@ def build_scene_queries(article, research, scene):
         if extra:
             queries.append(f"{exact or title} {clean_text(extra)} {hint}")
 
-    # Preserve order and deduplicate.
     unique = []
     seen = set()
     for q in queries:
@@ -936,30 +939,182 @@ def build_scene_queries(article, research, scene):
             unique.append(q)
 
     return unique[:5]
+def analyze_article_images_for_scenes(article, research, scenes):
+    """
+    Inspect article photos first and map the best photo to each scene.
+    Photos can be reused across scenes.
+    Returns: {scene_number: image_url}
+    """
+    images = []
+    candidates = article.get("images", [])[:ARTICLE_IMAGE_LIMIT]
+
+    log.info("ANALYZING ARTICLE PHOTOS FIRST (%d candidates)", len(candidates))
+
+    for idx, item in enumerate(candidates, 1):
+        url = item.get("url", "")
+        if not url:
+            continue
+
+        try:
+            response = SESSION.get(url, timeout=20)
+            if not response.ok or len(response.content) < 10000:
+                continue
+
+            image = load_image_bytes(response.content)
+            if not is_usable_photo(image):
+                continue
+
+            image.thumbnail((768, 768), Image.Resampling.LANCZOS)
+            images.append({
+                "url": url,
+                "meta": item.get("meta", ""),
+                "image": image.copy(),
+            })
+
+        except Exception as exc:
+            log.warning("Article photo download failed: %s", exc)
+
+    if not images:
+        log.warning("No usable article photos available.")
+        return {}
+
+    if not GEMINI_KEY:
+        log.warning("No Gemini key; article photo matching unavailable.")
+        return {}
+
+    scene_context = [
+        {
+            "scene": i + 1,
+            "voice": s.get("voice", ""),
+            "visual": s.get("photo_hint", ""),
+            "view": s.get("view", ""),
+        }
+        for i, s in enumerate(scenes[:5])
+    ]
+
+    prompt = f"""
+You are the visual editor for THE CHRONO ARCHIVE.
+
+The article's own photographs are provided below.
+Inspect EVERY image carefully before deciding which scene it can illustrate.
+
+ARTICLE:
+{article.get('title', '')}
+
+ARTICLE URL:
+{article.get('url', '')}
+
+ARTICLE SUMMARY:
+{research.get('article_summary', '')}
+
+WATCH IDENTITY:
+Brand: {research.get('brand', '')}
+Model: {research.get('model', '')}
+Reference: {research.get('reference', '')}
+Visual description: {research.get('watch_visual_description', '')}
+
+SCENES:
+{json.dumps(scene_context, ensure_ascii=False, indent=2)}
+
+The images are provided in order. Image 1 is the first attached image,
+Image 2 is the second, etc.
+
+TASK:
+- Match article photos to the scenes they genuinely illustrate.
+- Prefer the article's actual photography over external images.
+- A finished watch photograph can cover a product scene.
+- A wrist shot can cover a wearing/wrist scene.
+- A workshop image can cover a maker/workshop scene.
+- A dial, movement, caseback, engraving, or detail image should be matched
+  to scenes describing that detail.
+- A single image MAY be assigned to multiple scenes if it genuinely works
+  for all of them.
+- Do not force an image into a scene where it does not fit.
+- Do not assume an image shows a feature you cannot see.
+- Ignore irrelevant, duplicate, promotional, or low-quality photos.
+
+For every scene, select the best matching article image, or none.
+
+Score:
+100 = perfect scene match
+90 = excellent match
+70 = good and clearly usable
+below 70 = do not use
+
+Return JSON ONLY:
+{{
+  "matches": [
+    {{
+      "scene": 1,
+      "image": 1,
+      "score": 95,
+      "reason": "brief reason"
+    }}
+  ]
+}}
+
+Use image numbers starting at 1.
+Do not invent image numbers.
+"""
+
+    try:
+        verdict = gemini_json(
+            prompt,
+            temperature=0.1,
+            timeout=90,
+            images=[item["image"] for item in images],
+        )
+
+        if not verdict:
+            log.warning("Article-photo AI matching failed.")
+            return {}
+
+        selected = {}
+
+        for match in verdict.get("matches", []):
+            try:
+                scene_num = int(match.get("scene", 0))
+                image_num = int(match.get("image", 0))
+                score = int(match.get("score", 0))
+                reason = str(match.get("reason", ""))
+
+                if (
+                    1 <= scene_num <= len(scenes)
+                    and 1 <= image_num <= len(images)
+                    and score >= ARTICLE_IMAGE_MIN_SCORE
+                ):
+                    selected[scene_num] = images[image_num - 1]["url"]
+
+                    log.info(
+                        "ARTICLE PHOTO MATCH: scene=%d image=%d score=%d | %s",
+                        scene_num, image_num, score, reason,
+                    )
+
+            except (TypeType, ValueError):
+                continue
+
+        log.info(
+            "ARTICLE PHOTOS COVER %d/%d scenes",
+            len(selected), len(scenes),
+        )
+        return selected
+
+    except Exception as exc:
+        log.warning("Article image analysis failed: %s", exc)
+        return {}
 
 
 def search_scene_images(article, research, scene):
-    """Combine article images with targeted independent web searches."""
+    """Search external images only when article images don't cover the scene."""
     candidates = []
     seen = set()
-
-    # Article images get first inclusion, but are not automatically preferred.
-    for item in article.get("images", []):
-        url = item.get("url", "")
-        if url and url not in seen:
-            seen.add(url)
-            candidates.append({
-                "url": url,
-                "meta": clean_text(item.get("meta", "")).lower(),
-                "is_hero": bool(item.get("is_hero")),
-                "source": article.get("url", ""),
-            })
 
     queries = build_scene_queries(article, research, scene)
 
     for query in queries:
-        log.info("IMAGE SEARCH: %s", query)
+        log.info("EXTERNAL IMAGE SEARCH: %s", query)
         found = ddg_image_search(query, limit=15)
+
         for item in found:
             url = item.get("url", "")
             if url and url not in seen:
@@ -969,7 +1124,7 @@ def search_scene_images(article, research, scene):
         if len(candidates) >= MAX_IMAGES_PER_SCENE:
             break
 
-    log.info("Scene search found %d candidates", len(candidates))
+    log.info("External search found %d candidates", len(candidates))
     return candidates[:MAX_IMAGES_PER_SCENE]
 
 
@@ -1217,15 +1372,59 @@ def download_scene_image(
     used_urls,
     verified_cache,
     seed,
+    article_image_url="",
 ):
     """
-    Scene image selection:
-    - Analyze complete article first (done before this function).
-    - Search article images and web images.
-    - Download many candidates.
-    - Ask Gemini to score every image.
-    - Pick highest-scoring relevant image.
+    Scene image selection priority:
+
+    1. Use Gemini-selected article photo.
+    2. Only if article photo fails or no match exists, search externally.
+    3. Judge external candidates with Gemini.
+    4. Stop immediately when an external candidate scores >= 90.
+    5. If external search fails, try remaining article images.
+    6. Final fallback: designed backdrop.
     """
+
+    # --------------------------------------------------------
+    # PRIORITY 1 — GEMINI-SELECTED ARTICLE PHOTO
+    # --------------------------------------------------------
+
+    if article_image_url:
+        log.info(
+            "USING GEMINI-SELECTED ARTICLE PHOTO: %s",
+            article_image_url,
+        )
+
+        try:
+            response = SESSION.get(article_image_url, timeout=25)
+
+            if response.ok and len(response.content) >= 10000:
+                raw = response.content
+                src = load_image_bytes(raw)
+
+                if is_usable_photo(src):
+                    compose_photo(src, output, variant=seed % 5)
+                    used_urls.add(article_image_url)
+
+                    log.info(
+                        "ARTICLE PHOTO SELECTED — external search skipped."
+                    )
+                    return article_image_url
+
+        except Exception as exc:
+            log.warning(
+                "Article photo download failed; external fallback: %s",
+                exc,
+            )
+
+    # --------------------------------------------------------
+    # PRIORITY 2 — EXTERNAL SEARCH
+    # Only scenes not covered by a suitable article photo reach here.
+    # --------------------------------------------------------
+
+    log.info(
+        "NO SUITABLE ARTICLE PHOTO — STARTING EXTERNAL SEARCH"
+    )
 
     candidates = search_scene_images(article, research, scene)
     candidates.sort(
@@ -1237,11 +1436,11 @@ def download_scene_image(
     best_score = -1
     best_reason = ""
 
-    # Up to 25 candidate images get downloaded and judged per scene.
     max_judged = min(25, len(candidates))
 
     for idx, item in enumerate(candidates[:max_judged], 1):
         url = item.get("url", "")
+
         if not url or not is_photo_url(url):
             continue
 
@@ -1250,21 +1449,32 @@ def download_scene_image(
 
         try:
             response = SESSION.get(url, timeout=25)
+
             if not response.ok or len(response.content) < 12000:
                 continue
 
             raw = response.content
             src = load_image_bytes(raw)
+
             if not is_usable_photo(src):
                 continue
 
-            # Save a candidate preview to be judged by Gemini.
-            candidate_path = output.with_name(f"candidate_{seed}_{idx}.jpg")
-            src.convert("RGB").save(candidate_path, "JPEG", quality=92)
+            candidate_path = output.with_name(
+                f"candidate_{seed}_{idx}.jpg"
+            )
+            src.convert("RGB").save(
+                candidate_path,
+                "JPEG",
+                quality=92,
+            )
 
             verdict = judge_image_with_gemini(
-                candidate_path, article, research, scene
+                candidate_path,
+                article,
+                research,
+                scene,
             )
+
             candidate_path.unlink(missing_ok=True)
 
             score = int(verdict.get("score", 0))
@@ -1276,43 +1486,71 @@ def download_scene_image(
             }
 
             log.info(
-                "CANDIDATE %d/%d: score=%d %s",
-                idx, max_judged, score, reason,
+                "CANDIDATE %d/%d: score=%d | %s",
+                idx,
+                max_judged,
+                score,
+                reason,
             )
 
-            if url in used_urls:
-                score -= 8
+            adjusted_score = score
 
-            if score > best_score:
-                best_score = score
+            if url in used_urls:
+                adjusted_score -= 8
+
+            if adjusted_score > best_score:
+                best_score = adjusted_score
                 best = (url, raw)
                 best_reason = reason
 
-            # A nearly perfect candidate is enough.
-            if best_score >= 96:
+            # EARLY STOP: score >= 90 means stop judging immediately.
+            if score >= EXTERNAL_EARLY_STOP_SCORE:
+                log.info(
+                    "EARLY STOP: candidate scored %d/100 (threshold %d).",
+                    score,
+                    EXTERNAL_EARLY_STOP_SCORE,
+                )
+
+                best_score = adjusted_score
+                best = (url, raw)
+                best_reason = reason
                 break
 
         except Exception as exc:
-            log.warning("Candidate download/judge failed: %s", exc)
+            log.warning(
+                "Candidate download/judge failed: %s",
+                exc,
+            )
             continue
+
+    # --------------------------------------------------------
+    # SELECT THE BEST EXTERNAL IMAGE
+    # --------------------------------------------------------
 
     if best and best_score >= VISION_MIN_SCORE:
         url, raw = best
         src = load_image_bytes(raw)
+
         compose_photo(src, output, variant=seed % 5)
         used_urls.add(url)
+
         log.info(
-            "SELECTED IMAGE score=%d (%s)",
-            best_score, best_reason,
+            "SELECTED EXTERNAL IMAGE score=%d | %s",
+            best_score,
+            best_reason,
         )
         return url
 
+    # --------------------------------------------------------
+    # PRIORITY 3 — ARTICLE IMAGE FALLBACK
+    # --------------------------------------------------------
+
     log.warning(
-        "No candidate passed visual verification (best=%d). Searching fallback article images.",
+        "External search unsuccessful (best=%d). "
+        "Trying remaining article photos.",
         best_score,
     )
 
-    # Relaxed fallback: still must be judged as the correct subject.
     article_candidates = article.get("images", [])
     article_candidates.sort(
         key=lambda item: metadata_score(item, article, research, scene),
@@ -1321,33 +1559,50 @@ def download_scene_image(
 
     for item in article_candidates[:12]:
         url = item.get("url", "")
+
         if not url or not is_photo_url(url):
             continue
 
         try:
             response = SESSION.get(url, timeout=20)
+
             if not response.ok or len(response.content) < 12000:
                 continue
 
             src = load_image_bytes(response.content)
+
             if not is_usable_photo(src):
                 continue
 
             temp = output.with_name(f"fallback_{seed}.jpg")
             src.convert("RGB").save(temp, "JPEG", quality=90)
-            verdict = judge_image_with_gemini(temp, article, research, scene)
+
+            verdict = judge_image_with_gemini(
+                temp,
+                article,
+                research,
+                scene,
+            )
+
             temp.unlink(missing_ok=True)
 
             if verdict.get("score", 0) >= 60:
                 compose_photo(src, output, variant=seed % 5)
                 used_urls.add(url)
+
                 log.info("Selected article fallback image: %s", url)
                 return url
 
         except Exception as exc:
             log.warning("Fallback image failed: %s", exc)
 
-    log.error("No usable image found for scene. Using designed backdrop.")
+    # --------------------------------------------------------
+    # PRIORITY 4 — BACKDROP
+    # --------------------------------------------------------
+
+    log.error(
+        "No usable image found for scene. Using designed backdrop."
+    )
     make_backdrop(output, seed)
     return ""
 
@@ -1805,7 +2060,8 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
     # --------------------------------------------------------
     # CRITICAL ORDER:
-    # READ FULL ARTICLE -> ANALYZE -> WRITE SCRIPT -> SEARCH IMAGES
+    # READ FULL ARTICLE -> ANALYZE -> WRITE SCRIPT -> MATCH ARTICLE PHOTOS
+    # -> EXTERNAL SEARCH ONLY FOR UNCOVERED SCENES
     # --------------------------------------------------------
 
     log.info("=" * 70)
@@ -1824,10 +2080,37 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
 
     log.info("ARTICLE ANALYSIS COMPLETE")
     log.info("SUBJECT: %s", research.get("primary_subject"))
-    log.info("WATCH: %s %s %s", research.get("brand"), research.get("model"), research.get("reference"))
+    log.info(
+        "WATCH: %s %s %s",
+        research.get("brand"),
+        research.get("model"),
+        research.get("reference"),
+    )
 
-    # The scriptwriter receives article text AND the full research result.
+    # Scriptwriter receives article text AND full research.
     script = generate_script(article, research, topic_query=TOPIC_QUERY)
+
+    # --------------------------------------------------------
+    # ARTICLE IMAGES ARE ANALYZED AND MATCHED FIRST
+    # --------------------------------------------------------
+
+    article_image_matches = analyze_article_images_for_scenes(
+        article,
+        research,
+        script["scenes"][:5],
+    )
+
+    log.info(
+        "ARTICLE PHOTO COVERAGE: %d/5 scenes",
+        len(article_image_matches),
+    )
+
+    for scene_num, image_url in article_image_matches.items():
+        log.info(
+            "ARTICLE PHOTO ASSIGNED: scene %d -> %s",
+            scene_num,
+            image_url,
+        )
 
     music_track = pick_local_music_track()
 
@@ -1868,7 +2151,9 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
         tts_mp3(voice, mp3)
         dur = audio_duration(mp3)
 
-        # Independently search and judge images for this scene.
+        # Article photo is supplied directly if Gemini found a match.
+        # External searching is skipped inside download_scene_image
+        # whenever the selected article image successfully downloads.
         download_scene_image(
             article,
             research,
@@ -1877,6 +2162,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             used_urls,
             verified_cache,
             seed=idx + batch_idx,
+            article_image_url=article_image_matches.get(idx, ""),
         )
 
         write_ass(voice, dur, ass)
@@ -1912,6 +2198,7 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
                 "voice": script["scenes"][i].get("voice"),
                 "hint": script["scenes"][i].get("photo_hint"),
                 "image_search": script["scenes"][i].get("image_search"),
+                "article_image_match": article_image_matches.get(i + 1, ""),
             }
             for i in range(len(script["scenes"]))
         ],
@@ -1929,7 +2216,12 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
             hosted_url = f"{PUBLIC_REEL_BASE_URL}/{filename}"
         publish_reel_to_instagram(hosted_url, caption)
 
-    log.info("FINISHED REEL %d/%d: %s", batch_idx + 1, total_reels, final_mp4)
+    log.info(
+        "FINISHED REEL %d/%d: %s",
+        batch_idx + 1,
+        total_reels,
+        final_mp4,
+    )
     return final_mp4
 
 
@@ -1942,7 +2234,9 @@ def main():
     REELS.mkdir(parents=True, exist_ok=True)
 
     if not GEMINI_KEY:
-        log.warning("GEMINI_KEY missing: article analysis and visual judging unavailable.")
+        log.warning(
+            "GEMINI_KEY missing: article analysis and visual judging unavailable."
+        )
 
     token_ok = check_instagram_token()
 
@@ -1955,7 +2249,9 @@ def main():
     for i in range(REEL_COUNT):
         log.info(
             "GENERATING REEL %d/%d — topic=%r",
-            i + 1, REEL_COUNT, TOPIC_QUERY,
+            i + 1,
+            REEL_COUNT,
+            TOPIC_QUERY,
         )
 
         build_single_reel(
@@ -1969,7 +2265,10 @@ def main():
             time.sleep(8)
 
     if not token_ok:
-        log.error("Reels were generated, but Instagram publishing was disabled due to invalid token.")
+        log.error(
+            "Reels were generated, but Instagram publishing was disabled "
+            "due to invalid token."
+        )
 
 
 if __name__ == "__main__":
