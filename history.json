@@ -1,1 +1,113 @@
-{"videos":{},"clips":[]}
+{
+  "videos": {
+    "MYXNXVrUGRg": {
+      "title": "Is This the Craziest TAG Heuer Ever?",
+      "channel": "Teddy Baldassarre",
+      "url": "https://www.youtube.com/watch?v=MYXNXVrUGRg",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:32:52.838544+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] MYXNXVrUGRg: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "NG8nUSKwaos": {
+      "title": "What $3,000 Buys You in 2026",
+      "channel": "Teddy Baldassarre",
+      "url": "https://www.youtube.com/watch?v=NG8nUSKwaos",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:32:55.952290+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] NG8nUSKwaos: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "YNu1EzkL3vk": {
+      "title": "Watch Expert Brutally Roasts Subscribers’ FAKE Watches",
+      "channel": "Nico Leonard",
+      "url": "https://www.youtube.com/watch?v=YNu1EzkL3vk",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:32:59.163530+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] YNu1EzkL3vk: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "teQ98569w4k": {
+      "title": "The Watch Industry Is Making a HUGE Mistake in India",
+      "channel": "Nico Leonard",
+      "url": "https://www.youtube.com/watch?v=teQ98569w4k",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:02.222933+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] teQ98569w4k: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "bHx_85P2qfw": {
+      "title": "Breitling’s Best Retro Diver?",
+      "channel": "Watchfinder & Co.",
+      "url": "https://www.youtube.com/watch?v=bHx_85P2qfw",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:05.348330+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] bHx_85P2qfw: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "MtZAFh3rq2o": {
+      "title": "5 Must-See Grand Seiko Watches",
+      "channel": "Watchfinder & Co.",
+      "url": "https://www.youtube.com/watch?v=MtZAFh3rq2o",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:08.355141+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] MtZAFh3rq2o: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "IVraoNPkHdM": {
+      "title": "IWC FIXED one of the BIGGEST watchmaking ISSUES!",
+      "channel": "Adrian Barker",
+      "url": "https://www.youtube.com/watch?v=IVraoNPkHdM",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:11.331647+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] IVraoNPkHdM: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "uw4TvzPVKIM": {
+      "title": "I found a Rare Rolex GMT Master II to celebrate the Royal Navy and RAF Sea King",
+      "channel": "Adrian Barker",
+      "url": "https://www.youtube.com/watch?v=uw4TvzPVKIM",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:14.457228+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] uw4TvzPVKIM: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "lsDfofygwWs": {
+      "title": "£200,000 vs £80,000 Patek Philippe Nautilus",
+      "channel": "London Watch Collector",
+      "url": "https://www.youtube.com/watch?v=lsDfofygwWs",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:17.519330+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] lsDfofygwWs: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "_aBmD6sC7eo": {
+      "title": "A Day in The Life of a Watch Collector",
+      "channel": "London Watch Collector",
+      "url": "https://www.youtube.com/watch?v=_aBmD6sC7eo",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:20.592759+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] _aBmD6sC7eo: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "h8g4m0GrRaY": {
+      "title": "3 watches that have been moving this year. 🔥 #rolex #audemars #patek",
+      "channel": "Watch Eric",
+      "url": "https://www.youtube.com/watch?v=h8g4m0GrRaY",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:23.574378+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] h8g4m0GrRaY: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    },
+    "59_qBlIjBlw": {
+      "title": "A different level of engineering from Rolex. What do you think of the Deepsea Titanium?",
+      "channel": "Watch Eric",
+      "url": "https://www.youtube.com/watch?v=59_qBlIjBlw",
+      "status": "failed",
+      "clips_created": 0,
+      "processed_at": "2026-11-30T17:33:26.767082+00:00",
+      "error": "Command failed with exit code 1:\nERROR: [youtube] 59_qBlIjBlw: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n"
+    }
+  },
+  "clips": []
+}
