@@ -155,6 +155,13 @@ def clean_text(value):
     return re.sub(r"\s+", " ", value).strip()
 
 
+def _canon_url(url):
+    if not url:
+        return ""
+    p = urlparse(url.strip())
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{p.path}"
+
+
 def is_photo_url(url):
     if not url:
         return False
@@ -203,7 +210,11 @@ def _fit(draw, text, path, maxw, start, floor=14):
 def watch_subject_key(title="", url=""):
     """Normalize a story title/URL into a watch key so repeat stories on the same watch are caught."""
     raw = clean_text(title).lower()
-    raw = re.sub(r"\b(hands-on|hands on|review|introducing|first look|live pics|with|for|the|and|in|of|at|on|hodinkee)\b", " ", raw)
+    raw = re.sub(
+        r"\b(hands-on|hands on|review|introducing|first look|live pics|with|for|the|and|in|of|at|on|hodinkee)\b",
+        " ",
+        raw,
+    )
     tokens = re.findall(r"[a-z0-9]+", raw)
     if tokens:
         return " ".join(tokens[:5])
@@ -254,8 +265,9 @@ class ArticleParser(HTMLParser):
         low = full.lower()
         if any(term in low for term in BAD_IMAGE_TERMS):
             return
-        if full not in self.seen_images:
-            self.seen_images.add(full)
+        canon = _canon_url(full)
+        if canon and canon not in self.seen_images:
+            self.seen_images.add(canon)
             self.images.append({
                 "url": full,
                 "meta": clean_text(context + " " + full).lower(),
@@ -389,6 +401,15 @@ def save_used(url, title=""):
     )
 
 
+def _already_used_article(url="", title="", used_urls=None, used_keys=None):
+    used_urls = used_urls or set()
+    used_keys = used_keys or set()
+    if url and url in used_urls:
+        return True
+    wkey = watch_subject_key(title=title, url=url)
+    return bool(wkey and wkey in used_keys)
+
+
 def fetch_candidates():
     candidates, seen = [], set()
     feeds = [
@@ -514,11 +535,8 @@ def choose_article(candidates, picked_urls, topic_query=""):
                     s += 10
             if c.get("url") in picked_urls:
                 s -= 1000
-            elif c.get("url") in used_urls:
-                s -= 25
-            wkey = watch_subject_key(title=c.get("title", ""), url=c.get("url", ""))
-            if wkey and wkey in used_keys:
-                s -= 25
+            elif _already_used_article(c.get("url", ""), c.get("title", ""), used_urls, used_keys):
+                s -= 30
             return s
 
         ranked = sorted(candidates, key=match_score, reverse=True)
@@ -537,13 +555,11 @@ def choose_article(candidates, picked_urls, topic_query=""):
         if not any(t in f"{c.get('title', '')} {c.get('url', '')}".lower() for t in SKIP_STORY_TERMS)
     ] or candidates
 
-    def _is_already_used(c):
-        if c.get("url") in used_urls or c.get("url") in picked_urls:
-            return True
-        wkey = watch_subject_key(title=c.get("title", ""), url=c.get("url", ""))
-        return bool(wkey and wkey in used_keys)
-
-    fresh = [c for c in filtered if not _is_already_used(c)]
+    fresh = [
+        c for c in filtered
+        if c.get("url") not in picked_urls
+        and not _already_used_article(c.get("url", ""), c.get("title", ""), used_urls, used_keys)
+    ]
     unpicked = [c for c in filtered if c.get("url") not in picked_urls]
     pool = fresh or unpicked or filtered
     if not pool:
@@ -558,19 +574,23 @@ def choose_article(candidates, picked_urls, topic_query=""):
         ),
         reverse=True,
     )
-    shortlist = pool[:6]
+    shortlist = pool[:8]
     random.shuffle(shortlist)
 
     best_article = None
     best_score = -10**9
     for cand in shortlist:
         art = scrape_article(cand)
-        sc = _article_quality_score(art, topic_query=q)
+        is_rep = _already_used_article(art.get("url", ""), art.get("title", ""), used_urls, used_keys)
+        if fresh and is_rep:
+            log.info("Skipping scraped repeat watch story: %r", art.get("title"))
+            continue
+        sc = _article_quality_score(art, topic_query=q) - (50 if is_rep else 0)
         log.info(
             "Article check: %r -> score=%d, images=%d, chars=%d",
             art.get("title"), sc, len(art.get("images") or []), len(art.get("text") or ""),
         )
-        if sc >= 35:
+        if sc >= 35 and not is_rep:
             return art
         if sc > best_score:
             best_score = sc
@@ -740,8 +760,8 @@ def image_score(item, hint, title, view):
 
     view_terms = {
         "front": {"dial", "face", "front", "hands"},
-        "back": {"back", "caseback", "movement", "calibre", "caliber", "rotor"},
-        "detail": {"detail", "crown", "bezel", "dial", "hands", "finishing"},
+        "back": {"back", "caseback", "movement", "calibre", "caliber", "rotor", "hinged"},
+        "detail": {"detail", "crown", "bezel", "dial", "hands", "finishing", "hinged", "caseback"},
         "wrist": {"wrist", "wearing", "on-wrist"},
         "people": {"watchmaker", "founder", "collector", "portrait", "interview"},
         "workshop": {"workshop", "bench", "maker", "tools", "assembly"},
@@ -754,7 +774,7 @@ def image_score(item, hint, title, view):
 
 
 def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, strict_hint=True):
-    """Return True if the image matches the article subject (and optionally the scene hint)."""
+    """Return True if the image matches the article subject (and specific scene/feature when strict_hint=True)."""
     if not GEMINI_KEY:
         return True
 
@@ -766,10 +786,24 @@ def verify_image_with_gemini(img_path, article_title, voice_text, photo_hint, st
             preview.convert("RGB").save(buf, format="JPEG", quality=80)
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        if strict_hint:
+        detail_focus = any(
+            k in f"{photo_hint} {voice_text}".lower()
+            for k in (
+                "case back", "caseback", "hinged", "movement", "calibre",
+                "caliber", "rotor", "engraving", "clasp", "crown", "lug",
+            )
+        )
+
+        if strict_hint and detail_focus:
+            requirement = (
+                f"Does this image show the ACTUAL watch/subject of the article AND clearly show or depict "
+                f"the specific feature/angle mentioned in '{photo_hint}' / narration (such as a hinged case back, "
+                "caseback, movement, or specific detail) rather than just a generic front dial view or unrelated watch?"
+            )
+        elif strict_hint:
             requirement = (
                 "Does this image show the ACTUAL watch/subject of the article AND reasonably fit "
-                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model?"
+                f"the scene/hint ('{photo_hint}') without showing an unrelated watch brand/model or cutting off the main subject?"
             )
         else:
             requirement = (
@@ -858,38 +892,38 @@ def make_backdrop(path, seed=0):
     image.save(path, "JPEG", quality=94)
 
 
-VARIANT_ANCHORS = [(0.5, 0.5), (0.30, 0.35), (0.70, 0.65), (0.5, 0.28), (0.5, 0.72)]
+VARIANT_ANCHORS = [(0.5, 0.46), (0.44, 0.45), (0.56, 0.47), (0.5, 0.38), (0.5, 0.54)]
 
 
 def compose_photo(source, output, variant=0):
-    """Full-bleed editorial frame. variant>0 re-crops the same photo into a new 'shot'."""
+    """Full-bleed editorial frame with subject-safe centering so watches/details stay in frame."""
     source = ImageOps.exif_transpose(source).convert("RGB")
     if is_mostly_white_cutout(source):
-        mx = int(source.width * 0.08)
-        my = int(source.height * 0.08)
+        mx = int(source.width * 0.06)
+        my = int(source.height * 0.06)
         if source.width - 2 * mx > 240 and source.height - 2 * my > 240:
             source = source.crop((mx, my, source.width - mx, source.height - my))
 
     if variant:
         ax, ay = VARIANT_ANCHORS[variant % len(VARIANT_ANCHORS)]
-        cw, ch = int(source.width * 0.62), int(source.height * 0.62)
+        cw, ch = int(source.width * 0.78), int(source.height * 0.78)
         if cw >= 480 and ch >= 340:
-            x0 = int((source.width - cw) * ax)
-            y0 = int((source.height - ch) * ay)
+            x0 = max(0, min(source.width - cw, int((source.width - cw) * ax)))
+            y0 = max(0, min(source.height - ch, int((source.height - ch) * ay)))
             source = source.crop((x0, y0, x0 + cw, y0 + ch))
 
     aspect = source.width / max(1, source.height)
 
     if aspect <= 0.8:
         canvas = ImageOps.fit(
-            source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.4)
+            source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.44)
         )
     else:
-        bg = ImageOps.fit(source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
+        bg = ImageOps.fit(source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.45))
         bg = bg.filter(ImageFilter.GaussianBlur(40))
         bg = Image.blend(bg, Image.new("RGB", (WIDTH, HEIGHT), (8, 10, 14)), 0.70)
-        fh = int(round(min(1500, max(1000, WIDTH / aspect))))
-        fg = ImageOps.fit(source, (WIDTH, fh), method=Image.Resampling.LANCZOS)
+        fh = int(round(min(1420, max(980, WIDTH / aspect))))
+        fg = ImageOps.fit(source, (WIDTH, fh), method=Image.Resampling.LANCZOS, centering=(0.5, 0.45))
         mask = Image.new("L", (WIDTH, fh), 255)
         md = ImageDraw.Draw(mask)
         fade = 70
@@ -898,7 +932,7 @@ def compose_photo(source, output, variant=0):
             md.line([(0, i), (WIDTH, i)], fill=a)
             md.line([(0, fh - 1 - i), (WIDTH, fh - 1 - i)], fill=a)
         canvas = bg
-        y = max(120, min((HEIGHT - fh) // 2 - 120, HEIGHT - fh - 420))
+        y = max(160, min((HEIGHT - fh) // 2 - 110, HEIGHT - fh - 430))
         canvas.paste(fg, (0, y), mask)
 
     gh = 820
@@ -925,23 +959,31 @@ def _open_bytes(raw):
 
 
 def fetch_watch_fallback_images(title, hint, view):
-    """Search Wikimedia Commons and Openverse for extra photos of the specific watch."""
+    """Search Wikimedia Commons and Openverse for extra photos of the specific watch/detail."""
     base = re.sub(r"[^a-zA-Z0-9\s-]", " ", title or "").strip()
     words = [
         w for w in base.split()
-        if w.lower() not in {"hands", "on", "review", "introducing", "with", "from", "the", "and", "for", "hodinkee"}
+        if w.lower() not in {"hands", "on", "review", "introducing", "with", "from", "the", "and", "for", "hodinkee", "live", "pics"}
     ]
     core = " ".join(words[:5]).strip()
     queries = []
     if core and hint:
         queries.append(f"{core} {hint}")
+    if hint and any(k in hint.lower() for k in ("caseback", "case back", "hinged", "movement", "calibre")):
+        queries.append(f"{core} caseback" if core else f"{hint} watch")
     if core:
         queries.append(f"{core} watch")
     if hint:
         queries.append(f"{hint} watch")
 
+    deduped_q = []
+    for q in queries:
+        qn = re.sub(r"\s+", " ", q).strip()
+        if qn and qn.lower() not in {x.lower() for x in deduped_q}:
+            deduped_q.append(qn)
+
     found, seen = [], set()
-    for q in queries[:3]:
+    for q in deduped_q[:3]:
         try:
             r = SESSION.get(
                 "https://commons.wikimedia.org/w/api.php",
@@ -957,12 +999,13 @@ def fetch_watch_fallback_images(title, hint, view):
                 for p in (r.json().get("query") or {}).get("pages", {}).values():
                     ii = (p.get("imageinfo") or [{}])[0]
                     url = ii.get("thumburl") or ii.get("url") or ""
+                    ck = _canon_url(url)
                     if (
-                        url and url not in seen and is_photo_url(url)
+                        url and ck and ck not in seen and is_photo_url(url)
                         and ii.get("mime") in ("image/jpeg", "image/png")
                         and (ii.get("width") or 0) >= 360 and (ii.get("height") or 0) >= 260
                     ):
-                        seen.add(url)
+                        seen.add(ck)
                         found.append({"url": url, "meta": f"{q} {p.get('title', '')}".lower(), "is_hero": False})
         except Exception as exc:
             log.warning("Commons watch search failed (%s): %s", q, exc)
@@ -976,11 +1019,12 @@ def fetch_watch_fallback_images(title, hint, view):
             if r.ok:
                 for item in r.json().get("results") or []:
                     url = item.get("url") or ""
+                    ck = _canon_url(url)
                     if (
-                        url and url not in seen and is_photo_url(url)
+                        url and ck and ck not in seen and is_photo_url(url)
                         and (item.get("width") or 0) >= 360 and (item.get("height") or 0) >= 260
                     ):
-                        seen.add(url)
+                        seen.add(ck)
                         found.append({"url": url, "meta": f"{q} {item.get('title', '')}".lower(), "is_hero": False})
         except Exception as exc:
             log.warning("Openverse watch search failed (%s): %s", q, exc)
@@ -990,22 +1034,30 @@ def fetch_watch_fallback_images(title, hint, view):
 
 def download_scene_image(images, hint, title, view, voice_text, output, used_urls,
                          verified_cache, seed, use_counts=None):
-    """Pick a vision-verified article image; fall back to watch-specific online images if needed."""
+    """Pick a vision-verified image with canonical URL deduplication and detail-aware fallback."""
     if use_counts is None:
         use_counts = {}
+
     ranked = sorted(
         images,
-        key=lambda item: image_score(item, hint, title, view),
+        key=lambda item: (
+            _canon_url(item.get("url", "")) not in used_urls,
+            -use_counts.get(_canon_url(item.get("url", "")), 0),
+            image_score(item, hint, title, view),
+        ),
         reverse=True,
     )
     pool = []
 
-    def _scan(candidates, limit):
+    def _scan(candidates, limit, allow_reuse_strict=False):
         for item in candidates[:limit]:
             url = item.get("url", "")
-            if not url or not is_photo_url(url):
+            ck = _canon_url(url)
+            if not url or not ck or not is_photo_url(url):
                 continue
-            if verified_cache.get(url) is False:
+            if verified_cache.get(ck) is False:
+                continue
+            if not allow_reuse_strict and ck in used_urls:
                 continue
             try:
                 response = SESSION.get(url, timeout=25)
@@ -1016,46 +1068,50 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
                 if not is_usable_photo(src):
                     continue
 
-                compose_photo(src, output, variant=use_counts.get(url, 0))
+                shot_idx = use_counts.get(ck, 0)
+                compose_photo(src, output, variant=shot_idx)
 
-                if url not in used_urls and verify_image_with_gemini(
-                    output, title, voice_text, hint, strict_hint=True
-                ):
-                    verified_cache[url] = True
-                    used_urls.add(url)
-                    use_counts[url] = use_counts.get(url, 0) + 1
-                    log.info("Selected scene image (exact match): %s", url)
+                if verify_image_with_gemini(output, title, voice_text, hint, strict_hint=True):
+                    verified_cache[ck] = True
+                    used_urls.add(ck)
+                    use_counts[ck] = shot_idx + 1
+                    log.info("Selected scene image (exact match, shot %d): %s", use_counts[ck], url)
                     return True
 
                 is_subj = (
-                    verified_cache[url]
-                    if url in verified_cache
+                    verified_cache[ck]
+                    if ck in verified_cache
                     else verify_image_with_gemini(
                         output, title, voice_text, hint, strict_hint=False
                     )
                 )
-                verified_cache[url] = is_subj
+                verified_cache[ck] = is_subj
                 if is_subj:
-                    pool.append((url, raw))
+                    pool.append((ck, url, raw))
             except Exception as exc:
                 log.warning("Image candidate failed (%s): %s", url, exc)
         return False
 
-    if _scan(ranked, 10):
+    if _scan(ranked, 14, allow_reuse_strict=False):
         return
 
-    if not pool:
+    detail_focus = any(
+        k in f"{hint} {voice_text}".lower()
+        for k in ("case back", "caseback", "hinged", "movement", "calibre", "caliber", "rotor", "engraving")
+    )
+    if detail_focus or not pool:
         extra = fetch_watch_fallback_images(title, hint, view)
-        if extra:
-            _scan(extra, len(extra))
+        if extra and _scan(extra, len(extra), allow_reuse_strict=False):
+            return
 
     if pool:
         fresh = [p for p in pool if p[0] not in used_urls]
-        url, raw = fresh[0] if fresh else min(pool, key=lambda p: use_counts.get(p[0], 0))
-        compose_photo(_open_bytes(raw), output, variant=use_counts.get(url, 0))
-        used_urls.add(url)
-        use_counts[url] = use_counts.get(url, 0) + 1
-        log.info("Selected verified watch image (shot %d): %s", use_counts[url], url)
+        ck, url, raw = fresh[0] if fresh else min(pool, key=lambda p: use_counts.get(p[0], 0))
+        shot_idx = use_counts.get(ck, 0)
+        compose_photo(_open_bytes(raw), output, variant=shot_idx)
+        used_urls.add(ck)
+        use_counts[ck] = shot_idx + 1
+        log.info("Selected verified watch image (shot %d): %s", use_counts[ck], url)
         return
 
     log.warning("No vision-verified watch photo for scene %s; using editorial backdrop.", seed)
@@ -1167,12 +1223,12 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
     denom = max(1, total_frames - 1)
 
     if idx % 2 == 1:
-        zoom_expr = f"1.0+0.09*(1-cos(PI*on/{denom}))/2"
-        x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
+        zoom_expr = f"1.0+0.05*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.46+0.08*on/{denom})"
     else:
-        zoom_expr = f"1.09-0.09*(1-cos(PI*on/{denom}))/2"
-        x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
-    y_expr = "(ih-ih/zoom)*0.42"
+        zoom_expr = f"1.05-0.05*(1-cos(PI*on/{denom}))/2"
+        x_expr = f"(iw-iw/zoom)*(0.54-0.08*on/{denom})"
+    y_expr = "(ih-ih/zoom)*0.46"
 
     vf = (
         f"scale=4320:-2:flags=lanczos,"
@@ -1324,9 +1380,10 @@ def commons_image(brand, model, tmp, tried):
             urls.append(ii.get("thumburl") or ii.get("url"))
     random.shuffle(urls)
     for url in urls[:7]:
-        if not url or url in tried:
+        ck = _canon_url(url)
+        if not url or not ck or ck in tried:
             continue
-        tried.add(url)
+        tried.add(ck)
         try:
             resp = SESSION.get(url, headers={"Referer": "https://commons.wikimedia.org/"}, timeout=30)
             if not resp.ok or len(resp.content) < 12000:
@@ -1521,6 +1578,14 @@ def build_single_reel(candidates, picked_urls, batch_idx, total_reels):
         save_used(article["url"], title=article.get("title") or "")
 
     script = generate_script(article, topic_query=TOPIC_QUERY, batch_idx=batch_idx)
+    _, used_keys, _ = load_used_entries()
+    script_key = watch_subject_key(
+        title=script.get("title") or article.get("title") or "",
+        url=article.get("url") or "",
+    )
+    if script_key and script_key in used_keys:
+        log.warning("Generated script matches previously used watch key %r; continuing with run.", script_key)
+
     music_track = pick_local_music_track()
 
     run_id = hashlib.sha256(
