@@ -738,8 +738,6 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
         music = "music.wav"
 
     bg = build_background()
-    rng = np.random.default_rng(3)
-    grains = [rng.integers(-8, 9, (H, W, 1), dtype=np.int16) for _ in range(6)]
     badge = f"EP. {ep_num}  |  {episode['tag']}"
 
     music_in = ["-stream_loop", "-1", "-i", music] if music.endswith(".mp3") else ["-i", music]
@@ -749,10 +747,11 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
         f"[1:a]volume=1.35[v];[2:a]volume=0.22,afade=t=in:d=1.2,afade=t=out:st={max(0.0, total - 1.8):.2f}:d=1.8[m];"
         "[v][m]amix=inputs=2:duration=first:normalize=0[aout]",
         "-map", "0:v", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "medium", "-b:v", "6M", "-maxrate", "8M", "-bufsize", "12M",
+        "-profile:v", "high", "-g", "60", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
         "-t", f"{total:.2f}", out_mp4]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=open("ffmpeg.log", "w"))
 
     bi = 0
     for idx in range(total_frames):
@@ -796,8 +795,7 @@ def render_reel(episode, ep_num, vo, out_mp4="reel.mp4"):
             draw.text((W / 2, 1460), f"Follow for Episode {ep_num + 1}", font=font(36), fill=c2, anchor="mm",
                       stroke_width=4, stroke_fill=(12, 8, 4))
 
-        arr = np.asarray(frame, dtype=np.int16) + grains[idx % 6]
-        proc.stdin.write(np.clip(arr, 0, 255).astype(np.uint8).tobytes())
+        proc.stdin.write(frame.tobytes())
 
     proc.stdin.close()
     rc = proc.wait()
