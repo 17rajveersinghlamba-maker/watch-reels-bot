@@ -52,7 +52,7 @@ jobs:
       - name: Research and generate Reel
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          GEMINI_MODEL: gemini-2.5-flash-lite
+          GEMINI_MODEL: gemini-3.5-flash-lite
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           MAX_STORIES_PER_RUN: "1"
         run: python bot.py
