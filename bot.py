@@ -1090,7 +1090,7 @@ Do not invent image numbers.
                         scene_num, image_num, score, reason,
                     )
 
-            except (TypeType, ValueError):
+            except (TypeError, ValueError):
                 continue
 
         log.info(
