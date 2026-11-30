@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Episode style: auto, scene, or normie"
+        description: "Episode mode: auto, scene, or normie"
         required: false
         default: "auto"
         type: choice
@@ -13,12 +13,12 @@ on:
           - scene
           - normie
       custom_topic:
-        description: "Optional topic or hook idea (leave blank for automatic)"
+        description: "Optional watch topic or hook idea (leave blank for auto)"
         required: false
         default: ""
         type: string
       voice_file:
-        description: "Optional path to a voice file in repo (leave blank for automatic voice)"
+        description: "Optional voice file path in repo (leave blank for one-click voice)"
         required: false
         default: ""
         type: string
