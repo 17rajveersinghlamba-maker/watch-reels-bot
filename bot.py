@@ -63,6 +63,7 @@ GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
+GW, GH = 1080, 1350
 XFADE_SEC = 0.25
 MIN_ARTICLE_CHARS = 250
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
@@ -83,6 +84,32 @@ NON_RASTER_EXTS = (
     ".pdf", ".djvu", ".tif", ".tiff", ".svg", ".webm", ".ogg",
     ".ogv", ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov",
 )
+
+SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+G_BG, G_GOLD, G_INK, G_WHITE = (27, 21, 17), (200, 161, 90), (27, 21, 17), (245, 238, 225)
+
+GRID_THEMES = {
+    "6 dress watches that never age": [
+        ("Cartier", "Tank Must"), ("Jaeger-LeCoultre", "Reverso"), ("Patek Philippe", "Calatrava"),
+        ("Vacheron Constantin", "Patrimony"), ("A. Lange & Sohne", "Saxonia"), ("Piaget", "Altiplano"),
+        ("Omega", "De Ville"), ("Nomos", "Tangente"),
+    ],
+    "6 steel sports icons, ranked by obsession": [
+        ("Rolex", "Submariner"), ("Audemars Piguet", "Royal Oak"), ("Patek Philippe", "Nautilus"),
+        ("Omega", "Speedmaster"), ("Tudor", "Black Bay"), ("IWC", "Ingenieur"),
+        ("Cartier", "Santos"), ("Grand Seiko", "Snowflake"),
+    ],
+    "6 watches collectors quietly chase": [
+        ("F.P. Journe", "Chronometre Bleu"), ("Jaeger-LeCoultre", "Master Control"),
+        ("Breguet", "Classique"), ("Zenith", "El Primero"), ("Heuer", "Carrera"),
+        ("Universal Geneve", "Compax"), ("Longines", "Heritage"), ("A. Lange & Sohne", "Lange 1"),
+    ],
+    "6 affordable watches with real soul": [
+        ("Seiko", "5 Sports"), ("Casio", "F-91W"), ("Hamilton", "Khaki Field"), ("Timex", "Marlin"),
+        ("Orient", "Bambino"), ("Citizen", "Promaster"), ("Swatch", "MoonSwatch"), ("Tissot", "PRX"),
+    ],
+}
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -150,6 +177,45 @@ def limit_scene(text, max_words=26):
     if m and len(m.group(1).split()) >= 8:
         return m.group(1)
     return cut.rstrip(",;:-") + "."
+
+
+def load_font(size, bold=False):
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    )
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _font(path, size):
+    if Path(path).exists():
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def _fit(draw, text, path, maxw, start, floor=14):
+    s = start
+    while s > floor and draw.textlength(text, font=_font(path, s)) > maxw:
+        s -= 2
+    return _font(path, s)
 
 
 class ArticleParser(HTMLParser):
@@ -468,37 +534,32 @@ def gemini_json(prompt, temperature=0.9):
     if not GEMINI_KEY:
         return None
     for model in MODELS:
-        for attempt in range(2):
-            try:
-                response = SESSION.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    params={"key": GEMINI_KEY},
-                    json={
-                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                        "generationConfig": {
-                            "responseMimeType": "application/json",
-                            "temperature": temperature,
-                        },
+        try:
+            r = SESSION.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": GEMINI_KEY},
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": temperature,
                     },
-                    timeout=35,
-                )
-                if response.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                if response.status_code == 404:
-                    break
-                response.raise_for_status()
-                parts = response.json().get("candidates", [{}])[0].get(
-                    "content", {}
-                ).get("parts", [])
-                raw = "".join(p.get("text", "") for p in parts).strip()
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
-                start, end = raw.find("{"), raw.rfind("}")
-                if start != -1 and end != -1:
-                    return json.loads(raw[start:end + 1])
-            except Exception as exc:
-                log.warning("Gemini JSON call failed (%s): %s", model, exc)
-                time.sleep(1.5)
+                },
+                timeout=35,
+            )
+            if r.status_code in (404, 429, 500, 502, 503, 504):
+                continue
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            raw = re.sub(
+                r"^```(?:json)?\s*|\s*```$",
+                "",
+                "".join(p.get("text", "") for p in parts).strip(),
+                flags=re.I,
+            )
+            return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        except Exception as exc:
+            log.warning("gemini_json failed (%s): %s", model, exc)
     return None
 
 
@@ -538,27 +599,53 @@ ARTICLE IMAGE CAPTIONS: {json.dumps(image_context)}
 ARTICLE TEXT:
 {article['text'][:6500]}"""
 
-    data = gemini_json(prompt, temperature=0.9)
-    if isinstance(data, dict):
-        try:
-            scenes = data.get("scenes") or []
-            if len(scenes) != 5:
-                raise ValueError("Gemini did not return exactly five scenes.")
-            for scene in scenes:
-                scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice")))
-                scene["photo_hint"] = clean_text(scene.get("photo_hint"))
-                view = str(scene.get("view", "detail")).lower()
-                scene["view"] = view if view in {
-                    "front", "back", "detail", "wrist", "people", "workshop"
-                } else "detail"
-                if len(scene["voice"]) < 12:
-                    raise ValueError("A scene has insufficient narration.")
-            data["scenes"] = scenes
-            data["title"] = clean_text(data.get("title")) or article["title"]
-            data["caption"] = clean_text(data.get("caption")) or article["title"]
-            return data
-        except Exception as exc:
-            log.warning("Script validation failed: %s", exc)
+    for model in MODELS:
+        for attempt in range(2):
+            try:
+                response = SESSION.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "temperature": 0.9,
+                        },
+                    },
+                    timeout=35,
+                )
+                if response.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                if response.status_code == 404:
+                    break
+                response.raise_for_status()
+                parts = response.json().get("candidates", [{}])[0].get(
+                    "content", {}
+                ).get("parts", [])
+                raw = "".join(p.get("text", "") for p in parts).strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+                start, end = raw.find("{"), raw.rfind("}")
+                data = json.loads(raw[start:end + 1])
+                scenes = data.get("scenes") or []
+                if len(scenes) != 5:
+                    raise ValueError("Gemini did not return exactly five scenes.")
+                for scene in scenes:
+                    scene["voice"] = limit_scene(prep_spoken_text(scene.get("voice")))
+                    scene["photo_hint"] = clean_text(scene.get("photo_hint"))
+                    view = str(scene.get("view", "detail")).lower()
+                    scene["view"] = view if view in {
+                        "front", "back", "detail", "wrist", "people", "workshop"
+                    } else "detail"
+                    if len(scene["voice"]) < 12:
+                        raise ValueError("A scene has insufficient narration.")
+                data["scenes"] = scenes
+                data["title"] = clean_text(data.get("title")) or article["title"]
+                data["caption"] = clean_text(data.get("caption")) or article["title"]
+                return data
+            except Exception as exc:
+                log.warning("Script generation failed (%s): %s", model, exc)
+                time.sleep(1.5)
 
     log.warning("All Gemini attempts failed; using fallback script.")
     return fallback_script(article, topic_query=topic_query)
@@ -724,7 +811,6 @@ def compose_photo(source, output, variant=0):
     aspect = source.width / max(1, source.height)
 
     if aspect <= 0.8:
-        # Portrait photo: fill the whole screen, no frame, no dead space.
         canvas = ImageOps.fit(
             source, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.4)
         )
@@ -745,7 +831,6 @@ def compose_photo(source, output, variant=0):
         y = max(120, min((HEIGHT - fh) // 2 - 120, HEIGHT - fh - 420))
         canvas.paste(fg, (0, y), mask)
 
-    # Bottom shade so captions are always readable.
     gh = 820
     grad = Image.new("L", (WIDTH, gh))
     gd = ImageDraw.Draw(grad)
@@ -753,7 +838,6 @@ def compose_photo(source, output, variant=0):
         gd.line([(0, yy), (WIDTH, yy)], fill=int(205 * (yy / gh) ** 1.6))
     canvas.paste(Image.new("RGB", (WIDTH, gh), (6, 8, 12)), (0, HEIGHT - gh), grad)
 
-    # Soft top shade for the brand mark.
     th = 340
     tgrad = Image.new("L", (WIDTH, th))
     td = ImageDraw.Draw(tgrad)
@@ -781,7 +865,7 @@ def download_scene_image(images, hint, title, view, voice_text, output, used_url
         key=lambda item: image_score(item, hint, title, view),
         reverse=True,
     )
-    pool = []  # verified subject photos: (url, raw_bytes)
+    pool = []
 
     for item in ranked[:10]:
         url = item.get("url", "")
@@ -939,7 +1023,6 @@ def render_scene_clip(jpg_path, mp3_path, ass_path, dur, out_mp4, idx, music_tra
     total_frames = max(1, int(round(dur * FPS)))
     denom = max(1, total_frames - 1)
 
-    # Stronger move + a gentle drift so nothing ever sits still.
     if idx % 2 == 1:
         zoom_expr = f"1.0+0.09*(1-cos(PI*on/{denom}))/2"
         x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
@@ -1044,49 +1127,6 @@ def concat_clips_with_xfade(clips, durations, out_mp4):
 
 
 # ===================== GRID MODE =====================
-GW, GH = 1080, 1350
-SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-G_BG, G_GOLD, G_INK, G_WHITE = (27, 21, 17), (200, 161, 90), (27, 21, 17), (245, 238, 225)
-
-GRID_THEMES = {
-    "6 dress watches that never age": [
-        ("Cartier", "Tank Must"), ("Jaeger-LeCoultre", "Reverso"), ("Patek Philippe", "Calatrava"),
-        ("Vacheron Constantin", "Patrimony"), ("A. Lange & Sohne", "Saxonia"), ("Piaget", "Altiplano"),
-        ("Omega", "De Ville"), ("Nomos", "Tangente"),
-    ],
-    "6 steel sports icons, ranked by obsession": [
-        ("Rolex", "Submariner"), ("Audemars Piguet", "Royal Oak"), ("Patek Philippe", "Nautilus"),
-        ("Omega", "Speedmaster"), ("Tudor", "Black Bay"), ("IWC", "Ingenieur"),
-        ("Cartier", "Santos"), ("Grand Seiko", "Snowflake"),
-    ],
-    "6 watches collectors quietly chase": [
-        ("F.P. Journe", "Chronometre Bleu"), ("Jaeger-LeCoultre", "Master Control"),
-        ("Breguet", "Classique"), ("Zenith", "El Primero"), ("Heuer", "Carrera"),
-        ("Universal Geneve", "Compax"), ("Longines", "Heritage"), ("A. Lange & Sohne", "Lange 1"),
-    ],
-    "6 affordable watches with real soul": [
-        ("Seiko", "5 Sports"), ("Casio", "F-91W"), ("Hamilton", "Khaki Field"), ("Timex", "Marlin"),
-        ("Orient", "Bambino"), ("Citizen", "Promaster"), ("Swatch", "MoonSwatch"), ("Tissot", "PRX"),
-    ],
-}
-
-
-def _font(path, size):
-    if Path(path).exists():
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
-            pass
-    return ImageFont.load_default()
-
-
-def _fit(draw, text, path, maxw, start, floor=14):
-    s = start
-    while s > floor and draw.textlength(text, font=_font(path, s)) > maxw:
-        s -= 2
-    return _font(path, s)
-
 
 def plan_grid(used_titles, used_models):
     if TOPIC_QUERY:
