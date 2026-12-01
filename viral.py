@@ -8,6 +8,7 @@ Install: keep this file next to bot.py with ONE line directly above
 VOICE_STYLE options: shuffle (random each reel), viral, convo (two friends
 talking), meme (+ MEME_FLAVOR: shuffle/confused/hype/roast/unhinged),
 parable (relatable comic/parable watch storytelling),
+ai (self-aware AI comedian: the narrator admits it is a robot and jokes about it),
 standard / human (original bot behaviour, untouched).
 
 Also: plain-language hooks for normal people, big on-screen hook text,
@@ -29,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 W, H = 1080, 1920
 
 S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
-     "style": "viral", "ep": 0, "pool": [], "bk": 0}
+     "style": "viral", "ep": 0, "pool": [], "bk": 0, "flavor": ""}
 
 BRAND_TAGS = {
     "Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
@@ -175,6 +176,43 @@ Good hooks: "Why does this watch have so many dials?"
 Bad hooks: "Jaeger-LeCoultre launches the Ultra Thin Reverso."
 """
 
+FUN = """
+MAKE IT FUNNY AND ALIVE (the most important rule):
+- Every scene needs a laugh, a gasp or a "wait, what?". Never just a fact read aloud.
+- Short punchy sentences, contractions, talk how real people talk.
+- ONE vivid comparison per scene that anyone instantly gets (money, food, school,
+  phones, cars, family). Setup first, twist second, end on the funniest word.
+- Banned boring openers: "Have you ever", "Check out", "This watch", "Introducing", "Today we".
+- Make the last line something people want to argue about in the comments.
+"""
+
+
+CRAFT = """
+WRITE LIKE A SHARP COMEDY WRITER, NOT A BROCHURE:
+1. Silently pick the ONE most absurd, surprising or relatable fact in the article.
+   The whole reel serves that single idea.
+2. Silently draft 5 hooks and keep the one a stranger could not scroll past.
+   The hook is a COMPLETE sentence that makes sense alone, never a fragment.
+3. Specifics beat adjectives: a real number, material, price or name from the
+   article is funnier than "amazing" or "crazy".
+4. Use real comedy tools: misdirection (say it straight, then twist), rule of
+   three, a comparison to an everyday thing, understatement, and a callback to
+   the hook in the last line.
+5. EVERY line is a complete sentence that makes sense when heard alone.
+6. Sound like one confident, witty person with taste. Never a salesperson,
+   never a textbook, never a robot reading specs (unless the style says so).
+7. Cut every word that does not earn a laugh or a fact.
+8. Vary the closing question. Do not always end with "valid or cooked".
+"""
+
+
+def _share(style):
+    if style == "ai":
+        return ("Yes, an AI made this. Yes, it knows. "
+                "Tell the robot it's wrong in the comments, it can take it.")
+    return "Send this to a friend who is into watches (or isn't, yet)."
+
+
 FLAVORS = {
     "confused": "A baffled friend trying to understand it: 'bro what even is this', "
                 "'I don't get it... wait, actually?'. Funny, honest confusion.",
@@ -190,11 +228,14 @@ FLAVORS = {
 def _resolve_style():
     raw = os.getenv("VOICE_STYLE", "").strip().lower()
     if raw == "shuffle":
-        return random.choice(["viral", "meme"])
+        return random.choice(["meme", "meme", "meme", "ai", "ai", "ai",
+                              "viral", "viral", "convo", "convo"])
     if raw in ("", "viral"):
         return "viral"
-    if raw in ("convo", "meme", "parable"):
+    if raw in ("convo", "meme", "parable", "ai"):
         return raw
+    if raw in ("robot", "aiwink"):
+        return "ai"
     if raw in ("comic", "comic_parable"):
         return "parable"
     return None  # standard / human: leave the original bot behaviour
@@ -234,6 +275,21 @@ B = the watch-obsessed friend who explains in plain words.
 5 (A, max 20 words): a verdict that echoes line 1 and ends with a
   split-opinion question to viewers, e.g. "Fine, I'd wear it. Would you?"
 """
+    if style == "ai":
+        return """
+FORMAT: SELF-AWARE AI COMEDIAN, 5 scenes. The narrator openly admits it is an AI
+and leans into it. Dry, deadpan, a little dramatic about being a robot.
+1 (max 12 words): confess you are an AI AND hook the topic in one line,
+  e.g. "I'm an AI and this watch just broke my brain."
+2-4 (10-18 words each): each ties ONE real article fact to a DIFFERENT AI joke
+  (no wrist to wear it on, never touched anything, my training data, panic
+  calculating, GPU sweating, a toaster could replace me, pretending to be chill).
+  Never repeat the same joke.
+5 (max 20 words): punchline that echoes scene 1, then hand the verdict to humans
+  with a split-opinion question ("valid or cooked? Ask a human, I'll wait.").
+Jokes are about being a machine. Never claim real experiences as fact. Real
+article facts only, never invent specs or prices. Keep it PG.
+"""
     if style == "meme":
         return f"""
 FORMAT: SINGLE NARRATOR, MEME ENERGY, 5 scenes. Flavor: {FLAVORS[flavor]}
@@ -271,6 +327,8 @@ def _script(ns, article, research, topic_query, style, flavor):
 You write viral Instagram Reels scripts for a watch page called THE CHRONO ARCHIVE.
 Goal: maximum watch-time, shares, saves and comments. {focus}
 {PLAIN}
+{FUN}
+{CRAFT}
 Use ONLY facts found in the article. Never invent numbers, references or history.
 No ads, no marketing copy. Pick the most interesting angle (weird design, price,
 history, how it works) and stay on it.
@@ -296,17 +354,18 @@ Return ONLY JSON:
 "scenes":[{{"speaker":"A","voice":"","view":"detail","photo_hint":"","image_search":""}}]}}
 """
     data = ns["gemini_json"](
-        prompt, temperature=0.85 if style == "meme" else 0.7, timeout=30)
+        prompt, temperature=0.9 if style in ("meme", "ai") else 0.8,
+        timeout=30)
     if not data or not isinstance(data.get("scenes"), list) \
             or len(data["scenes"]) != 5:
         return None
 
     valid = {"front", "back", "detail", "wrist", "people",
              "workshop", "historical", "environment"}
-    first_max = 14 if style == "convo" else 11
+    first_max = 20  # never chop the hook mid-sentence
     for i, sc in enumerate(data["scenes"]):
         voice = limit_scene(sanitize(sc.get("voice", "")),
-                            max_words=first_max if i == 0 else 22)
+                            max_words=first_max if i == 0 else 30)
         if not voice or is_bad(voice):
             return None
         sc["voice"] = voice
@@ -335,7 +394,7 @@ Return ONLY JSON:
     src = article.get("source", "")
     data["caption"] = (
         f"{hook_voice}\n\n{body}\n\n"
-        "Send this to a friend who is into watches (or isn't, yet).\n"
+        f"{_share(style)}\n"
         "Follow @chrono_archivist for a new watch story every day.\n\n"
         f"Source: {src}\n\n{' '.join(_hashtags(research))}"
     )[:2200]
@@ -377,6 +436,11 @@ def _local_script(ns, article, research, style):
                  "Okay, that's actually kind of interesting.", picks[1],
                  "Fine, I'd wear it. Would you?"]
         spk = ["A", "B", "A", "B", "A"]
+    elif style == "ai":
+        lines = [f"I'm an AI and even I have feelings about {what}.",
+                 picks[0], picks[1], picks[2],
+                 "Humans, valid or cooked? I'll wait."]
+        spk = ["A"] * 5
     elif style == "meme":
         lines = [f"Bro, what even is {what}?", picks[0], picks[1], picks[2],
                  "So, valid or cooked?"]
@@ -403,12 +467,80 @@ def _local_script(ns, article, research, style):
     base["style"] = style
     base["caption"] = (
         f"{lines[0]}\n\n{lines[4]}\n\n"
-        "Send this to a friend who is into watches (or isn't, yet).\n"
+        f"{_share(style)}\n"
         "Follow @chrono_archivist for a new watch story every day.\n\n"
         f"Source: {article.get('source', '')}\n\n"
         f"{' '.join(_hashtags(research))}"
     )[:2200]
     return base
+
+
+# ------------------------------------------------------------------
+# voice: expressive plan per scene + clean tail so sentences never get cut
+# ------------------------------------------------------------------
+
+ML_A = "en-US-AndrewMultilingualNeural"   # warm, natural, deep
+ML_B = "en-US-AvaMultilingualNeural"      # second speaker in convo
+TAIL_SEC = 0.38                           # silence after every line
+LEAD_SEC = 0.12                           # silence before every line (no clipped first word)
+
+_BASE = {"viral": (4, -1), "parable": (0, -2), "convo": (4, 0),
+         "meme": (2, 0), "ai": (0, -3)}
+_FLAV = {"hype": (3, 3), "roast": (-3, -3), "confused": (-1, 2),
+         "unhinged": (5, 4)}
+
+
+def _voice_plan(style, i, spk, text, flavor=""):
+    """(voices, rate, pitch): hook punchy and bright, middle lines alternate,
+    last line slower and lower so the punchline lands, questions lift."""
+    voices = [ML_B, VOICE_B] if (style == "convo" and spk == "B") else [ML_A]
+    r, p = _BASE.get(style, (3, -1))
+    fr, fp = _FLAV.get(flavor, (0, 0)) if style == "meme" else (0, 0)
+    r, p = r + fr, p + fp
+    if i == 0:
+        r, p = r + 4, p + 2
+    elif i == 4:
+        r, p = r - 4, p - 3
+    else:
+        r, p = (r + 2, p) if i % 2 else (r - 1, p - 1)
+    if str(text).strip().endswith("?"):
+        r, p = r - 2, p + 3
+    r = max(-12, min(18, r))
+    p = max(-8, min(8, p))
+    return voices, f"{r:+d}%", f"{p:+d}Hz"
+
+
+def _polish(ns, path):
+    """Warm up the voice a little (compress + presence) and add a short silent
+    tail so the scene crossfade never eats the last word."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    tmp = path.with_name("pol_" + path.name)
+    cmd = ["ffmpeg", "-y", "-i", str(path), "-af",
+           "highpass=f=70,acompressor=threshold=0.125:ratio=3:attack=5:"
+           "release=90:makeup=1.6,equalizer=f=3200:t=q:w=1.2:g=2,"
+           f"adelay={int(LEAD_SEC * 1000)}:all=1,apad=pad_dur={TAIL_SEC}",
+           "-c:a", "libmp3lame", "-b:a", "160k", "-ar", "44100", str(tmp)]
+    try:
+        run = ns.get("run")
+        if run:
+            run(cmd, timeout=60)
+        else:
+            import subprocess
+            subprocess.run(cmd, check=True, timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if tmp.exists() and tmp.stat().st_size > 1000:
+            tmp.replace(path)
+            return True
+    except Exception as exc:
+        try:
+            ns["log"].warning("Voice polish skipped: %s", exc)
+        except Exception:
+            pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return False
 
 
 # ------------------------------------------------------------------
@@ -429,12 +561,13 @@ def install(ns):
             return orig_gen(article, research, topic_query,
                             voice_style or ns.get("VOICE_STYLE", "standard"))
         S.update(seen={}, ass_n=0, tts_n=0, hook="", speakers=[],
-                 style=style, ep=0, pool=[], bk=0)
+                 style=style, ep=0, pool=[], bk=0, flavor="")
         try:
             S["ep"] = len(ns["load_used"]())
         except Exception:
             pass
         flavor = _pick_flavor() if style == "meme" else ""
+        S["flavor"] = flavor
         data = None
         for attempt in range(4):
             ns["GEMINI_COOLDOWN_UNTIL"] = 0.0
@@ -458,29 +591,27 @@ def install(ns):
 
     def tts_mp3(text, output, timings_out=None, voice_style="standard"):
         st = (voice_style or "").lower()
-        if st == "convo":
-            voice = VOICE_A
-            old_v, old_p = ns["EDGE_VOICES"], ns["TTS_PITCH"]
-            ns["EDGE_VOICES"] = [voice] + [v for v in old_v if v != voice]
-            ns["TTS_PITCH"] = "0Hz"
-            try:
-                return orig_tts(text, output, timings_out=timings_out,
-                                voice_style="human")
-            finally:
-                ns["EDGE_VOICES"], ns["TTS_PITCH"] = old_v, old_p
-        if st != "meme":
+        if st not in ("meme", "convo", "viral", "ai", "parable"):
             return orig_tts(text, output, timings_out=timings_out,
                             voice_style=voice_style)
-        # meme: deeper voice, natural pace, no pitch shift (accurate cues)
+        i = S["tts_n"]
+        S["tts_n"] += 1
+        spk = S["speakers"][i] if i < len(S["speakers"]) else "A"
+        voices, rate, pitch = _voice_plan(st, i, spk, text, S["flavor"])
         old_v, old_r, old_p = ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"]
-        ns["EDGE_VOICES"] = [VOICE_MEME] + [v for v in old_v if v != VOICE_MEME]
-        ns["TTS_RATE"] = "+0%"
-        ns["TTS_PITCH"] = "0Hz"
+        ns["EDGE_VOICES"] = voices + [v for v in old_v if v not in voices]
+        ns["TTS_RATE"], ns["TTS_PITCH"] = rate, pitch
         try:
-            return orig_tts(text, output, timings_out=timings_out,
-                            voice_style="human")
+            orig_tts(text, output, timings_out=timings_out,
+                     voice_style="human")
         finally:
-            ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"] = old_v, old_r, old_p
+            ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"] = \
+                old_v, old_r, old_p
+        if _polish(ns, output) and timings_out:
+            shifted = [(s + LEAD_SEC, e + LEAD_SEC, t)
+                       for s, e, t in timings_out]
+            timings_out.clear()
+            timings_out.extend(shifted)
 
     def _do_compose(src, output, variant=0):
         fp = _fp(src)
