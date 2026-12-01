@@ -66,8 +66,6 @@ PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
-
-
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
 TTS_RATE = os.getenv("TTS_RATE", "+3%")
 TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz")
@@ -102,6 +100,13 @@ MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
 MAX_JUDGED_PER_SCENE = 20
 VISION_MIN_SCORE = 72
+
+FOCUS_KEYWORDS = (
+    "hanhart",
+    "enamel",
+    "porchet",
+    "sound in the mist",
+)
 
 BAD_IMAGE_TERMS = (
     "logo", "avatar", "icon", "sprite", "author", "badge",
@@ -323,38 +328,125 @@ def clean_article_text(text):
 
 
 # ============================================================
-# GEMINI
+# GEMINI + OPENAI-COMPATIBLE FALLBACK
 # ============================================================
 
-def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
-    """Gemini JSON helper that tries available models without killing image fallback."""
-    global GEMINI_DISABLED_FOR_RUN
-
-    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+def call_openai_compatible_fallback(
+    prompt,
+    temperature=0.35,
+    timeout=35,
+    images=None,
+):
+    """Fallback to an OpenAI-compatible chat/completions endpoint (e.g. OpenRouter/Groq)."""
+    if not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
+    base = FALLBACK_BASE_URL.rstrip("/")
+    endpoint = (
+        base if base.endswith("/chat/completions")
+        else f"{base}/chat/completions"
+    )
+
+    model = (
+        FALLBACK_VISION_MODEL if images else FALLBACK_TEXT_MODEL
+    ) or FALLBACK_TEXT_MODEL
+
+    if not model:
+        return None
+
+    if images:
+        content = [{"type": "text", "text": prompt}]
+        for image in images:
+            buf = io.BytesIO()
+            image.convert("RGB").save(buf, format="JPEG", quality=85)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+    else:
+        content = prompt
+
+    headers = {
+        "Authorization": f"Bearer {FALLBACK_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": temperature,
+    }
+
+    try:
+        resp = requests.post(
+            endpoint,
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            log.warning(
+                "Fallback API error %s (%s): %s",
+                resp.status_code,
+                model,
+                resp.text[:300],
+            )
+            return None
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content", "")
+        if isinstance(raw_content, list):
+            raw = "".join(
+                part.get("text", "")
+                for part in raw_content
+                if isinstance(part, dict)
+            ).strip()
+        else:
+            raw = str(raw_content or "").strip()
+
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start < 0 or end < 0:
+            log.warning("Fallback model (%s) returned no JSON", model)
+            return None
+
+        return json.loads(raw[start:end + 1])
+
+    except Exception as exc:
+        log.warning("Fallback request failed (%s): %s", model, exc)
+        return None
+
+
+def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
+    """Gemini JSON helper with fast failover to OpenAI-compatible fallback on 429/503/timeout."""
+    global GEMINI_DISABLED_FOR_RUN
+
+    effective_timeout = min(timeout, 30)
     parts = [{"text": prompt}]
 
     if images:
         for image in images:
             buf = io.BytesIO()
-            image.convert("RGB").save(
-                buf, format="JPEG", quality=85
-            )
-
+            image.convert("RGB").save(buf, format="JPEG", quality=85)
             parts.append({
                 "inline_data": {
                     "mime_type": "image/jpeg",
-                    "data": base64.b64encode(
-                        buf.getvalue()
-                    ).decode("ascii"),
+                    "data": base64.b64encode(buf.getvalue()).decode("ascii"),
                 }
             })
 
     quota_hits = 0
+    transient_failures = 0
 
-    for model in MODELS:
-        for attempt in range(2):
+    if GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN:
+        for model in MODELS:
             try:
                 response = SESSION.post(
                     (
@@ -363,41 +455,36 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                     ),
                     params={"key": GEMINI_KEY},
                     json={
-                        "contents": [{
-                            "role": "user",
-                            "parts": parts,
-                        }],
+                        "contents": [{"role": "user", "parts": parts}],
                         "generationConfig": {
                             "responseMimeType": "application/json",
                             "temperature": temperature,
                         },
                     },
-                    timeout=timeout,
+                    timeout=effective_timeout,
                 )
 
                 if response.status_code == 404:
-                    log.warning(
-                        "Gemini model unavailable: %s", model
-                    )
-                    break
+                    log.warning("Gemini model unavailable: %s", model)
+                    continue
 
                 if response.status_code == 429:
                     quota_hits += 1
+                    transient_failures += 1
                     log.warning(
                         "Gemini quota/rate limit on %s: %s",
                         model,
                         response.text[:300],
                     )
-                    break
+                    continue
 
                 if response.status_code in (500, 502, 503, 504):
+                    transient_failures += 1
                     log.warning(
                         "Gemini server error %s on %s",
                         response.status_code,
                         model,
                     )
-                    if attempt == 0:
-                        time.sleep(2)
                     continue
 
                 if not response.ok:
@@ -407,7 +494,7 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                         model,
                         response.text[:500],
                     )
-                    break
+                    continue
 
                 result_parts = (
                     response.json()
@@ -417,61 +504,51 @@ def gemini_json(prompt, temperature=0.35, timeout=45, images=None):
                 )
 
                 raw = "".join(
-                    part.get("text", "")
-                    for part in result_parts
+                    part.get("text", "") for part in result_parts
                 ).strip()
 
-                raw = re.sub(
-                    r"^```(?:json)?\s*|\s*```$",
-                    "",
-                    raw,
-                    flags=re.I,
-                )
-
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
                 start = raw.find("{")
                 end = raw.rfind("}")
 
                 if start < 0 or end < 0:
-                    log.warning(
-                        "Gemini returned no JSON for %s", model
-                    )
-                    break
+                    log.warning("Gemini returned no JSON for %s", model)
+                    continue
 
                 try:
                     return json.loads(raw[start:end + 1])
                 except json.JSONDecodeError as exc:
-                    log.warning(
-                        "Invalid Gemini JSON from %s: %s",
-                        model,
-                        exc,
-                    )
-                    break
+                    log.warning("Invalid Gemini JSON from %s: %s", model, exc)
+                    continue
 
             except requests.exceptions.Timeout:
-                log.warning(
-                    "Gemini timeout: %s attempt %d",
-                    model,
-                    attempt + 1,
-                )
+                transient_failures += 1
+                log.warning("Gemini timeout: %s", model)
+                continue
 
             except Exception as exc:
-                log.warning(
-                    "Gemini request failed (%s): %s",
-                    model,
-                    exc,
-                )
+                transient_failures += 1
+                log.warning("Gemini request failed (%s): %s", model, exc)
+                continue
 
-            if attempt == 0:
-                time.sleep(1)
+        if MODELS and quota_hits >= len(MODELS):
+            GEMINI_DISABLED_FOR_RUN = True
 
-    if quota_hits >= len(MODELS):
-        GEMINI_DISABLED_FOR_RUN = True
+    if transient_failures > 0 or not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+        fallback_result = call_openai_compatible_fallback(
+            prompt,
+            temperature=temperature,
+            timeout=35,
+            images=images,
+        )
+        if fallback_result is not None:
+            return fallback_result
 
     return None
 
 
 # ============================================================
-# ARTICLE SCRAPER
+# ARTICLE SCRAPER & DEDUPLICATION HISTORY
 # ============================================================
 
 class ArticleParser(HTMLParser):
@@ -726,31 +803,71 @@ class ArticleParser(HTMLParser):
             self.paragraph.append(data)
 
 
-def load_used():
+def _load_history_state():
     try:
         data = json.loads(
             USED_FILE.read_text(encoding="utf-8")
         )
-
-        return set(data) if isinstance(data, list) else set()
-
+        if isinstance(data, list):
+            return {
+                "urls": [str(u) for u in data if u][-300:],
+                "subjects": [],
+            }
+        if isinstance(data, dict):
+            return {
+                "urls": [str(u) for u in data.get("urls", []) if u][-300:],
+                "subjects": [str(s) for s in data.get("subjects", []) if s][-60:],
+            }
     except Exception:
-        return set()
+        pass
+    return {"urls": [], "subjects": []}
 
 
-def save_used(url):
+def load_used():
+    return set(_load_history_state()["urls"])
+
+
+def load_recent_subjects():
+    return [s.lower() for s in _load_history_state()["subjects"]]
+
+
+def save_used(url, subject=""):
     if not url:
         return
 
     REELS.mkdir(parents=True, exist_ok=True)
+    state = _load_history_state()
 
-    used = load_used()
-    used.add(url)
+    urls = list(dict.fromkeys(state["urls"] + [url]))[-300:]
+    subjects = list(state["subjects"])
+
+    clean_subj = clean_text(subject)
+    if clean_subj:
+        recent_lower = {s.lower() for s in subjects[-12:]}
+        if clean_subj.lower() not in recent_lower:
+            subjects.append(clean_subj)
+    subjects = subjects[-60:]
 
     USED_FILE.write_text(
-        json.dumps(sorted(used)[-300:], indent=2),
+        json.dumps(
+            {"urls": urls, "subjects": subjects},
+            indent=2,
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
+
+
+def _matches_focus_terms(blob, topic_query=""):
+    text = str(blob or "").lower()
+    terms = list(FOCUS_KEYWORDS)
+    if topic_query:
+        terms.extend(
+            t.strip().lower()
+            for t in re.split(r"[,|]+", topic_query)
+            if t.strip()
+        )
+    return any(term in text for term in terms)
 
 
 def fetch_candidates():
@@ -928,7 +1045,6 @@ def deterministic_research(article):
     text = clean_article_text(article.get("text", ""))
     title = clean_text(article.get("title", ""))
 
-    # Prioritize title and opening paragraphs so side/related brands don't hijack the lead
     lead_text = "\n".join([title] + text.splitlines()[:4])
     title_and_lead_brands = _find_brands(lead_text)
     all_brands = _find_brands(f"{title}\n{text}")
@@ -1020,9 +1136,9 @@ def deterministic_research(article):
 def analyze_entire_article(article):
     fallback = deterministic_research(article)
 
-    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         log.warning(
-            "Gemini unavailable; using deterministic article research."
+            "AI research unavailable; using deterministic article research."
         )
         return fallback
 
@@ -1071,7 +1187,7 @@ FULL ARTICLE TEXT:
     research = gemini_json(
         prompt,
         temperature=0.15,
-        timeout=60,
+        timeout=30,
     )
 
     if not research:
@@ -1121,7 +1237,7 @@ FULL ARTICLE TEXT:
 # ============================================================
 
 def generate_script(article, research, topic_query=""):
-    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return fallback_script(article, research)
 
     focus = (
@@ -1178,7 +1294,7 @@ Return ONLY JSON:
     data = gemini_json(
         prompt,
         temperature=0.7,
-        timeout=60,
+        timeout=30,
     )
 
     if (
@@ -1288,7 +1404,6 @@ def fallback_script(article, research=None):
         if item
     )
 
-    # Scene 1 is always a clean hook from the article title (never unrelated page text)
     hook = limit_scene(title if title.endswith((".", "!", "?")) else f"{title}.", max_words=14)
 
     body_pool = []
@@ -2000,7 +2115,7 @@ def judge_image_with_gemini(
     research,
     scene,
 ):
-    if not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
     try:
@@ -2078,7 +2193,7 @@ Return JSON only:
         verdict = gemini_json(
             prompt,
             temperature=0.1,
-            timeout=40,
+            timeout=30,
             images=[image],
         )
 
@@ -2197,7 +2312,7 @@ def download_scene_image(
                 best_unverified_score = meta_pts
                 best_unverified = (url, raw, item.get("search_query", ""))
 
-            if GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN:
+            if (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
                 candidate_path = output.with_name(
                     f"candidate_{seed}_{index}.jpg"
                 )
@@ -2239,9 +2354,6 @@ def download_scene_image(
                         best_reason = reason
 
                     if best_score >= 96:
-                        break
-
-                    if GEMINI_DISABLED_FOR_RUN:
                         break
 
         except Exception as exc:
@@ -2955,6 +3067,7 @@ def choose_article(
     topic_query="",
 ):
     used = load_used()
+    recent_subjects = load_recent_subjects()
     query = clean_text(topic_query).lower()
 
     if query.startswith(("http://", "https://")):
@@ -2965,29 +3078,41 @@ def choose_article(
         }
 
     def score(candidate):
-        blob = " ".join([
-            candidate.get("title", ""),
-            candidate.get("summary", ""),
-            candidate.get("url", ""),
-        ]).lower()
+        title = clean_text(candidate.get("title", "")).lower()
+        summary = clean_text(candidate.get("summary", "")).lower()
+        url = str(candidate.get("url", "")).lower()
+        blob = f"{title} {summary} {url}"
 
         value = 0
+
+        if "hodinkee.com" in url:
+            value += 25
+
+        if _matches_focus_terms(blob, query):
+            value += 140
 
         if query and query in blob:
             value += 100
 
-        for term in re.findall(
-            r"[a-z0-9]{2,}",
-            query,
-        ):
+        for term in re.findall(r"[a-z0-9]{2,}", query):
             if term in blob:
-                value += 10
+                value += 15
 
         if candidate.get("url") in picked_urls:
             value -= 10000
 
         if candidate.get("url") in used:
-            value -= 30
+            value -= 80
+
+        for prev_subj in recent_subjects[-15:]:
+            tokens = [
+                w for w in re.findall(r"[a-z0-9]{3,}", prev_subj)
+                if w not in {"watch", "watches", "the", "and", "with"}
+            ]
+            if prev_subj and prev_subj in blob:
+                value -= 90
+            elif tokens and sum(1 for t in tokens if t in title) >= min(2, len(tokens)):
+                value -= 60
 
         return value
 
@@ -2997,35 +3122,27 @@ def choose_article(
         reverse=True,
     )
 
-    if query:
-        for candidate in ranked:
-            if (
-                candidate.get("url") not in picked_urls
-                and score(candidate) > 0
-            ):
-                return candidate
+    non_picked = [c for c in ranked if c.get("url") not in picked_urls]
+    if not non_picked:
+        raise RuntimeError("No articles found.")
 
-    fresh = [
-        candidate
-        for candidate in ranked
-        if candidate.get("url") not in used
-        and candidate.get("url") not in picked_urls
+    focus_matches = [
+        c for c in non_picked
+        if _matches_focus_terms(
+            f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}",
+            query,
+        )
     ]
 
-    available = fresh or [
-        candidate
-        for candidate in ranked
-        if candidate.get("url") not in picked_urls
-    ] or ranked
+    if focus_matches:
+        fresh_focus = [c for c in focus_matches if c.get("url") not in used]
+        pool = fresh_focus or focus_matches
+        return pool[0]
 
-    if not available:
-        raise RuntimeError(
-            "No articles found."
-        )
+    fresh = [c for c in non_picked if c.get("url") not in used]
+    available = fresh or non_picked
 
-    return random.choice(
-        available[:min(12, len(available))]
-    )
+    return random.choice(available[:min(8, len(available))])
 
 
 def build_single_reel(
@@ -3044,7 +3161,7 @@ def build_single_reel(
 
     if article.get("url"):
         picked_urls.add(article["url"])
-        save_used(article["url"])
+        save_used(article["url"], subject=article.get("title", ""))
 
     if len(article.get("text", "")) < 200:
         log.warning(
@@ -3062,6 +3179,18 @@ def build_single_reel(
     log.info("=" * 70)
 
     research = analyze_entire_article(article)
+
+    subject_tag = " ".join(
+        part for part in (
+            research.get("brand"),
+            research.get("model"),
+            research.get("dial"),
+        )
+        if clean_text(part)
+    ) or article.get("title", "")
+
+    if article.get("url"):
+        save_used(article["url"], subject=subject_tag)
 
     (WORK / "last_article_analysis.json").write_text(
         json.dumps(
