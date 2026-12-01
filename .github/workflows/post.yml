@@ -13,7 +13,11 @@ on:
         type: string
         default: "1"
       topic_query:
-        description: "Optional topic (reel: Hodinkee match, grid: theme)"
+        description: "Optional topic or article URL (e.g. https://...)"
+        type: string
+        default: ""
+      custom_audio:
+        description: "Optional repo MP3 path (e.g. audio/take.mp3) or direct MP3 URL"
         type: string
         default: ""
       publish:
@@ -55,6 +59,26 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests pillow edge-tts
 
+      - name: Prepare custom MP3 if provided
+        id: custom_audio_prep
+        env:
+          CUSTOM_AUDIO_INPUT: ${{ github.event.inputs.custom_audio || '' }}
+        run: |
+          mkdir -p work
+          AUDIO_OUT=""
+          if [ -n "$CUSTOM_AUDIO_INPUT" ]; then
+            if [[ "$CUSTOM_AUDIO_INPUT" =~ ^https?:// ]]; then
+              curl -fsSL "$CUSTOM_AUDIO_INPUT" -o work/custom_voiceover.mp3
+              AUDIO_OUT="work/custom_voiceover.mp3"
+            elif [ -f "$CUSTOM_AUDIO_INPUT" ]; then
+              AUDIO_OUT="$CUSTOM_AUDIO_INPUT"
+            else
+              echo "Custom audio file not found: $CUSTOM_AUDIO_INPUT" >&2
+              exit 1
+            fi
+          fi
+          echo "audio_path=$AUDIO_OUT" >> "$GITHUB_OUTPUT"
+
       - name: Prepare public release URL if IG secrets are set
         id: ig_prep
         env:
@@ -75,6 +99,7 @@ jobs:
           CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
           REEL_COUNT: ${{ github.event.inputs.count || '1' }}
           TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
+          CUSTOM_AUDIO_PATH: ${{ steps.custom_audio_prep.outputs.audio_path || '' }}
           PUBLISH: ${{ github.event.inputs.publish || 'true' }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           TTS_VOICE: en-US-AndrewNeural
