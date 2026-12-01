@@ -3501,8 +3501,7 @@ def render_scene_clip(
             f"asetpts=PTS-STARTPTS,volume={gain:.3f},"
             "afade=t=in:st=0:d=0.7,"
             f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:normalize=0,"
-            f"{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:normalize=0[aout]"
         )
 
     else:
@@ -3520,8 +3519,7 @@ def render_scene_clip(
             f"lowpass=f=480,volume={gain},"
             "afade=t=in:st=0:d=0.7,"
             f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:normalize=0,"
-            f"{LOUDNORM}[aout]"
+            f"[voice][music]amix=inputs=2:duration=first:normalize=0[aout]"
         )
 
     run([
