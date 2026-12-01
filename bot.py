@@ -2,25 +2,24 @@
 """THE CHRONO ARCHIVE — Research-first watch Reel generator."""
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import html
+from html.parser import HTMLParser
 import io
 import json
 import logging
 import os
+from pathlib import Path
 import random
 import re
 import subprocess
 import time
+from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 
-from datetime import datetime, timezone
-from html.parser import HTMLParser
-from pathlib import Path
-from urllib.parse import urljoin, urlparse
-
-import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+import requests
 
 
 # ============================================================
@@ -45,16 +44,14 @@ _env_models = [
 ]
 _single_model = os.getenv("GEMINI_MODEL", "").strip()
 
-MODELS = (
+MODELS = list(dict.fromkeys(
     ([_single_model] if _single_model else [])
     + _env_models
     + [
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     ]
-)
-# Deduplicate preserving order
-MODELS = list(dict.fromkeys(MODELS))
+))
 
 FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "").strip()
 FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
@@ -65,19 +62,44 @@ CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+VOICE_STYLE = os.getenv("VOICE_STYLE", "standard").strip().lower()
+if VOICE_STYLE not in {"standard", "human", "meme"}:
+    VOICE_STYLE = "standard"
+
+WATCH_RSS_FEEDS = [
+    ("Hodinkee", "https://www.hodinkee.com/articles/rss.xml"),
+    ("Hodinkee", "https://www.hodinkee.com/feed"),
+    ("Fratello", "https://www.fratellowatches.com/feed/"),
+    ("Worn & Wound", "https://wornandwound.com/feed/"),
+    ("Monochrome", "https://monochrome-watches.com/feed/"),
+]
+
+WATCH_DISCOVERY_PAGES = [
+    ("Hodinkee", "https://www.hodinkee.com/latest"),
+    ("Fratello", "https://www.fratellowatches.com/"),
+    ("Worn & Wound", "https://wornandwound.com/"),
+    ("Monochrome", "https://monochrome-watches.com/"),
+]
+
+WATCH_DOMAINS = (
+    "hodinkee.com",
+    "fratellowatches.com",
+    "wornandwound.com",
+    "monochrome-watches.com",
+)
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
-TTS_RATE = os.getenv("TTS_RATE", "+3%")
-TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz")
-MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.20"))
+TTS_RATE = os.getenv("TTS_RATE", "+6%")
+TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz")
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.18"))
 
-EDGE_VOICES = [
+EDGE_VOICES = list(dict.fromkeys([
     TTS_VOICE,
     "en-US-AndrewNeural",
     "en-US-BrianNeural",
     "en-US-ChristopherNeural",
     "en-US-GuyNeural",
-]
+]))
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip().strip('"').strip("'")
@@ -93,19 +115,39 @@ GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
-XFADE_SEC = 0.25
+XFADE_SEC = 0.16
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
-MAX_JUDGED_PER_SCENE = 20
+MAX_JUDGED_PER_SCENE = 8
 VISION_MIN_SCORE = 72
 
-FOCUS_KEYWORDS = (
-    "hanhart",
+BANNED_AI_WORDS = (
+    "timepiece",
+    "horological",
+    "masterpiece",
+    "delve",
+    "testament",
+    "elevate",
+    "stunning",
+    "boasts",
+    "unveils",
+    "craftsmanship",
+)
+
+# Excluded over-repeated niche subjects unless explicitly queried
+BLOCKED_TOPICS = (
     "enamel",
+    "enamel dial",
+    "grand feu",
+    "cloisonne",
+    "champleve",
+    "hanhart",
+    "mannheim",
     "porchet",
     "sound in the mist",
+    "simon brette",
 )
 
 BAD_IMAGE_TERMS = (
@@ -177,7 +219,7 @@ AD_CONTAINER_TERMS = (
     "taboola",
 )
 
-GEMINI_DISABLED_FOR_RUN = False
+GEMINI_COOLDOWN_UNTIL = 0.0
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -186,7 +228,6 @@ SESSION.headers.update({
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/129.0.0.0 Safari/537.36"
     ),
-    "Referer": "https://www.hodinkee.com/",
 })
 
 logging.basicConfig(
@@ -222,7 +263,6 @@ def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
     value = re.sub(r"\s+", " ", value).strip()
-    # Fix missing space in scraped titles like "IntroducingHanhart"
     value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
     return re.sub(r"\s+", " ", value).strip()
 
@@ -242,7 +282,7 @@ def prep_spoken_text(text):
     return text.strip()
 
 
-def limit_scene(text, max_words=25):
+def limit_scene(text, max_words=22):
     words = prep_spoken_text(text).split()
 
     if len(words) <= max_words:
@@ -251,10 +291,30 @@ def limit_scene(text, max_words=25):
     cut = " ".join(words[:max_words])
     match = re.match(r"^(.*[.!?])\s", cut + " ")
 
-    if match and len(match.group(1).split()) >= 8:
+    if match and len(match.group(1).split()) >= 7:
         return match.group(1)
 
     return cut.rstrip(",;:-") + "."
+
+
+def sanitize_human_words(text):
+    cleaned = prep_spoken_text(text)
+    replacements = {
+        "timepiece": "watch",
+        "timepieces": "watches",
+        "horological": "watch",
+        "masterpiece": "standout",
+        "delve": "look",
+        "testament": "proof",
+        "elevate": "push",
+        "stunning": "sharp",
+        "boasts": "has",
+        "unveils": "drops",
+        "craftsmanship": "build",
+    }
+    for bad, good in replacements.items():
+        cleaned = re.sub(r"\b" + re.escape(bad) + r"\b", good, cleaned, flags=re.I)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def load_font(size, bold=False):
@@ -280,6 +340,13 @@ def load_font(size, bold=False):
                 pass
 
     return ImageFont.load_default()
+
+
+def is_blocked_niche_text(text):
+    normalized = clean_text(text).lower()
+    if not normalized:
+        return False
+    return any(term in normalized for term in BLOCKED_TOPICS)
 
 
 def is_boilerplate_or_ad_text(text):
@@ -310,7 +377,6 @@ def is_boilerplate_or_ad_text(text):
 
 
 def clean_article_text(text):
-    """Remove boilerplate and advertising while preserving article paragraphs."""
     paragraphs = []
 
     for paragraph in str(text or "").splitlines():
@@ -327,6 +393,18 @@ def clean_article_text(text):
     return "\n\n".join(paragraphs)[:MAX_ARTICLE_TEXT]
 
 
+def build_caption(title, source_name=""):
+    clean_title = clean_text(title)
+    clean_src = clean_text(source_name)
+    if clean_title and clean_src:
+        return f"{clean_title} — {clean_src}"
+    return clean_title or clean_src or "THE CHRONO ARCHIVE"
+
+
+def _gemini_available():
+    return bool(GEMINI_KEY) and time.monotonic() >= GEMINI_COOLDOWN_UNTIL
+
+
 # ============================================================
 # GEMINI + OPENAI-COMPATIBLE FALLBACK
 # ============================================================
@@ -337,7 +415,6 @@ def call_openai_compatible_fallback(
     timeout=35,
     images=None,
 ):
-    """Fallback to an OpenAI-compatible chat/completions endpoint (e.g. OpenRouter/Groq)."""
     if not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
@@ -425,8 +502,8 @@ def call_openai_compatible_fallback(
 
 
 def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
-    """Gemini JSON helper with fast failover to OpenAI-compatible fallback on 429/503/timeout."""
-    global GEMINI_DISABLED_FOR_RUN
+    """Gemini JSON helper with cooldown on quota limits and fallback support."""
+    global GEMINI_COOLDOWN_UNTIL
 
     effective_timeout = min(timeout, 30)
     parts = [{"text": prompt}]
@@ -445,7 +522,7 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
     quota_hits = 0
     transient_failures = 0
 
-    if GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN:
+    if _gemini_available():
         for model in MODELS:
             try:
                 response = SESSION.post(
@@ -532,9 +609,9 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
                 continue
 
         if MODELS and quota_hits >= len(MODELS):
-            GEMINI_DISABLED_FOR_RUN = True
+            GEMINI_COOLDOWN_UNTIL = time.monotonic() + 45.0
 
-    if transient_failures > 0 or not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+    if transient_failures > 0 or not _gemini_available():
         fallback_result = call_openai_compatible_fallback(
             prompt,
             temperature=temperature,
@@ -550,6 +627,33 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
 # ============================================================
 # ARTICLE SCRAPER & DEDUPLICATION HISTORY
 # ============================================================
+
+def _is_watch_article_link(url):
+    parsed = urlparse(str(url or ""))
+    netloc = parsed.netloc.lower()
+    path = parsed.path.lower()
+
+    if not any(domain in netloc for domain in WATCH_DOMAINS):
+        return False
+
+    if any(
+        bad in path
+        for bad in (
+            "/tag/", "/category/", "/author/", "/page/",
+            "/wp-json", "/feed", "/rss", "/login", "/account",
+        )
+    ):
+        return False
+
+    if re.search(r"/20\d{2}/\d{1,2}/", path):
+        return True
+
+    segments = [seg for seg in path.split("/") if seg]
+    if len(segments) >= 2 and any("-" in seg for seg in segments):
+        return True
+
+    return False
+
 
 class ArticleParser(HTMLParser):
     SKIP = {
@@ -744,12 +848,7 @@ class ArticleParser(HTMLParser):
                 full = urljoin(self.base_url, href)
 
                 if (
-                    "hodinkee.com"
-                    in urlparse(full).netloc.lower()
-                    and re.search(
-                        r"/20\d{2}/\d{1,2}/\d{1,2}/",
-                        full,
-                    )
+                    _is_watch_article_link(full)
                     and full not in self.links
                 ):
                     self.links.append(full)
@@ -810,17 +909,19 @@ def _load_history_state():
         )
         if isinstance(data, list):
             return {
-                "urls": [str(u) for u in data if u][-300:],
+                "urls": [str(u) for u in data if u][-400:],
                 "subjects": [],
+                "sources": [],
             }
         if isinstance(data, dict):
             return {
-                "urls": [str(u) for u in data.get("urls", []) if u][-300:],
-                "subjects": [str(s) for s in data.get("subjects", []) if s][-60:],
+                "urls": [str(u) for u in data.get("urls", []) if u][-400:],
+                "subjects": [str(s) for s in data.get("subjects", []) if s][-100:],
+                "sources": [str(src) for src in data.get("sources", []) if src][-40:],
             }
     except Exception:
         pass
-    return {"urls": [], "subjects": []}
+    return {"urls": [], "subjects": [], "sources": []}
 
 
 def load_used():
@@ -831,26 +932,40 @@ def load_recent_subjects():
     return [s.lower() for s in _load_history_state()["subjects"]]
 
 
-def save_used(url, subject=""):
+def load_recent_sources():
+    return [s.lower() for s in _load_history_state()["sources"]]
+
+
+def save_used(url, subject="", source_name=""):
     if not url:
         return
 
     REELS.mkdir(parents=True, exist_ok=True)
     state = _load_history_state()
 
-    urls = list(dict.fromkeys(state["urls"] + [url]))[-300:]
+    urls = list(dict.fromkeys(state["urls"] + [url]))[-400:]
     subjects = list(state["subjects"])
+    sources = list(state.get("sources", []))
 
     clean_subj = clean_text(subject)
     if clean_subj:
-        recent_lower = {s.lower() for s in subjects[-12:]}
+        recent_lower = {s.lower() for s in subjects[-20:]}
         if clean_subj.lower() not in recent_lower:
             subjects.append(clean_subj)
-    subjects = subjects[-60:]
+    subjects = subjects[-100:]
+
+    clean_src = clean_text(source_name)
+    if clean_src:
+        sources.append(clean_src)
+    sources = sources[-40:]
 
     USED_FILE.write_text(
         json.dumps(
-            {"urls": urls, "subjects": subjects},
+            {
+                "urls": urls,
+                "subjects": subjects,
+                "sources": sources,
+            },
             indent=2,
             ensure_ascii=False,
         ),
@@ -858,86 +973,135 @@ def save_used(url, subject=""):
     )
 
 
-def _matches_focus_terms(blob, topic_query=""):
-    text = str(blob or "").lower()
-    terms = list(FOCUS_KEYWORDS)
-    if topic_query:
-        terms.extend(
-            t.strip().lower()
-            for t in re.split(r"[,|]+", topic_query)
-            if t.strip()
+def _infer_source_name(url, fallback=""):
+    if fallback:
+        return fallback
+    host = urlparse(str(url or "")).netloc.lower()
+    mapping = {
+        "hodinkee.com": "Hodinkee",
+        "fratellowatches.com": "Fratello",
+        "wornandwound.com": "Worn & Wound",
+        "monochrome-watches.com": "Monochrome",
+    }
+    for domain, label in mapping.items():
+        if domain in host:
+            return label
+    return host or "Watch publication"
+
+
+def _parse_feed_entries(xml_bytes, source_name):
+    entries = []
+    root = ET.fromstring(xml_bytes)
+
+    for item in root.findall(".//item"):
+        title = clean_text(item.findtext("title"))
+        link = (item.findtext("link") or "").strip()
+        description = clean_text(
+            item.findtext("description")
+            or item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded")
+            or ""
         )
-    return any(term in text for term in terms)
+        if link:
+            entries.append({
+                "title": title or f"{source_name} watch story",
+                "url": link,
+                "summary": description[:2000],
+                "source": source_name,
+            })
+
+    atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
+    for entry in (
+        root.findall(".//atom:entry", atom_ns)
+        + root.findall(".//{http://www.w3.org/2005/Atom}entry")
+    ):
+        title = clean_text(
+            entry.findtext("atom:title", namespaces=atom_ns)
+            or entry.findtext("{http://www.w3.org/2005/Atom}title")
+        )
+        link = ""
+        for link_el in (
+            entry.findall("atom:link", atom_ns)
+            + entry.findall("{http://www.w3.org/2005/Atom}link")
+        ):
+            href = (link_el.attrib.get("href") or "").strip()
+            rel = (link_el.attrib.get("rel") or "alternate").strip()
+            if href and rel in ("alternate", ""):
+                link = href
+                break
+        summary = clean_text(
+            entry.findtext("atom:summary", namespaces=atom_ns)
+            or entry.findtext("atom:content", namespaces=atom_ns)
+            or entry.findtext("{http://www.w3.org/2005/Atom}summary")
+            or ""
+        )
+        if link:
+            entries.append({
+                "title": title or f"{source_name} watch story",
+                "url": link,
+                "summary": summary[:2000],
+                "source": source_name,
+            })
+
+    return entries
 
 
 def fetch_candidates():
     candidates, seen = [], set()
+    per_source_counts = {}
 
-    feeds = [
-        "https://www.hodinkee.com/articles/rss.xml",
-        "https://www.hodinkee.com/feed",
-    ]
-
-    for feed in feeds:
+    for source_name, feed_url in WATCH_RSS_FEEDS:
+        if per_source_counts.get(source_name, 0) >= 18:
+            continue
         try:
-            response = SESSION.get(feed, timeout=20)
-
-            if not response.ok or "<item" not in response.text:
+            response = SESSION.get(
+                feed_url,
+                headers={"Referer": f"https://{urlparse(feed_url).netloc}/"},
+                timeout=18,
+            )
+            if not response.ok:
                 continue
 
-            root = ET.fromstring(response.content)
-
-            for item in root.findall(".//item"):
-                title = clean_text(
-                    item.findtext("title")
-                )
-
-                link = (
-                    item.findtext("link") or ""
-                ).strip()
-
-                description = clean_text(
-                    item.findtext("description")
-                )
-
+            for item in _parse_feed_entries(response.content, source_name):
+                link = item["url"]
                 if link and link not in seen:
                     seen.add(link)
-
-                    candidates.append({
-                        "title": title or "Watch story",
-                        "url": link,
-                        "summary": description[:2000],
-                    })
-
-            if candidates:
-                break
+                    candidates.append(item)
+                    per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
+                    if per_source_counts[source_name] >= 18:
+                        break
 
         except Exception as exc:
-            log.warning("RSS error: %s", exc)
+            log.warning("RSS error (%s): %s", feed_url, exc)
 
-    try:
-        response = SESSION.get(
-            "https://www.hodinkee.com/latest",
-            timeout=25,
-        )
+    for source_name, page_url in WATCH_DISCOVERY_PAGES:
+        if per_source_counts.get(source_name, 0) >= 18:
+            continue
+        try:
+            response = SESSION.get(
+                page_url,
+                headers={"Referer": page_url},
+                timeout=20,
+            )
+            response.raise_for_status()
 
-        response.raise_for_status()
+            parser = ArticleParser(response.url)
+            parser.feed(response.text)
 
-        parser = ArticleParser(response.url)
-        parser.feed(response.text)
+            for link in parser.links[:35]:
+                if link not in seen:
+                    seen.add(link)
+                    candidates.append({
+                        "title": f"{source_name} watch article",
+                        "url": link,
+                        "summary": "",
+                        "source": source_name,
+                    })
+                    per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
+                    if per_source_counts[source_name] >= 18:
+                        break
 
-        for link in parser.links[:50]:
-            if link not in seen:
-                seen.add(link)
-
-                candidates.append({
-                    "title": "Hodinkee watch article",
-                    "url": link,
-                    "summary": "",
-                })
-
-    except Exception as exc:
-        log.warning("Latest discovery error: %s", exc)
+        except Exception as exc:
+            log.warning("Discovery error (%s): %s", page_url, exc)
 
     candidates = [
         candidate
@@ -951,14 +1115,35 @@ def fetch_candidates():
         )
     ]
 
-    return candidates[:70]
+    buckets = {}
+    bucket_order = []
+    for cand in candidates:
+        src = cand.get("source") or _infer_source_name(cand.get("url", ""))
+        if src not in buckets:
+            buckets[src] = []
+            bucket_order.append(src)
+        buckets[src].append(cand)
+
+    interleaved = []
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    for i in range(max_len):
+        for src in bucket_order:
+            if i < len(buckets[src]):
+                interleaved.append(buckets[src][i])
+
+    return interleaved[:80]
 
 
 def scrape_article(candidate):
     url = candidate["url"]
+    source_name = candidate.get("source") or _infer_source_name(url)
 
     try:
-        response = SESSION.get(url, timeout=30)
+        response = SESSION.get(
+            url,
+            headers={"Referer": f"https://{urlparse(url).netloc}/"},
+            timeout=25,
+        )
         response.raise_for_status()
 
         parser = ArticleParser(response.url)
@@ -969,15 +1154,9 @@ def scrape_article(candidate):
         )
 
         if len(body) < 200:
-            log.warning(
-                "Article body extraction was short; "
-                "using cleaned RSS summary if available."
-            )
-
             summary = clean_article_text(
                 candidate.get("summary", "")
             )
-
             if len(summary) > len(body):
                 body = summary
 
@@ -988,6 +1167,7 @@ def scrape_article(candidate):
                 or "Watch story"
             ),
             "url": response.url,
+            "source": source_name,
             "text": body[:MAX_ARTICLE_TEXT],
             "images": parser.images[:60],
         }
@@ -1002,6 +1182,7 @@ def scrape_article(candidate):
         return {
             "title": candidate.get("title") or "Watch story",
             "url": url,
+            "source": source_name,
             "text": clean_article_text(
                 candidate.get("summary", "")
             ),
@@ -1014,7 +1195,6 @@ def scrape_article(candidate):
 # ============================================================
 
 WATCH_BRANDS = (
-    "Hanhart",
     "Rolex", "Patek Philippe", "Audemars Piguet",
     "Vacheron Constantin", "Omega", "Cartier",
     "Tudor", "Seiko", "Grand Seiko", "Citizen",
@@ -1024,7 +1204,7 @@ WATCH_BRANDS = (
     "Richard Mille", "F.P. Journe", "A. Lange & Söhne",
     "Hublot", "Chopard", "Piaget", "Girard-Perregaux",
     "Universal Genève", "Universal Geneve",
-    "Hamilton", "Bulova", "Timex", "Doxa",
+    "Hamilton", "Bulova", "Timex", "Doxa", "Anoma",
 )
 
 
@@ -1068,7 +1248,7 @@ def deterministic_research(article):
         "auction", "lot", "reference", "dial",
         "movement", "case", "caliber", "calibre",
         "chronograph", "flyback", "perpetual", "tourbillon",
-        "hanhart", "rolex", "patek", "omega", "cartier",
+        "rolex", "patek", "omega", "cartier",
         "tudor", "seiko", "vacheron", "audemars",
         "christie's", "sotheby's", "phillips",
         "estimate", "sold", "hammer price",
@@ -1100,7 +1280,7 @@ def deterministic_research(article):
     for brand in found_brands[1:3]:
         search_terms.append(brand)
     if not search_terms:
-        search_terms.append("Hodinkee watch article")
+        search_terms.append("watch article")
 
     return {
         "article_summary": summary or title,
@@ -1136,10 +1316,7 @@ def deterministic_research(article):
 def analyze_entire_article(article):
     fallback = deterministic_research(article)
 
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
-        log.warning(
-            "AI research unavailable; using deterministic article research."
-        )
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return fallback
 
     prompt = f"""
@@ -1174,6 +1351,9 @@ Return JSON only:
  "search_terms":[]
 }}
 
+ARTICLE SOURCE:
+{article.get('source', '')}
+
 ARTICLE TITLE:
 {article['title']}
 
@@ -1191,9 +1371,6 @@ FULL ARTICLE TEXT:
     )
 
     if not research:
-        log.warning(
-            "Article analysis unavailable; using deterministic research."
-        )
         return fallback
 
     for key, default in {
@@ -1222,22 +1399,59 @@ FULL ARTICLE TEXT:
         if not clean_text(research.get(key)):
             research[key] = fallback[key]
 
-    log.info(
-        "Article research: brand=%s model=%s ref=%s",
-        research.get("brand"),
-        research.get("model"),
-        research.get("reference"),
-    )
-
     return research
 
 
 # ============================================================
-# SCRIPT GENERATION
+# SCRIPT GENERATION (STANDARD / HUMAN / MEME)
 # ============================================================
 
-def generate_script(article, research, topic_query=""):
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+def _human_fallback_script(article, research):
+    base = fallback_script(article, research)
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
+
+    reactions = [
+        limit_scene(f"Okay, look at {subject} for a second.", max_words=11),
+        limit_scene(f"Honestly, {base['scenes'][1]['voice']}", max_words=19),
+        limit_scene(f"Wait—{base['scenes'][2]['voice']}", max_words=19),
+        limit_scene(f"Here is the catch: {base['scenes'][3]['voice']}", max_words=19),
+        limit_scene(f"So is {subject} actually worth it? {base['scenes'][4]['voice']}", max_words=19),
+    ]
+    for idx, scene in enumerate(base["scenes"]):
+        scene["voice"] = sanitize_human_words(reactions[idx])
+    base["caption"] = f"{base['title']} — honest take ({article.get('source', 'The Chrono Archive')})"[:2200]
+    return base
+
+
+def _meme_fallback_script(article, research):
+    base = fallback_script(article, research)
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
+
+    meme_lines = [
+        limit_scene(f"Yo what kind of {subject} is this?!", max_words=11),
+        limit_scene(f"Bro why is nobody talking about {base['scenes'][1]['voice']}", max_words=19),
+        limit_scene(f"Nah hold on, {base['scenes'][2]['voice']}", max_words=19),
+        limit_scene(f"Ayo what kind of bomboclat move is {base['scenes'][3]['voice']}", max_words=19),
+        limit_scene(f"Chat is {subject} cooked or valid? {base['scenes'][4]['voice']}", max_words=19),
+    ]
+    for idx, scene in enumerate(base["scenes"]):
+        scene["voice"] = prep_spoken_text(meme_lines[idx])
+    base["caption"] = f"{base['title']} — unhinged watch check ({article.get('source', 'The Chrono Archive')})"[:2200]
+    return base
+
+
+def generate_script(article, research, topic_query="", voice_style="standard"):
+    style = (voice_style or VOICE_STYLE or "standard").strip().lower()
+
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+        if style == "meme":
+            return _meme_fallback_script(article, research)
+        if style == "human":
+            return _human_fallback_script(article, research)
         return fallback_script(article, research)
 
     focus = (
@@ -1245,25 +1459,45 @@ def generate_script(article, research, topic_query=""):
         if topic_query else ""
     )
 
-    prompt = f"""
-Write a factual, conversational horology Instagram Reel.
+    if style == "meme":
+        style_instructions = """
+VOICE STYLE: UNHINGED MEME / BRAINROT COLLECTOR AUDIO
+- Write chaotic, funny, internet-brained watch reaction lines inspired by viral clip energy like "what kind of fruit is this" or "what kind of bomboclat is this".
+- Keep it punchy, absurd, and expressive for short-form Reels while still referencing real details from the article.
+- Do NOT invent fake specs or reference numbers; keep watch facts grounded in the article.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 10-18 words each.
+"""
+    elif style == "human":
+        style_instructions = """
+VOICE STYLE: HUMAN WATCH COLLECTOR & EDITOR
+- Sound like a sharp, opinionated watch friend talking out loud—not a spec sheet or robotic AI.
+- BANNED WORDS: Never use "timepiece", "horological", "masterpiece", "delve", "testament", "elevate", "stunning", "boasts", "unveils", or "craftsmanship".
+- Mix short 3-6 word reactions ("Honestly, that's bold.", "Wait a second.") with natural conversational sentences.
+- Strictly grounded in the article; never invent facts or specifications.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 13-19 words each.
+"""
+    else:
+        style_instructions = """
+VOICE STYLE: FACTUAL HOROLOGY REEL
+- Short, natural spoken sentences.
+- Strictly grounded in the article; never invent facts or specifications.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 14-19 words each.
+"""
 
-{focus}
+    prompt = f"""
+Write a factual, grounded horology Reel script.
+
+{focus}{style_instructions}
 
 RULES:
 - Exactly 5 scenes.
-- 80-105 spoken words total.
-- Scene 1 is a hook, maximum 14 words.
-- Scenes 2-4 progress the story with concrete article details.
-- Scene 5 ends on an interesting fact or insight grounded in the article.
-- Each scene should be 14-24 words, except scene 1 may be shorter.
-- No invented facts or specifications.
 - Do not include advertisements or unrelated marketing copy.
-- Avoid "timeless", "game changer", "testament to", "iconic", "elevate".
 - photo_hint describes a literal image for that scene.
 - image_search must include exact brand/model/reference when relevant.
 - Match the visual to the narration.
-- Do not make every scene a watch-face close-up.
 - view must be front, back, detail, wrist, people, workshop,
   historical or environment.
 
@@ -1293,7 +1527,7 @@ Return ONLY JSON:
 
     data = gemini_json(
         prompt,
-        temperature=0.7,
+        temperature=0.75 if style == "meme" else (0.55 if style == "human" else 0.35),
         timeout=30,
     )
 
@@ -1302,9 +1536,10 @@ Return ONLY JSON:
         or not isinstance(data.get("scenes"), list)
         or len(data["scenes"]) != 5
     ):
-        log.warning(
-            "AI script unavailable; using article-grounded fallback."
-        )
+        if style == "meme":
+            return _meme_fallback_script(article, research)
+        if style == "human":
+            return _human_fallback_script(article, research)
         return fallback_script(article, research)
 
     valid_views = {
@@ -1312,9 +1547,15 @@ Return ONLY JSON:
         "workshop", "historical", "environment",
     }
 
-    for scene in data["scenes"]:
+    for idx, scene in enumerate(data["scenes"]):
+        max_w = 11 if idx == 0 else 20
+        raw_voice = prep_spoken_text(scene.get("voice", ""))
+        if style == "human":
+            raw_voice = sanitize_human_words(raw_voice)
+
         scene["voice"] = limit_scene(
-            prep_spoken_text(scene.get("voice", ""))
+            raw_voice,
+            max_words=max_w,
         )
 
         if is_boilerplate_or_ad_text(scene["voice"]):
@@ -1337,6 +1578,10 @@ Return ONLY JSON:
         )
 
         if not scene["voice"]:
+            if style == "meme":
+                return _meme_fallback_script(article, research)
+            if style == "human":
+                return _human_fallback_script(article, research)
             return fallback_script(article, research)
 
         if not scene["image_search"]:
@@ -1351,14 +1596,13 @@ Return ONLY JSON:
 
     data["caption"] = (
         clean_text(data.get("caption"))
-        or article["title"]
-    )
+        or build_caption(data["title"], article.get("source", ""))
+    )[:2200]
 
     return data
 
 
 def fallback_script(article, research=None):
-    """Five-scene factual fallback that never narrates advertising or boilerplate."""
     research = research or deterministic_research(article)
 
     text = clean_article_text(article.get("text", ""))
@@ -1378,7 +1622,7 @@ def fallback_script(article, research=None):
         "watch", "watches", "timepiece", "auction",
         "lot", "reference", "dial", "movement",
         "case", "chronograph", "flyback", "caliber", "calibre",
-        "sold", "estimate", "hanhart", "rolex", "patek",
+        "sold", "estimate", "rolex", "patek",
         "omega", "cartier", "tudor", "seiko",
         "christie's", "sotheby's", "phillips",
     )
@@ -1404,11 +1648,14 @@ def fallback_script(article, research=None):
         if item
     )
 
-    hook = limit_scene(title if title.endswith((".", "!", "?")) else f"{title}.", max_words=14)
+    hook = limit_scene(
+        title if title.endswith((".", "!", "?")) else f"{title}.",
+        max_words=11,
+    )
 
     body_pool = []
     for sentence in sentences:
-        cleaned = limit_scene(sentence, max_words=23)
+        cleaned = limit_scene(sentence, max_words=19)
         if cleaned and cleaned not in body_pool and cleaned != hook:
             body_pool.append(cleaned)
         if len(body_pool) == 4:
@@ -1417,15 +1664,15 @@ def fallback_script(article, research=None):
     while len(body_pool) < 4:
         if len(body_pool) == 0:
             body_pool.append(
-                limit_scene(f"This story covers {title}.", max_words=23)
+                limit_scene(f"This story covers {title}.", max_words=19)
             )
         elif identity and len(body_pool) == 1:
             body_pool.append(
-                limit_scene(f"The focus is on {identity}.", max_words=23)
+                limit_scene(f"The focus is on {identity}.", max_words=19)
             )
         else:
             body_pool.append(
-                "Key design and collector details come straight from the feature."
+                "Details come directly from the published article."
             )
 
     selected = [hook] + body_pool[:4]
@@ -1443,7 +1690,7 @@ def fallback_script(article, research=None):
         "watch dial and case detail",
         "editorial historical watch photograph",
         "watch caseback and movement",
-        "watch auction editorial photograph",
+        "watch editorial photograph",
     ]
 
     scenes = []
@@ -1469,9 +1716,7 @@ def fallback_script(article, research=None):
 
     return {
         "title": title[:80],
-        "caption": (
-            title + " #watches #horology #watchcollecting"
-        ),
+        "caption": build_caption(title, article.get("source", "")),
         "scenes": scenes,
     }
 
@@ -1535,7 +1780,6 @@ def build_scene_query(article, research, scene):
 
 
 def build_scene_queries(article, research, scene):
-    """Prioritize exact identity searches and clean visual queries."""
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
     reference = clean_text(research.get("reference", ""))
@@ -1666,10 +1910,6 @@ def ddg_image_search(query, limit=8):
             )
 
         if not match:
-            log.warning(
-                "DDG image token not found: %s",
-                query,
-            )
             return results
 
         response = SESSION.get(
@@ -1778,18 +2018,27 @@ def search_scene_images(article, research, scene):
         reverse=True,
     )
 
-    log.info(
-        "Scene search found %d unique candidates from %d queries",
-        len(candidates),
-        len(queries),
-    )
-
     return candidates[:MAX_IMAGES_PER_SCENE]
 
 
 # ============================================================
-# IMAGE FILTERING + GEMINI VISUAL JUDGE
+# IMAGE FILTERING + VISION JUDGE
 # ============================================================
+
+def _matches_target_identity(item, research):
+    blob = f"{clean_text(item.get('meta', '')).lower()} {str(item.get('url', '')).lower()}"
+    brand = clean_text(research.get("brand", "")).lower()
+    model = clean_text(research.get("model", "")).lower()
+    reference = clean_text(research.get("reference", "")).lower()
+
+    if reference and reference in blob:
+        return True
+    if model and len(model) >= 3 and model in blob:
+        return True
+    if brand and brand in blob:
+        return True
+    return not (brand or model or reference)
+
 
 def metadata_score(item, article, research, scene):
     meta = clean_text(
@@ -1797,6 +2046,7 @@ def metadata_score(item, article, research, scene):
     ).lower()
 
     url = item.get("url", "").lower()
+    blob = f"{meta} {url}"
     source = clean_text(
         item.get("source", "")
     ).lower()
@@ -1822,13 +2072,13 @@ def metadata_score(item, article, research, scene):
     if item.get("search_query") == "article image":
         score += 45
 
-    if reference and reference in meta:
+    if reference and reference in blob:
         score += 100
 
-    if brand and brand in meta:
-        score += 35
+    if brand and brand in blob:
+        score += 45
 
-    if model and model in meta:
+    if model and model in blob:
         score += 45
 
     if reference:
@@ -1866,21 +2116,24 @@ def metadata_score(item, article, research, scene):
         score -= 100
 
     known_brands = (
-        "hanhart", "rolex", "cartier", "omega", "tudor",
+        "rolex", "cartier", "omega", "tudor",
         "seiko", "citizen", "casio", "fossil",
         "tag heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
-        "longines", "iwc", "breitling",
+        "longines", "iwc", "breitling", "anoma",
     )
 
     for other_brand in known_brands:
         if (
-            other_brand in meta
+            other_brand in blob
             and brand
             and other_brand not in brand
             and brand not in other_brand
         ):
-            score -= 40
+            score -= 120
+
+    if brand and brand not in blob:
+        score -= 50
 
     return score
 
@@ -1888,10 +2141,10 @@ def metadata_score(item, article, research, scene):
 def is_usable_photo(image):
     width, height = image.size
 
-    if width < 360 or height < 260:
+    if width < 420 or height < 300:
         return False
 
-    if width > height * 2.3 and height < 500:
+    if width > height * 2.2 and height < 520:
         return False
 
     return True
@@ -1903,7 +2156,8 @@ def is_mostly_white_cutout(image):
         Image.Resampling.BILINEAR,
     )
 
-    pixels = list(small.getdata())
+    data_fn = getattr(small, "get_flattened_data", small.getdata)
+    pixels = list(data_fn())
 
     bright = sum(
         1
@@ -1977,18 +2231,18 @@ def compose_photo(source, output, variant=0):
             source,
             (WIDTH, HEIGHT),
             method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.4),
+            centering=(0.5, 0.38),
         )
 
     else:
         bg = ImageOps.fit(
             source,
             (WIDTH, HEIGHT),
-            Image.Resampling.LANCZOS,
+            method=Image.Resampling.LANCZOS,
         )
 
         bg = bg.filter(
-            ImageFilter.GaussianBlur(40)
+            ImageFilter.GaussianBlur(36)
         )
 
         bg = Image.blend(
@@ -1998,11 +2252,11 @@ def compose_photo(source, output, variant=0):
                 (WIDTH, HEIGHT),
                 (8, 10, 14),
             ),
-            0.70,
+            0.66,
         )
 
         foreground_height = int(
-            min(1500, max(1000, WIDTH / aspect))
+            min(1520, max(1040, WIDTH / aspect))
         )
 
         foreground = ImageOps.fit(
@@ -2018,7 +2272,7 @@ def compose_photo(source, output, variant=0):
         )
 
         mask_draw = ImageDraw.Draw(mask)
-        fade = 70
+        fade = 65
 
         for index in range(fade):
             alpha = int(255 * index / fade)
@@ -2041,8 +2295,8 @@ def compose_photo(source, output, variant=0):
         y = max(
             120,
             min(
-                (HEIGHT - foreground_height) // 2 - 120,
-                HEIGHT - foreground_height - 420,
+                (HEIGHT - foreground_height) // 2 - 110,
+                HEIGHT - foreground_height - 410,
             ),
         )
 
@@ -2052,7 +2306,7 @@ def compose_photo(source, output, variant=0):
             mask,
         )
 
-    gradient_height = 820
+    gradient_height = 780
 
     gradient = Image.new(
         "L",
@@ -2065,7 +2319,7 @@ def compose_photo(source, output, variant=0):
         gradient_draw.line(
             [(0, y), (WIDTH, y)],
             fill=int(
-                205 * (y / gradient_height) ** 1.6
+                195 * (y / gradient_height) ** 1.65
             ),
         )
 
@@ -2079,7 +2333,7 @@ def compose_photo(source, output, variant=0):
         gradient,
     )
 
-    top_height = 340
+    top_height = 310
 
     top_gradient = Image.new(
         "L",
@@ -2092,7 +2346,7 @@ def compose_photo(source, output, variant=0):
         top_draw.line(
             [(0, y), (WIDTH, y)],
             fill=int(
-                150 * (1 - y / top_height) ** 1.5
+                135 * (1 - y / top_height) ** 1.5
             ),
         )
 
@@ -2106,6 +2360,7 @@ def compose_photo(source, output, variant=0):
         top_gradient,
     )
 
+    canvas = ImageOps.autocontrast(canvas, cutoff=0.3)
     canvas.save(output, "JPEG", quality=95)
 
 
@@ -2115,7 +2370,7 @@ def judge_image_with_gemini(
     research,
     scene,
 ):
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
     try:
@@ -2258,8 +2513,9 @@ def download_scene_image(
     best = None
     best_score = -1
     best_reason = ""
-    best_unverified = None
-    best_unverified_score = -1
+    best_identity_unverified = None
+    best_identity_unverified_score = -1
+    vision_was_used = False
 
     max_judged = min(
         MAX_JUDGED_PER_SCENE,
@@ -2308,11 +2564,11 @@ def download_scene_image(
             if url in used_urls:
                 meta_pts -= 25
 
-            if meta_pts > best_unverified_score:
-                best_unverified_score = meta_pts
-                best_unverified = (url, raw, item.get("search_query", ""))
+            if _matches_target_identity(item, research) and meta_pts > best_identity_unverified_score:
+                best_identity_unverified_score = meta_pts
+                best_identity_unverified = (url, raw, item.get("search_query", ""))
 
-            if (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+            if _gemini_available() or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
                 candidate_path = output.with_name(
                     f"candidate_{seed}_{index}.jpg"
                 )
@@ -2331,6 +2587,7 @@ def download_scene_image(
                 candidate_path.unlink(missing_ok=True)
 
                 if verdict is not None:
+                    vision_was_used = True
                     score = int(verdict.get("score", 0))
                     reason = verdict.get("reason", "")
 
@@ -2339,21 +2596,13 @@ def download_scene_image(
                         "reason": reason,
                     }
 
-                    log.info(
-                        "CANDIDATE %d/%d: score=%d %s",
-                        index,
-                        max_judged,
-                        score,
-                        reason,
-                    )
-
                     adj_score = score - (8 if url in used_urls else 0)
                     if adj_score > best_score:
                         best_score = adj_score
                         best = (url, raw)
                         best_reason = reason
 
-                    if best_score >= 96:
+                    if best_score >= 92:
                         break
 
         except Exception as exc:
@@ -2377,8 +2626,8 @@ def download_scene_image(
         )
         return url
 
-    if best_unverified:
-        url, raw, origin = best_unverified
+    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 45):
+        url, raw, origin = best_identity_unverified
         compose_photo(
             load_image_bytes(raw),
             output,
@@ -2386,31 +2635,138 @@ def download_scene_image(
         )
         used_urls.add(url)
         log.warning(
-            "Using best candidate (%s, meta_score=%d) for scene %d: %s",
+            "Using identity-matched candidate (%s, meta_score=%d) for scene %d: %s",
             origin,
-            best_unverified_score,
+            best_identity_unverified_score,
             seed,
             url[:140],
         )
         return url
 
-    log.error(
-        "No usable image found for scene. Using designed backdrop."
-    )
+    verified_reuse = [
+        (u, info)
+        for u, info in verified_cache.items()
+        if info.get("score", 0) >= VISION_MIN_SCORE
+    ]
+    if verified_reuse:
+        verified_reuse.sort(key=lambda pair: pair[1].get("score", 0), reverse=True)
+        reuse_url, reuse_info = verified_reuse[0]
+        try:
+            resp = SESSION.get(reuse_url, timeout=20)
+            if resp.ok and len(resp.content) >= 12000:
+                compose_photo(
+                    load_image_bytes(resp.content),
+                    output,
+                    variant=seed % 5,
+                )
+                log.warning(
+                    "Reusing verified scene image (score=%d) for scene %d instead of unverified/wrong watch",
+                    reuse_info.get("score", 0),
+                    seed,
+                )
+                return reuse_url
+        except Exception:
+            pass
+
     make_backdrop(output, seed)
     return ""
 
 
 # ============================================================
-# TTS
+# TTS & WORD-ALIGNED TIMING
 # ============================================================
 
-def tts_mp3(text, output):
+def _parse_vtt_or_srt_cues(subtitle_path):
+    if not subtitle_path or not Path(subtitle_path).exists():
+        return []
+
+    raw = Path(subtitle_path).read_text(encoding="utf-8", errors="ignore")
+    if not raw.strip():
+        return []
+
+    def parse_ts(ts_str):
+        ts_str = ts_str.strip().replace(",", ".")
+        parts = ts_str.split(":")
+        if len(parts) == 3:
+            h, m, s = parts
+            return int(h) * 3600 + int(m) * 60 + float(s)
+        if len(parts) == 2:
+            m, s = parts
+            return int(m) * 60 + float(s)
+        return 0.0
+
+    cues = []
+    blocks = re.split(r"\r?\n\s*\r?\n", raw.strip())
+    time_line_re = re.compile(
+        r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})"
+    )
+
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        ts_match = None
+        ts_idx = -1
+        for idx, line in enumerate(lines):
+            m = time_line_re.search(line)
+            if m:
+                ts_match = m
+                ts_idx = idx
+                break
+        if not ts_match:
+            continue
+        start_s = parse_ts(ts_match.group(1))
+        end_s = parse_ts(ts_match.group(2))
+        cue_text = " ".join(lines[ts_idx + 1 :])
+        cue_text = clean_text(re.sub(r"<[^>]+>", "", cue_text))
+        if cue_text and end_s > start_s:
+            cues.append((start_s, end_s, cue_text))
+
+    return cues
+
+
+def _apply_meme_audio_flavour(mp3_path):
+    raw_mp3 = mp3_path.with_name(f"raw_{mp3_path.name}")
+    try:
+        mp3_path.replace(raw_mp3)
+        # Slightly higher-pitched + faster unhinged meme delivery without breaking speech clarity
+        run([
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_mp3),
+            "-af",
+            "asetrate=44100*1.12,aresample=44100,atempo=1.06",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(mp3_path),
+        ], timeout=60)
+        raw_mp3.unlink(missing_ok=True)
+    except Exception as exc:
+        log.warning("Meme audio effect skipped: %s", exc)
+        if raw_mp3.exists() and not mp3_path.exists():
+            raw_mp3.replace(mp3_path)
+        else:
+            raw_mp3.unlink(missing_ok=True)
+
+
+def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
+    sub_file = output.with_suffix(".vtt")
+    sub_file.unlink(missing_ok=True)
+
+    style = (voice_style or VOICE_STYLE or "standard").strip().lower()
+    rate_val = "+16%" if style == "meme" else TTS_RATE
+    pitch_val = "+5Hz" if style == "meme" else TTS_PITCH
 
     voices = []
-
+    if style == "meme":
+        for v in ("en-US-GuyNeural", "en-US-ChristopherNeural", TTS_VOICE):
+            if v and v not in voices:
+                voices.append(v)
     for voice in EDGE_VOICES:
         if voice and voice not in voices:
             voices.append(voice)
@@ -2426,16 +2782,18 @@ def tts_mp3(text, output):
                     spoken,
                     "--write-media",
                     str(output),
+                    "--write-subtitles",
+                    str(sub_file),
                 ]
 
-                if TTS_RATE:
+                if rate_val:
                     command.append(
-                        f"--rate={TTS_RATE}"
+                        f"--rate={rate_val}"
                     )
 
-                if TTS_PITCH:
+                if pitch_val:
                     command.append(
-                        f"--pitch={TTS_PITCH}"
+                        f"--pitch={pitch_val}"
                     )
 
                 run(command, timeout=90)
@@ -2444,6 +2802,22 @@ def tts_mp3(text, output):
                     output.exists()
                     and output.stat().st_size > 1000
                 ):
+                    cues = _parse_vtt_or_srt_cues(sub_file) if timings_out is not None else []
+                    sub_file.unlink(missing_ok=True)
+                    if style == "meme":
+                        before_dur = audio_duration(output)
+                        _apply_meme_audio_flavour(output)
+                        after_dur = audio_duration(output)
+                        factor = (after_dur / before_dur) if before_dur > 0 else 1.0
+                        if timings_out is not None:
+                            timings_out.clear()
+                            timings_out.extend([
+                                (s * factor, e * factor, t)
+                                for s, e, t in cues
+                            ])
+                    elif timings_out is not None:
+                        timings_out.clear()
+                        timings_out.extend(cues)
                     return
 
             except Exception as exc:
@@ -2453,12 +2827,12 @@ def tts_mp3(text, output):
                     attempt + 1,
                     exc,
                 )
-
+                sub_file.unlink(missing_ok=True)
                 time.sleep(2)
 
-    log.error(
-        "TTS failed; creating silent audio fallback."
-    )
+    sub_file.unlink(missing_ok=True)
+    if timings_out is not None:
+        timings_out.clear()
 
     run([
         "ffmpeg",
@@ -2519,7 +2893,7 @@ def pick_local_music_track():
 
 
 # ============================================================
-# SUBTITLES
+# SUBTITLES (STRICT SAFE-AREA + VOICE-OVER ALIGNED)
 # ============================================================
 
 def ass_time(seconds):
@@ -2538,59 +2912,192 @@ def ass_time(seconds):
     )
 
 
-def caption_chunks(text, max_words=4):
-    chunks = []
+def _wrap_chunk_to_safe_box(chunk, font, max_width_px):
+    words = [w for w in str(chunk or "").split() if w]
+    if not words:
+        return []
+
+    def measure(w_list):
+        line = " ".join(w_list)
+        bbox = font.getbbox(line)
+        return bbox[2] - bbox[0]
+
+    lines = []
     current = []
 
-    for word in text.split():
-        current.append(word)
-
-        if (
-            len(current) >= max_words
-            or re.search(r"[.,!?;:]$", word)
-        ):
-            chunks.append(" ".join(current))
-            current = []
+    for word in words:
+        test = current + [word]
+        if not current or measure(test) <= max_width_px:
+            current = test
+        else:
+            lines.append(" ".join(current))
+            current = [word]
 
     if current:
-        chunks.append(" ".join(current))
+        lines.append(" ".join(current))
 
-    return chunks or [text]
+    return lines
 
 
-def write_ass(text, duration, output):
+def caption_chunks(text, max_words=3, font=None, max_width_px=820):
+    words = [w for w in str(text or "").split() if w]
+    if not words:
+        return [text]
+
+    font = font or load_font(64, bold=True)
+    raw_chunks = []
+    current = []
+
+    for word in words:
+        current.append(word)
+        wrapped = _wrap_chunk_to_safe_box(" ".join(current), font, max_width_px)
+        if (
+            len(wrapped) > 2
+            or len(current) >= max_words
+            or re.search(r"[.,!?;:]$", word)
+        ):
+            if len(wrapped) > 2 and len(current) > 1:
+                current.pop()
+                raw_chunks.append(" ".join(current))
+                current = [word]
+            else:
+                raw_chunks.append(" ".join(current))
+                current = []
+
+    if current:
+        raw_chunks.append(" ".join(current))
+
+    final_chunks = []
+    for chunk in raw_chunks:
+        lines = _wrap_chunk_to_safe_box(chunk, font, max_width_px)
+        if not lines:
+            continue
+        if len(lines) > 2:
+            for i in range(0, len(lines), 2):
+                final_chunks.append("\\N".join(lines[i : i + 2]))
+        else:
+            final_chunks.append("\\N".join(lines))
+
+    return final_chunks or [text]
+
+
+def _align_chunks_to_voiceover(chunks, duration, cues=None):
+    total_dur = max(0.2, float(duration))
+    n = len(chunks)
+    if n == 0:
+        return []
+
+    timed_words = []
+    if cues:
+        for cue_start, cue_end, cue_text in cues:
+            c_words = [w for w in cue_text.split() if w]
+            if not c_words:
+                continue
+            span = max(0.04, cue_end - cue_start)
+            step = span / len(c_words)
+            for idx, w in enumerate(c_words):
+                w_start = max(0.0, min(total_dur - 0.03, cue_start + idx * step))
+                w_end = max(w_start + 0.03, min(total_dur, cue_start + (idx + 1) * step))
+                timed_words.append((w_start, w_end, w))
+
+    if timed_words:
+        intervals = []
+        word_cursor = 0
+        total_t_words = len(timed_words)
+
+        for i, chunk in enumerate(chunks):
+            plain_chunk = chunk.replace("\\N", " ")
+            chunk_word_count = max(1, len(plain_chunk.split()))
+
+            if i == 0:
+                start_t = min(timed_words[0][0], total_dur * 0.05)
+            else:
+                prev_end = intervals[-1][1]
+                if word_cursor < total_t_words:
+                    start_t = max(prev_end, timed_words[word_cursor][0])
+                else:
+                    start_t = prev_end
+
+            end_cursor = min(total_t_words, word_cursor + chunk_word_count)
+            if i == n - 1:
+                end_t = total_dur
+            elif end_cursor > word_cursor:
+                end_t = max(start_t + 0.12, timed_words[end_cursor - 1][1])
+            else:
+                end_t = min(total_dur, start_t + total_dur / n)
+
+            word_cursor = end_cursor
+            intervals.append((start_t, min(total_dur, end_t)))
+
+        cleaned = []
+        prev_e = 0.0
+        for idx, (s, e) in enumerate(intervals):
+            s = max(prev_e, min(s, total_dur - 0.05))
+            if idx == n - 1:
+                e = total_dur
+            else:
+                e = max(s + 0.10, min(e, total_dur))
+            cleaned.append((s, e))
+            prev_e = e
+        return cleaned
+
+    weights = []
+    for chunk in chunks:
+        plain = re.sub(r"[^A-Za-z0-9]+", "", chunk.replace("\\N", " "))
+        weights.append(max(1.0, float(len(plain))))
+    weight_sum = sum(weights)
+
+    intervals = []
+    cursor = 0.0
+    for idx, w in enumerate(weights):
+        s = cursor
+        if idx == n - 1:
+            e = total_dur
+        else:
+            e = min(total_dur, s + total_dur * (w / weight_sum))
+        intervals.append((s, max(s + 0.08, e)))
+        cursor = e
+    return intervals
+
+
+def write_ass(text, duration, output, cues=None):
+    safe_margin_lr = 90
+    max_text_width_px = WIDTH - (safe_margin_lr * 2) - 40
+    font_size = 64
+    caption_font = load_font(font_size, bold=True)
+
     chunks = caption_chunks(
         text,
-        max_words=4,
+        max_words=3,
+        font=caption_font,
+        max_width_px=max_text_width_px,
     )
 
-    total_words = max(1, len(text.split()))
+    intervals = _align_chunks_to_voiceover(
+        chunks,
+        duration,
+        cues=cues,
+    )
+
     events = []
-    position = 0
 
-    for chunk in chunks:
-        count = len(chunk.split())
-
-        start = (
-            duration * position / total_words
-        )
-
-        end = (
-            duration * (position + count) / total_words
-        )
-
-        position += count
+    for chunk, (start, end) in zip(chunks, intervals):
+        if end - start < 0.04:
+            continue
 
         safe = (
             chunk.replace("\\", "\\\\")
+            .replace("\\\\N", "\\N")
             .replace("{", "\\{")
             .replace("}", "\\}")
         )
 
+        fade_ms = min(35, max(10, int((end - start) * 1000 * 0.2)))
+
         events.append(
             f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,"
-            f"0,0,0,,{{\\fad(50,50)\\fscx95\\fscy95"
-            f"\\t(0,120,\\fscx100\\fscy100)}}{safe}"
+            f"0,0,0,,{{\\fad({fade_ms},{fade_ms})\\fscx95\\fscy95"
+            f"\\t(0,80,\\fscx100\\fscy100)}}{safe}"
         )
 
     events.append(
@@ -2601,18 +3108,18 @@ def write_ass(text, duration, output):
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
-        "PlayResX: 1080\n"
-        "PlayResY: 1920\n"
+        f"PlayResX: {WIDTH}\n"
+        f"PlayResY: {HEIGHT}\n"
         "WrapStyle: 2\n"
         "\n[V4+ Styles]\n"
         "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
         "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,"
         "ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
         "MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,66,&H00FFFFFF,&H0000FFFF,&H00101010,"
-        "&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
+        f"Style: Caption,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H000B0D12,"
+        f"&HAA000000,1,0,0,0,100,100,0,0,1,5,2,2,{safe_margin_lr},{safe_margin_lr},390,1\n"
         "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,"
-        "&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
+        "&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,80,80,150,1\n"
         "\n[Events]\n"
         "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,"
         "Effect,Text\n"
@@ -3068,6 +3575,8 @@ def choose_article(
 ):
     used = load_used()
     recent_subjects = load_recent_subjects()
+    recent_sources = load_recent_sources()
+    last_source = recent_sources[-1].lower() if recent_sources else ""
     query = clean_text(topic_query).lower()
 
     if query.startswith(("http://", "https://")):
@@ -3075,74 +3584,77 @@ def choose_article(
             "title": "Selected article",
             "url": query,
             "summary": "",
+            "source": _infer_source_name(query),
         }
 
     def score(candidate):
         title = clean_text(candidate.get("title", "")).lower()
         summary = clean_text(candidate.get("summary", "")).lower()
         url = str(candidate.get("url", "")).lower()
-        blob = f"{title} {summary} {url}"
+        source_name = clean_text(
+            candidate.get("source") or _infer_source_name(url)
+        ).lower()
+        blob = f"{title} {summary} {url} {source_name}"
 
         value = 0
 
-        if "hodinkee.com" in url:
-            value += 25
+        if last_source and source_name == last_source:
+            value -= 70
+        elif source_name and source_name not in {s.lower() for s in recent_sources[-3:]}:
+            value += 40
 
-        if _matches_focus_terms(blob, query):
-            value += 140
+        if is_blocked_niche_text(blob):
+            if query and query in blob:
+                value += 20
+            else:
+                value -= 2500
 
         if query and query in blob:
-            value += 100
+            value += 140
 
         for term in re.findall(r"[a-z0-9]{2,}", query):
             if term in blob:
-                value += 15
+                value += 18
 
         if candidate.get("url") in picked_urls:
             value -= 10000
 
         if candidate.get("url") in used:
-            value -= 80
+            value -= 180
 
-        for prev_subj in recent_subjects[-15:]:
+        for prev_subj in recent_subjects[-25:]:
             tokens = [
                 w for w in re.findall(r"[a-z0-9]{3,}", prev_subj)
-                if w not in {"watch", "watches", "the", "and", "with"}
+                if w not in {"watch", "watches", "the", "and", "with", "for", "from"}
             ]
             if prev_subj and prev_subj in blob:
-                value -= 90
+                value -= 220
             elif tokens and sum(1 for t in tokens if t in title) >= min(2, len(tokens)):
-                value -= 60
+                value -= 150
 
         return value
 
+    non_picked = [c for c in candidates if c.get("url") not in picked_urls]
+    if not non_picked:
+        raise RuntimeError("No articles found.")
+
+    clean_pool = [
+        c for c in non_picked
+        if not is_blocked_niche_text(
+            f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}"
+        )
+        or (query and query in f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower())
+    ] or non_picked
+
+    fresh_pool = [c for c in clean_pool if c.get("url") not in used]
     ranked = sorted(
-        candidates,
+        fresh_pool or clean_pool,
         key=score,
         reverse=True,
     )
 
-    non_picked = [c for c in ranked if c.get("url") not in picked_urls]
-    if not non_picked:
-        raise RuntimeError("No articles found.")
-
-    focus_matches = [
-        c for c in non_picked
-        if _matches_focus_terms(
-            f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}",
-            query,
-        )
-    ]
-
-    if focus_matches:
-        fresh_focus = [c for c in focus_matches if c.get("url") not in used]
-        pool = fresh_focus or focus_matches
-        return pool[0]
-
-    fresh = [c for c in non_picked if c.get("url") not in used]
-    available = fresh or non_picked
-
-    return random.choice(available[:min(8, len(available))])
+    top_slice = ranked[:min(5, len(ranked))]
+    return random.choice(top_slice)
 
 
 def build_single_reel(
@@ -3158,25 +3670,16 @@ def build_single_reel(
     )
 
     article = scrape_article(candidate)
+    source_name = article.get("source") or _infer_source_name(article.get("url", ""))
+    article["source"] = source_name
 
     if article.get("url"):
         picked_urls.add(article["url"])
-        save_used(article["url"], subject=article.get("title", ""))
 
     if len(article.get("text", "")) < 200:
         log.warning(
             "Article is short; proceeding with available content."
         )
-
-    log.info("=" * 70)
-    log.info("READING AND ANALYZING FULL ARTICLE")
-    log.info("TITLE: %s", article["title"])
-    log.info("URL: %s", article["url"])
-    log.info(
-        "ARTICLE TEXT LENGTH: %d",
-        len(article.get("text", "")),
-    )
-    log.info("=" * 70)
 
     research = analyze_entire_article(article)
 
@@ -3190,7 +3693,11 @@ def build_single_reel(
     ) or article.get("title", "")
 
     if article.get("url"):
-        save_used(article["url"], subject=subject_tag)
+        save_used(
+            article["url"],
+            subject=subject_tag,
+            source_name=source_name,
+        )
 
     (WORK / "last_article_analysis.json").write_text(
         json.dumps(
@@ -3201,23 +3708,11 @@ def build_single_reel(
         encoding="utf-8",
     )
 
-    log.info("ARTICLE ANALYSIS COMPLETE")
-    log.info(
-        "SUBJECT: %s",
-        research.get("primary_subject"),
-    )
-
-    log.info(
-        "WATCH: %s %s %s",
-        research.get("brand"),
-        research.get("model"),
-        research.get("reference"),
-    )
-
     script = generate_script(
         article,
         research,
         topic_query=TOPIC_QUERY,
+        voice_style=VOICE_STYLE,
     )
 
     music_track = pick_local_music_track()
@@ -3248,30 +3743,16 @@ def build_single_reel(
             scene.get("voice") or ""
         ).strip()
 
-        hint = clean_text(
-            scene.get("photo_hint", "")
-        )
-
-        search_query = clean_text(
-            scene.get("image_search", "")
-        )
-
         if not voice:
             voice = article["title"]
-
-        log.info("=" * 60)
-        log.info("SCENE %d/5", index)
-        log.info("VOICE: %s", voice)
-        log.info("VISUAL: %s", hint)
-        log.info("SEARCH: %s", search_query)
-        log.info("=" * 60)
 
         mp3 = scene_dir / f"scene_{index}.mp3"
         jpg = scene_dir / f"scene_{index}.jpg"
         ass = scene_dir / f"scene_{index}.ass"
         mp4 = scene_dir / f"scene_{index}.mp4"
 
-        tts_mp3(voice, mp3)
+        cue_timings = []
+        tts_mp3(voice, mp3, timings_out=cue_timings, voice_style=VOICE_STYLE)
 
         duration = audio_duration(mp3)
 
@@ -3289,6 +3770,7 @@ def build_single_reel(
             voice,
             duration,
             ass,
+            cues=cue_timings,
         )
 
         render_scene_clip(
@@ -3326,9 +3808,11 @@ def build_single_reel(
 
     metadata = {
         "mode": "reel",
+        "voice_style": VOICE_STYLE,
         "batch_index": batch_idx + 1,
         "batch_total": total_reels,
         "topic_query": TOPIC_QUERY,
+        "article_source": source_name,
         "article_title": article["title"],
         "article_url": article["url"],
         "article_text": article["text"],
@@ -3412,17 +3896,18 @@ def main():
 
     if not candidates:
         raise RuntimeError(
-            "No Hodinkee articles discovered."
+            "No watch articles discovered."
         )
 
     picked_urls = set()
 
     for index in range(REEL_COUNT):
         log.info(
-            "GENERATING REEL %d/%d — topic=%r",
+            "GENERATING REEL %d/%d — topic=%r style=%s",
             index + 1,
             REEL_COUNT,
             TOPIC_QUERY,
+            VOICE_STYLE,
         )
 
         build_single_reel(
@@ -3440,6 +3925,6 @@ def main():
         ):
             time.sleep(8)
 
-
+import viral; viral.install(globals())
 if __name__ == "__main__":
     main()
