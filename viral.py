@@ -369,6 +369,9 @@ Goal: maximum watch-time, shares, saves and comments. {focus}
 Use ONLY facts found in the article. Never invent numbers, references or history.
 No ads, no marketing copy. Pick the most interesting angle (weird design, price,
 history, how it works) and stay on it.
+FLOW RULE: Make consecutive scenes flow into each other like one continuous thought
+or conversation—not 5 disconnected facts. Each line should pick up naturally from
+the previous line's idea or reaction without sounding choppy.
 BANNED words: timepiece, horological, masterpiece, delve, testament, elevate,
 stunning, boasts, unveils, craftsmanship, iconic, legendary.
 {_style_block(style, flavor)}
@@ -526,8 +529,8 @@ def _local_script(ns, article, research, style):
 
 ML_A = "en-US-AndrewMultilingualNeural"   # warm, natural, deep
 ML_B = "en-US-AvaMultilingualNeural"      # second speaker in convo
-TAIL_SEC = 0.38                           # silence after every line
-LEAD_SEC = 0.12                           # silence before every line (no clipped first word)
+TAIL_SEC = 0.20                           # brief natural breath after every line
+LEAD_SEC = 0.06                           # minimal lead-in so lines flow smoothly
 
 _BASE = {"viral": (4, -1), "parable": (0, -2), "convo": (4, 0),
          "meme": (2, 0), "ai": (0, -3)}
@@ -556,8 +559,8 @@ def _voice_plan(style, i, spk, text, flavor=""):
 
 
 def _polish(ns, path):
-    """Warm up the voice a little (compress + presence) and add a short silent
-    tail so the scene crossfade never eats the last word."""
+    """Warm up the voice a little (compress + presence) and add a short
+    breathing tail with a gentle tail fade so lines flow smoothly."""
     path = Path(path)
     if not path.exists():
         return False
@@ -565,7 +568,8 @@ def _polish(ns, path):
     cmd = ["ffmpeg", "-y", "-i", str(path), "-af",
            "highpass=f=70,acompressor=threshold=0.125:ratio=3:attack=5:"
            "release=90:makeup=1.6,equalizer=f=3200:t=q:w=1.2:g=2,"
-           f"adelay={int(LEAD_SEC * 1000)}:all=1,apad=pad_dur={TAIL_SEC}",
+           f"afade=t=in:d=0.025,adelay={int(LEAD_SEC * 1000)}:all=1,"
+           f"apad=pad_dur={TAIL_SEC},areverse,afade=t=in:d=0.07,areverse",
            "-c:a", "libmp3lame", "-b:a", "160k", "-ar", "44100", str(tmp)]
     try:
         run = ns.get("run")
@@ -643,6 +647,14 @@ def _synth_bed(path, preset, bpm):
             s0 = start + j * step
             for k in range(int(0.5 * sr)):
                 buf[(s0 + k) % n] += 0.07 * math.exp(-k / sr * 7.0) * math.sin(fp * k)
+    # Smoothly crossblend the last 120ms into the start so looping at any point never clicks
+    xf = min(int(0.12 * sr), n // 8)
+    for k in range(xf):
+        t = k / float(xf)
+        tail_idx = n - xf + k
+        blended = buf[k] * t + buf[tail_idx] * (1.0 - t)
+        buf[k] = blended
+        buf[tail_idx] = blended
     peak = max(abs(x) for x in buf) or 1.0
     g = 0.9 / peak
     with wave.open(str(path), "wb") as wf:
@@ -903,6 +915,41 @@ def install(ns):
 
     if orig_music:
         ns["pick_local_music_track"] = pick_local_music_track
+
+    orig_concat = ns.get("concat_clips_with_xfade")
+    if orig_concat:
+        def concat_clips_with_xfade(clips, durations, output):
+            orig_concat(clips, durations, output)
+            # Ensure final reel has a smooth music/audio tail fade-out instead of cutting off abruptly
+            try:
+                out_p = Path(output)
+                if not out_p.exists():
+                    return
+                total_d = sum(float(d) for d in (durations or []))
+                if total_d > 1.5:
+                    tmp_out = out_p.with_name("flow_" + out_p.name)
+                    fade_st = max(0.0, total_d - 0.85)
+                    cmd = [
+                        "ffmpeg", "-y", "-i", str(out_p),
+                        "-c:v", "copy",
+                        "-af", f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_st:.3f}:d=0.85",
+                        "-movflags", "+faststart", str(tmp_out),
+                    ]
+                    run_fn = ns.get("run")
+                    if run_fn:
+                        run_fn(cmd, timeout=180)
+                    else:
+                        import subprocess
+                        subprocess.run(cmd, check=True, timeout=180,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if tmp_out.exists() and tmp_out.stat().st_size > 1000:
+                        tmp_out.replace(out_p)
+            except Exception as exc:
+                try:
+                    ns["log"].warning("Final audio flow polish skipped: %s", exc)
+                except Exception:
+                    pass
+        ns["concat_clips_with_xfade"] = concat_clips_with_xfade
     ns["ddg_image_search"] = ddg_image_search
     ns["generate_script"] = generate_script
     ns["tts_mp3"] = tts_mp3
