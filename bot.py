@@ -49,8 +49,6 @@ MODELS = (
     ([_single_model] if _single_model else [])
     + _env_models
     + [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     ]
@@ -58,10 +56,17 @@ MODELS = (
 # Deduplicate preserving order
 MODELS = list(dict.fromkeys(MODELS))
 
+FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "").strip()
+FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
+FALLBACK_TEXT_MODEL = os.getenv("FALLBACK_TEXT_MODEL", "openrouter/free").strip()
+FALLBACK_VISION_MODEL = os.getenv("FALLBACK_VISION_MODEL", FALLBACK_TEXT_MODEL).strip()
+
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+
+
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
 TTS_RATE = os.getenv("TTS_RATE", "+3%")
