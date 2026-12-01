@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""THE CHRONO ARCHIVE — Research-first watch Reel generator."""
+"""THE CHRONO ARCHIVE — Research-first watch Reel generator (IG virality tuned)."""
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import html
+from html.parser import HTMLParser
 import io
 import json
 import logging
 import os
+from pathlib import Path
 import random
 import re
 import subprocess
 import time
+from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 
-from datetime import datetime, timezone
-from html.parser import HTMLParser
-from pathlib import Path
-from urllib.parse import urljoin, urlparse
-
-import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+import requests
 
 
 # ============================================================
@@ -45,16 +44,14 @@ _env_models = [
 ]
 _single_model = os.getenv("GEMINI_MODEL", "").strip()
 
-MODELS = (
+MODELS = list(dict.fromkeys(
     ([_single_model] if _single_model else [])
     + _env_models
     + [
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     ]
-)
-# Deduplicate preserving order
-MODELS = list(dict.fromkeys(MODELS))
+))
 
 FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "").strip()
 FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
@@ -67,17 +64,17 @@ REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
-TTS_RATE = os.getenv("TTS_RATE", "+3%")
-TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz")
-MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.20"))
+TTS_RATE = os.getenv("TTS_RATE", "+6%")
+TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz")
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.18"))
 
-EDGE_VOICES = [
+EDGE_VOICES = list(dict.fromkeys([
     TTS_VOICE,
     "en-US-AndrewNeural",
     "en-US-BrianNeural",
     "en-US-ChristopherNeural",
     "en-US-GuyNeural",
-]
+]))
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
 IG_TOKEN = os.getenv("IG_TOKEN", "").strip().strip('"').strip("'")
@@ -93,7 +90,7 @@ GH_TOKEN = os.getenv("GH_TOKEN", "").strip()
 REPO = os.getenv("REPO", "").strip()
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
-XFADE_SEC = 0.25
+XFADE_SEC = 0.16
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
@@ -101,11 +98,52 @@ MAX_IMAGES_PER_SCENE = 50
 MAX_JUDGED_PER_SCENE = 20
 VISION_MIN_SCORE = 72
 
-FOCUS_KEYWORDS = (
-    "hanhart",
+# Blocked niche/over-repeated topics to keep feeds fresh and diverse
+BLOCKED_TOPICS = (
     "enamel",
+    "enamel dial",
+    "grand feu",
+    "cloisonne",
+    "champleve",
+    "hanhart",
+    "mannheim",
     "porchet",
     "sound in the mist",
+    "simon brette",
+)
+
+# High-appeal horology subjects to prioritize when no explicit topic is given
+HIGH_APPEAL_KEYWORDS = (
+    "rolex",
+    "patek philippe",
+    "audemars piguet",
+    "omega",
+    "cartier",
+    "tudor",
+    "grand seiko",
+    "seiko",
+    "vacheron constantin",
+    "jaeger-lecoultre",
+    "iwc",
+    "breitling",
+    "zenith",
+    "tag heuer",
+    "longines",
+    "f.p. journe",
+    "a. lange",
+    "chronograph",
+    "gmt",
+    "diver",
+    "daytona",
+    "submariner",
+    "speedmaster",
+    "nautilus",
+    "royal oak",
+    "tank",
+    "reverso",
+    "auction",
+    "prototype",
+    "world record",
 )
 
 BAD_IMAGE_TERMS = (
@@ -222,7 +260,6 @@ def clean_text(value):
     value = html.unescape(str(value or ""))
     value = re.sub(r"<[^>]*>", " ", value)
     value = re.sub(r"\s+", " ", value).strip()
-    # Fix missing space in scraped titles like "IntroducingHanhart"
     value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
     return re.sub(r"\s+", " ", value).strip()
 
@@ -242,7 +279,7 @@ def prep_spoken_text(text):
     return text.strip()
 
 
-def limit_scene(text, max_words=25):
+def limit_scene(text, max_words=22):
     words = prep_spoken_text(text).split()
 
     if len(words) <= max_words:
@@ -251,7 +288,7 @@ def limit_scene(text, max_words=25):
     cut = " ".join(words[:max_words])
     match = re.match(r"^(.*[.!?])\s", cut + " ")
 
-    if match and len(match.group(1).split()) >= 8:
+    if match and len(match.group(1).split()) >= 7:
         return match.group(1)
 
     return cut.rstrip(",;:-") + "."
@@ -280,6 +317,13 @@ def load_font(size, bold=False):
                 pass
 
     return ImageFont.load_default()
+
+
+def is_blocked_niche_text(text):
+    normalized = clean_text(text).lower()
+    if not normalized:
+        return False
+    return any(term in normalized for term in BLOCKED_TOPICS)
 
 
 def is_boilerplate_or_ad_text(text):
@@ -325,6 +369,23 @@ def clean_article_text(text):
         paragraphs.append(paragraph)
 
     return "\n\n".join(paragraphs)[:MAX_ARTICLE_TEXT]
+
+
+def build_viral_caption(title, hook="", body_note=""):
+    clean_title = clean_text(title)
+    clean_hook = clean_text(hook)
+    clean_note = clean_text(body_note)
+
+    lines = []
+    if clean_hook:
+        lines.append(clean_hook)
+    if clean_note and clean_note.lower() not in clean_hook.lower():
+        lines.append(clean_note)
+    lines.append(f"Full story: {clean_title}" if clean_title else "Full breakdown in the archive.")
+    lines.append("Which detail stood out to you—dial, caliber, or price?")
+    lines.append("Save this for later & send it to a watch friend.")
+    lines.append("#watches #horology #watchcollector #luxurywatches #watchgeek #vintagewatches #chronoarchive")
+    return "\n\n".join(lines)[:2200]
 
 
 # ============================================================
@@ -810,13 +871,13 @@ def _load_history_state():
         )
         if isinstance(data, list):
             return {
-                "urls": [str(u) for u in data if u][-300:],
+                "urls": [str(u) for u in data if u][-400:],
                 "subjects": [],
             }
         if isinstance(data, dict):
             return {
-                "urls": [str(u) for u in data.get("urls", []) if u][-300:],
-                "subjects": [str(s) for s in data.get("subjects", []) if s][-60:],
+                "urls": [str(u) for u in data.get("urls", []) if u][-400:],
+                "subjects": [str(s) for s in data.get("subjects", []) if s][-100:],
             }
     except Exception:
         pass
@@ -838,15 +899,15 @@ def save_used(url, subject=""):
     REELS.mkdir(parents=True, exist_ok=True)
     state = _load_history_state()
 
-    urls = list(dict.fromkeys(state["urls"] + [url]))[-300:]
+    urls = list(dict.fromkeys(state["urls"] + [url]))[-400:]
     subjects = list(state["subjects"])
 
     clean_subj = clean_text(subject)
     if clean_subj:
-        recent_lower = {s.lower() for s in subjects[-12:]}
+        recent_lower = {s.lower() for s in subjects[-20:]}
         if clean_subj.lower() not in recent_lower:
             subjects.append(clean_subj)
-    subjects = subjects[-60:]
+    subjects = subjects[-100:]
 
     USED_FILE.write_text(
         json.dumps(
@@ -858,16 +919,9 @@ def save_used(url, subject=""):
     )
 
 
-def _matches_focus_terms(blob, topic_query=""):
+def _matches_high_appeal(blob):
     text = str(blob or "").lower()
-    terms = list(FOCUS_KEYWORDS)
-    if topic_query:
-        terms.extend(
-            t.strip().lower()
-            for t in re.split(r"[,|]+", topic_query)
-            if t.strip()
-        )
-    return any(term in text for term in terms)
+    return any(term in text for term in HIGH_APPEAL_KEYWORDS)
 
 
 def fetch_candidates():
@@ -951,7 +1005,7 @@ def fetch_candidates():
         )
     ]
 
-    return candidates[:70]
+    return candidates[:80]
 
 
 def scrape_article(candidate):
@@ -1014,7 +1068,6 @@ def scrape_article(candidate):
 # ============================================================
 
 WATCH_BRANDS = (
-    "Hanhart",
     "Rolex", "Patek Philippe", "Audemars Piguet",
     "Vacheron Constantin", "Omega", "Cartier",
     "Tudor", "Seiko", "Grand Seiko", "Citizen",
@@ -1068,7 +1121,7 @@ def deterministic_research(article):
         "auction", "lot", "reference", "dial",
         "movement", "case", "caliber", "calibre",
         "chronograph", "flyback", "perpetual", "tourbillon",
-        "hanhart", "rolex", "patek", "omega", "cartier",
+        "rolex", "patek", "omega", "cartier",
         "tudor", "seiko", "vacheron", "audemars",
         "christie's", "sotheby's", "phillips",
         "estimate", "sold", "hammer price",
@@ -1246,20 +1299,22 @@ def generate_script(article, research, topic_query=""):
     )
 
     prompt = f"""
-Write a factual, conversational horology Instagram Reel.
+Write a punchy, high-retention, factual horology Instagram Reel script.
 
 {focus}
 
-RULES:
+VIRALITY & RETENTION RULES:
 - Exactly 5 scenes.
-- 80-105 spoken words total.
-- Scene 1 is a hook, maximum 14 words.
-- Scenes 2-4 progress the story with concrete article details.
-- Scene 5 ends on an interesting fact or insight grounded in the article.
-- Each scene should be 14-24 words, except scene 1 may be shorter.
+- 78-100 spoken words total (snappy pace, zero fluff).
+- Scene 1 is an immediate curiosity or pattern-interrupt hook, maximum 11 words. Lead with a concrete detail, surprising number, rare quirk, or sharp tension—never a slow throat-clearing intro.
+- Scenes 2-4 build momentum with tight, concrete article facts and visual shifts.
+- Scene 5 lands a sharp payoff, collector takeaway, or open debate grounded in the article.
+- Each scene should be 12-20 words, except scene 1 may be shorter.
+- Short, natural spoken sentences that sound effortless out loud.
 - No invented facts or specifications.
 - Do not include advertisements or unrelated marketing copy.
-- Avoid "timeless", "game changer", "testament to", "iconic", "elevate".
+- Avoid "timeless", "game changer", "testament to", "iconic", "elevate", "delve".
+- Include a curiosity-driving, save/share-worthy caption with a natural watch-community question.
 - photo_hint describes a literal image for that scene.
 - image_search must include exact brand/model/reference when relevant.
 - Match the visual to the narration.
@@ -1293,7 +1348,7 @@ Return ONLY JSON:
 
     data = gemini_json(
         prompt,
-        temperature=0.7,
+        temperature=0.72,
         timeout=30,
     )
 
@@ -1312,9 +1367,11 @@ Return ONLY JSON:
         "workshop", "historical", "environment",
     }
 
-    for scene in data["scenes"]:
+    for idx, scene in enumerate(data["scenes"]):
+        max_w = 11 if idx == 0 else 20
         scene["voice"] = limit_scene(
-            prep_spoken_text(scene.get("voice", ""))
+            prep_spoken_text(scene.get("voice", "")),
+            max_words=max_w,
         )
 
         if is_boilerplate_or_ad_text(scene["voice"]):
@@ -1349,10 +1406,17 @@ Return ONLY JSON:
         or article["title"]
     )
 
-    data["caption"] = (
-        clean_text(data.get("caption"))
-        or article["title"]
-    )
+    raw_caption = clean_text(data.get("caption"))
+    hook_line = data["scenes"][0]["voice"] if data["scenes"] else ""
+    payoff_line = data["scenes"][-1]["voice"] if data["scenes"] else ""
+    if raw_caption and "#watches" in raw_caption.lower():
+        data["caption"] = raw_caption[:2200]
+    else:
+        data["caption"] = build_viral_caption(
+            data["title"],
+            hook=raw_caption or hook_line,
+            body_note=payoff_line,
+        )
 
     return data
 
@@ -1378,7 +1442,7 @@ def fallback_script(article, research=None):
         "watch", "watches", "timepiece", "auction",
         "lot", "reference", "dial", "movement",
         "case", "chronograph", "flyback", "caliber", "calibre",
-        "sold", "estimate", "hanhart", "rolex", "patek",
+        "sold", "estimate", "rolex", "patek",
         "omega", "cartier", "tudor", "seiko",
         "christie's", "sotheby's", "phillips",
     )
@@ -1404,11 +1468,14 @@ def fallback_script(article, research=None):
         if item
     )
 
-    hook = limit_scene(title if title.endswith((".", "!", "?")) else f"{title}.", max_words=14)
+    hook = limit_scene(
+        title if title.endswith((".", "!", "?")) else f"{title}.",
+        max_words=11,
+    )
 
     body_pool = []
     for sentence in sentences:
-        cleaned = limit_scene(sentence, max_words=23)
+        cleaned = limit_scene(sentence, max_words=20)
         if cleaned and cleaned not in body_pool and cleaned != hook:
             body_pool.append(cleaned)
         if len(body_pool) == 4:
@@ -1417,11 +1484,11 @@ def fallback_script(article, research=None):
     while len(body_pool) < 4:
         if len(body_pool) == 0:
             body_pool.append(
-                limit_scene(f"This story covers {title}.", max_words=23)
+                limit_scene(f"This story covers {title}.", max_words=20)
             )
         elif identity and len(body_pool) == 1:
             body_pool.append(
-                limit_scene(f"The focus is on {identity}.", max_words=23)
+                limit_scene(f"The focus is on {identity}.", max_words=20)
             )
         else:
             body_pool.append(
@@ -1469,8 +1536,10 @@ def fallback_script(article, research=None):
 
     return {
         "title": title[:80],
-        "caption": (
-            title + " #watches #horology #watchcollecting"
+        "caption": build_viral_caption(
+            title,
+            hook=hook,
+            body_note=selected[-1],
         ),
         "scenes": scenes,
     }
@@ -1866,7 +1935,7 @@ def metadata_score(item, article, research, scene):
         score -= 100
 
     known_brands = (
-        "hanhart", "rolex", "cartier", "omega", "tudor",
+        "rolex", "cartier", "omega", "tudor",
         "seiko", "citizen", "casio", "fossil",
         "tag heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
@@ -1888,10 +1957,10 @@ def metadata_score(item, article, research, scene):
 def is_usable_photo(image):
     width, height = image.size
 
-    if width < 360 or height < 260:
+    if width < 420 or height < 300:
         return False
 
-    if width > height * 2.3 and height < 500:
+    if width > height * 2.2 and height < 520:
         return False
 
     return True
@@ -1977,18 +2046,18 @@ def compose_photo(source, output, variant=0):
             source,
             (WIDTH, HEIGHT),
             method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.4),
+            centering=(0.5, 0.38),
         )
 
     else:
         bg = ImageOps.fit(
             source,
             (WIDTH, HEIGHT),
-            Image.Resampling.LANCZOS,
+            method=Image.Resampling.LANCZOS,
         )
 
         bg = bg.filter(
-            ImageFilter.GaussianBlur(40)
+            ImageFilter.GaussianBlur(36)
         )
 
         bg = Image.blend(
@@ -1998,11 +2067,11 @@ def compose_photo(source, output, variant=0):
                 (WIDTH, HEIGHT),
                 (8, 10, 14),
             ),
-            0.70,
+            0.66,
         )
 
         foreground_height = int(
-            min(1500, max(1000, WIDTH / aspect))
+            min(1520, max(1040, WIDTH / aspect))
         )
 
         foreground = ImageOps.fit(
@@ -2018,7 +2087,7 @@ def compose_photo(source, output, variant=0):
         )
 
         mask_draw = ImageDraw.Draw(mask)
-        fade = 70
+        fade = 65
 
         for index in range(fade):
             alpha = int(255 * index / fade)
@@ -2041,8 +2110,8 @@ def compose_photo(source, output, variant=0):
         y = max(
             120,
             min(
-                (HEIGHT - foreground_height) // 2 - 120,
-                HEIGHT - foreground_height - 420,
+                (HEIGHT - foreground_height) // 2 - 110,
+                HEIGHT - foreground_height - 410,
             ),
         )
 
@@ -2052,7 +2121,7 @@ def compose_photo(source, output, variant=0):
             mask,
         )
 
-    gradient_height = 820
+    gradient_height = 780
 
     gradient = Image.new(
         "L",
@@ -2065,7 +2134,7 @@ def compose_photo(source, output, variant=0):
         gradient_draw.line(
             [(0, y), (WIDTH, y)],
             fill=int(
-                205 * (y / gradient_height) ** 1.6
+                195 * (y / gradient_height) ** 1.65
             ),
         )
 
@@ -2079,7 +2148,7 @@ def compose_photo(source, output, variant=0):
         gradient,
     )
 
-    top_height = 340
+    top_height = 310
 
     top_gradient = Image.new(
         "L",
@@ -2092,7 +2161,7 @@ def compose_photo(source, output, variant=0):
         top_draw.line(
             [(0, y), (WIDTH, y)],
             fill=int(
-                150 * (1 - y / top_height) ** 1.5
+                135 * (1 - y / top_height) ** 1.5
             ),
         )
 
@@ -2106,6 +2175,7 @@ def compose_photo(source, output, variant=0):
         top_gradient,
     )
 
+    canvas = ImageOps.autocontrast(canvas, cutoff=0.3)
     canvas.save(output, "JPEG", quality=95)
 
 
@@ -2402,12 +2472,64 @@ def download_scene_image(
 
 
 # ============================================================
-# TTS
+# TTS & WORD-ALIGNED TIMING
 # ============================================================
 
-def tts_mp3(text, output):
+def _parse_vtt_or_srt_cues(subtitle_path):
+    """Parse WebVTT or SRT cue timings into [(start_sec, end_sec, text), ...]."""
+    if not subtitle_path or not Path(subtitle_path).exists():
+        return []
+
+    raw = Path(subtitle_path).read_text(encoding="utf-8", errors="ignore")
+    if not raw.strip():
+        return []
+
+    def parse_ts(ts_str):
+        ts_str = ts_str.strip().replace(",", ".")
+        parts = ts_str.split(":")
+        if len(parts) == 3:
+            h, m, s = parts
+            return int(h) * 3600 + int(m) * 60 + float(s)
+        if len(parts) == 2:
+            m, s = parts
+            return int(m) * 60 + float(s)
+        return 0.0
+
+    cues = []
+    blocks = re.split(r"\r?\n\s*\r?\n", raw.strip())
+    time_line_re = re.compile(
+        r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})"
+    )
+
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        ts_match = None
+        ts_idx = -1
+        for idx, line in enumerate(lines):
+            m = time_line_re.search(line)
+            if m:
+                ts_match = m
+                ts_idx = idx
+                break
+        if not ts_match:
+            continue
+        start_s = parse_ts(ts_match.group(1))
+        end_s = parse_ts(ts_match.group(2))
+        cue_text = " ".join(lines[ts_idx + 1 :])
+        cue_text = clean_text(re.sub(r"<[^>]+>", "", cue_text))
+        if cue_text and end_s > start_s:
+            cues.append((start_s, end_s, cue_text))
+
+    return cues
+
+
+def tts_mp3(text, output, timings_out=None):
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
+    sub_file = output.with_suffix(".vtt")
+    sub_file.unlink(missing_ok=True)
 
     voices = []
 
@@ -2426,6 +2548,8 @@ def tts_mp3(text, output):
                     spoken,
                     "--write-media",
                     str(output),
+                    "--write-subtitles",
+                    str(sub_file),
                 ]
 
                 if TTS_RATE:
@@ -2444,6 +2568,11 @@ def tts_mp3(text, output):
                     output.exists()
                     and output.stat().st_size > 1000
                 ):
+                    if timings_out is not None:
+                        cues = _parse_vtt_or_srt_cues(sub_file)
+                        timings_out.clear()
+                        timings_out.extend(cues)
+                    sub_file.unlink(missing_ok=True)
                     return
 
             except Exception as exc:
@@ -2453,8 +2582,12 @@ def tts_mp3(text, output):
                     attempt + 1,
                     exc,
                 )
-
+                sub_file.unlink(missing_ok=True)
                 time.sleep(2)
+
+    sub_file.unlink(missing_ok=True)
+    if timings_out is not None:
+        timings_out.clear()
 
     log.error(
         "TTS failed; creating silent audio fallback."
@@ -2519,7 +2652,7 @@ def pick_local_music_track():
 
 
 # ============================================================
-# SUBTITLES
+# SUBTITLES (STRICT SAFE-AREA + VOICE-OVER ALIGNED)
 # ============================================================
 
 def ass_time(seconds):
@@ -2538,59 +2671,194 @@ def ass_time(seconds):
     )
 
 
-def caption_chunks(text, max_words=4):
-    chunks = []
+def _wrap_chunk_to_safe_box(chunk, font, max_width_px):
+    """Wrap words so no line ever exceeds max_width_px (staying strictly inside safe margins)."""
+    words = [w for w in str(chunk or "").split() if w]
+    if not words:
+        return []
+
+    def measure(w_list):
+        line = " ".join(w_list)
+        bbox = font.getbbox(line)
+        return bbox[2] - bbox[0]
+
+    lines = []
     current = []
 
-    for word in text.split():
-        current.append(word)
-
-        if (
-            len(current) >= max_words
-            or re.search(r"[.,!?;:]$", word)
-        ):
-            chunks.append(" ".join(current))
-            current = []
+    for word in words:
+        test = current + [word]
+        if not current or measure(test) <= max_width_px:
+            current = test
+        else:
+            lines.append(" ".join(current))
+            current = [word]
 
     if current:
-        chunks.append(" ".join(current))
+        lines.append(" ".join(current))
 
-    return chunks or [text]
+    return lines
 
 
-def write_ass(text, duration, output):
+def caption_chunks(text, max_words=3, font=None, max_width_px=820):
+    words = [w for w in str(text or "").split() if w]
+    if not words:
+        return [text]
+
+    font = font or load_font(64, bold=True)
+    raw_chunks = []
+    current = []
+
+    for word in words:
+        current.append(word)
+        wrapped = _wrap_chunk_to_safe_box(" ".join(current), font, max_width_px)
+        if (
+            len(wrapped) > 2
+            or len(current) >= max_words
+            or re.search(r"[.,!?;:]$", word)
+        ):
+            if len(wrapped) > 2 and len(current) > 1:
+                current.pop()
+                raw_chunks.append(" ".join(current))
+                current = [word]
+            else:
+                raw_chunks.append(" ".join(current))
+                current = []
+
+    if current:
+        raw_chunks.append(" ".join(current))
+
+    final_chunks = []
+    for chunk in raw_chunks:
+        lines = _wrap_chunk_to_safe_box(chunk, font, max_width_px)
+        if not lines:
+            continue
+        if len(lines) > 2:
+            for i in range(0, len(lines), 2):
+                final_chunks.append("\\N".join(lines[i : i + 2]))
+        else:
+            final_chunks.append("\\N".join(lines))
+
+    return final_chunks or [text]
+
+
+def _align_chunks_to_voiceover(chunks, duration, cues=None):
+    """Map caption chunks onto actual TTS cue timestamps so captions match voiceover."""
+    total_dur = max(0.2, float(duration))
+    n = len(chunks)
+    if n == 0:
+        return []
+
+    timed_words = []
+    if cues:
+        for cue_start, cue_end, cue_text in cues:
+            c_words = [w for w in cue_text.split() if w]
+            if not c_words:
+                continue
+            span = max(0.04, cue_end - cue_start)
+            step = span / len(c_words)
+            for idx, w in enumerate(c_words):
+                w_start = max(0.0, min(total_dur - 0.03, cue_start + idx * step))
+                w_end = max(w_start + 0.03, min(total_dur, cue_start + (idx + 1) * step))
+                timed_words.append((w_start, w_end, w))
+
+    if timed_words:
+        intervals = []
+        word_cursor = 0
+        total_t_words = len(timed_words)
+
+        for i, chunk in enumerate(chunks):
+            plain_chunk = chunk.replace("\\N", " ")
+            chunk_word_count = max(1, len(plain_chunk.split()))
+
+            if i == 0:
+                start_t = min(timed_words[0][0], total_dur * 0.05)
+            else:
+                prev_end = intervals[-1][1]
+                if word_cursor < total_t_words:
+                    start_t = max(prev_end, timed_words[word_cursor][0])
+                else:
+                    start_t = prev_end
+
+            end_cursor = min(total_t_words, word_cursor + chunk_word_count)
+            if i == n - 1:
+                end_t = total_dur
+            elif end_cursor > word_cursor:
+                end_t = max(start_t + 0.12, timed_words[end_cursor - 1][1])
+            else:
+                end_t = min(total_dur, start_t + total_dur / n)
+
+            word_cursor = end_cursor
+            intervals.append((start_t, min(total_dur, end_t)))
+
+        cleaned = []
+        prev_e = 0.0
+        for idx, (s, e) in enumerate(intervals):
+            s = max(prev_e, min(s, total_dur - 0.05))
+            if idx == n - 1:
+                e = total_dur
+            else:
+                e = max(s + 0.10, min(e, total_dur))
+            cleaned.append((s, e))
+            prev_e = e
+        return cleaned
+
+    weights = []
+    for chunk in chunks:
+        plain = re.sub(r"[^A-Za-z0-9]+", "", chunk.replace("\\N", " "))
+        weights.append(max(1.0, float(len(plain))))
+    weight_sum = sum(weights)
+
+    intervals = []
+    cursor = 0.0
+    for idx, w in enumerate(weights):
+        s = cursor
+        if idx == n - 1:
+            e = total_dur
+        else:
+            e = min(total_dur, s + total_dur * (w / weight_sum))
+        intervals.append((s, max(s + 0.08, e)))
+        cursor = e
+    return intervals
+
+
+def write_ass(text, duration, output, cues=None):
+    safe_margin_lr = 90
+    max_text_width_px = WIDTH - (safe_margin_lr * 2) - 40
+    font_size = 64
+    caption_font = load_font(font_size, bold=True)
+
     chunks = caption_chunks(
         text,
-        max_words=4,
+        max_words=3,
+        font=caption_font,
+        max_width_px=max_text_width_px,
     )
 
-    total_words = max(1, len(text.split()))
+    intervals = _align_chunks_to_voiceover(
+        chunks,
+        duration,
+        cues=cues,
+    )
+
     events = []
-    position = 0
 
-    for chunk in chunks:
-        count = len(chunk.split())
-
-        start = (
-            duration * position / total_words
-        )
-
-        end = (
-            duration * (position + count) / total_words
-        )
-
-        position += count
+    for chunk, (start, end) in zip(chunks, intervals):
+        if end - start < 0.04:
+            continue
 
         safe = (
             chunk.replace("\\", "\\\\")
+            .replace("\\\\N", "\\N")
             .replace("{", "\\{")
             .replace("}", "\\}")
         )
 
+        fade_ms = min(35, max(10, int((end - start) * 1000 * 0.2)))
+
         events.append(
             f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,"
-            f"0,0,0,,{{\\fad(50,50)\\fscx95\\fscy95"
-            f"\\t(0,120,\\fscx100\\fscy100)}}{safe}"
+            f"0,0,0,,{{\\fad({fade_ms},{fade_ms})\\fscx95\\fscy95"
+            f"\\t(0,80,\\fscx100\\fscy100)}}{safe}"
         )
 
     events.append(
@@ -2601,18 +2869,18 @@ def write_ass(text, duration, output):
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
-        "PlayResX: 1080\n"
-        "PlayResY: 1920\n"
+        f"PlayResX: {WIDTH}\n"
+        f"PlayResY: {HEIGHT}\n"
         "WrapStyle: 2\n"
         "\n[V4+ Styles]\n"
         "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
         "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,"
         "ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
         "MarginL,MarginR,MarginV,Encoding\n"
-        "Style: Caption,DejaVu Sans,66,&H00FFFFFF,&H0000FFFF,&H00101010,"
-        "&H99000000,1,0,0,0,100,100,0,0,1,5,2,2,90,90,340,1\n"
+        f"Style: Caption,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H000B0D12,"
+        f"&HAA000000,1,0,0,0,100,100,0,0,1,5,2,2,{safe_margin_lr},{safe_margin_lr},390,1\n"
         "Style: Brand,DejaVu Serif,32,&H005AA1C8,&H0000FFFF,&H00101010,"
-        "&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,60,60,150,1\n"
+        "&H00000000,1,0,0,0,100,100,8,0,1,3,0,8,80,80,150,1\n"
         "\n[Events]\n"
         "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,"
         "Effect,Text\n"
@@ -3088,61 +3356,64 @@ def choose_article(
         if "hodinkee.com" in url:
             value += 25
 
-        if _matches_focus_terms(blob, query):
-            value += 140
+        # Hard penalty for overused / blocked niche subjects unless explicitly asked
+        if is_blocked_niche_text(blob):
+            if query and query in blob:
+                value += 20
+            else:
+                value -= 2500
+
+        # Boost mainstream / high-appeal watch topics so quality & variety stay high
+        if _matches_high_appeal(blob):
+            value += 65
 
         if query and query in blob:
-            value += 100
+            value += 140
 
         for term in re.findall(r"[a-z0-9]{2,}", query):
             if term in blob:
-                value += 15
+                value += 18
 
         if candidate.get("url") in picked_urls:
             value -= 10000
 
         if candidate.get("url") in used:
-            value -= 80
+            value -= 180
 
-        for prev_subj in recent_subjects[-15:]:
+        for prev_subj in recent_subjects[-25:]:
             tokens = [
                 w for w in re.findall(r"[a-z0-9]{3,}", prev_subj)
-                if w not in {"watch", "watches", "the", "and", "with"}
+                if w not in {"watch", "watches", "the", "and", "with", "for", "from"}
             ]
             if prev_subj and prev_subj in blob:
-                value -= 90
+                value -= 220
             elif tokens and sum(1 for t in tokens if t in title) >= min(2, len(tokens)):
-                value -= 60
+                value -= 150
 
         return value
 
+    non_picked = [c for c in candidates if c.get("url") not in picked_urls]
+    if not non_picked:
+        raise RuntimeError("No articles found.")
+
+    # Filter out blocked niche stories first unless user explicitly requested one
+    clean_pool = [
+        c for c in non_picked
+        if not is_blocked_niche_text(
+            f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}"
+        )
+        or (query and query in f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower())
+    ] or non_picked
+
+    fresh_pool = [c for c in clean_pool if c.get("url") not in used]
     ranked = sorted(
-        candidates,
+        fresh_pool or clean_pool,
         key=score,
         reverse=True,
     )
 
-    non_picked = [c for c in ranked if c.get("url") not in picked_urls]
-    if not non_picked:
-        raise RuntimeError("No articles found.")
-
-    focus_matches = [
-        c for c in non_picked
-        if _matches_focus_terms(
-            f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}",
-            query,
-        )
-    ]
-
-    if focus_matches:
-        fresh_focus = [c for c in focus_matches if c.get("url") not in used]
-        pool = fresh_focus or focus_matches
-        return pool[0]
-
-    fresh = [c for c in non_picked if c.get("url") not in used]
-    available = fresh or non_picked
-
-    return random.choice(available[:min(8, len(available))])
+    top_slice = ranked[:min(6, len(ranked))]
+    return random.choice(top_slice)
 
 
 def build_single_reel(
@@ -3271,7 +3542,8 @@ def build_single_reel(
         ass = scene_dir / f"scene_{index}.ass"
         mp4 = scene_dir / f"scene_{index}.mp4"
 
-        tts_mp3(voice, mp3)
+        cue_timings = []
+        tts_mp3(voice, mp3, timings_out=cue_timings)
 
         duration = audio_duration(mp3)
 
@@ -3289,6 +3561,7 @@ def build_single_reel(
             voice,
             duration,
             ass,
+            cues=cue_timings,
         )
 
         render_scene_clip(
