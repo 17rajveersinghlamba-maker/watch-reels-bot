@@ -2336,10 +2336,31 @@ def _matches_target_identity(item, research):
     model = clean_text(research.get("model", "")).lower()
     reference = clean_text(research.get("reference", "")).lower()
 
+    known_brands = (
+        "rolex", "cartier", "omega", "tudor",
+        "seiko", "grand seiko", "longines", "citizen", "casio", "fossil",
+        "tag heuer", "heuer", "patek philippe",
+        "audemars piguet", "vacheron constantin",
+        "iwc", "breitling", "anoma",
+        "alpina", "frederique constant", "atelier wen",
+        "hanhart", "nomos", "oris", "sinn", "tissot",
+        "blancpain", "breguet", "zenith", "panerai",
+        "richard mille", "jaeger-lecoultre", "piaget",
+    )
+    if brand:
+        for other_brand in known_brands:
+            if other_brand in blob and other_brand not in brand and brand not in other_brand:
+                return False
+
     if reference and reference in blob:
         return True
-    if model and len(model) >= 3 and model in blob:
-        return True
+    if model and len(model) >= 3:
+        model_tokens = [w for w in re.findall(r"[a-z0-9]{3,}", model) if w not in {"the", "with", "edition", "watch"}]
+        if model in blob or (model_tokens and sum(1 for t in model_tokens if t in blob) >= min(2, len(model_tokens))):
+            return True
+        if brand and brand in blob and not model_tokens:
+            return True
+        return False
     if brand and brand in blob:
         return True
     return not (brand or model or reference)
@@ -2939,7 +2960,7 @@ def download_scene_image(
         )
         return url
 
-    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 55):
+    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 75):
         url, raw, origin = best_identity_unverified
         compose_photo(
             load_image_bytes(raw),
@@ -2956,16 +2977,35 @@ def download_scene_image(
         )
         return url
 
-    # 1. Try any unused article image first so scenes don't repeat unnecessarily
+    def _is_irrelevant_fallback_img(u, m):
+        blob_f = f"{str(u or '').lower()} {clean_text(m or '').lower()}"
+        if is_watch_tool_text(blob_f) or any(term in blob_f for term in BAD_IMAGE_TERMS):
+            return True
+        if re.search(r"\bslide[_-]?\d+\b", blob_f):
+            return True
+        b_low = clean_text(research.get("brand", "")).lower()
+        m_low = clean_text(research.get("model", "")).lower()
+        r_low = clean_text(research.get("reference", "")).lower()
+        if (b_low or m_low or r_low) and not _matches_target_identity({"url": u, "meta": m}, research):
+            return True
+        return False
+
+    # 1. Try any unused article image matching the target watch identity
     for art_img in (article.get("images") or []):
         art_url = art_img.get("url", "")
+        art_meta = art_img.get("meta", "")
         if not art_url or not is_photo_url(art_url) or art_url in used_urls:
+            continue
+        if _is_irrelevant_fallback_img(art_url, art_meta):
+            continue
+        cached_art = verified_cache.get(art_url)
+        if cached_art and cached_art.get("score", 0) < 45:
             continue
         try:
             r = SESSION.get(art_url, timeout=15)
             if r.ok and len(r.content) >= 12000:
                 im = load_image_bytes(r.content)
-                if is_usable_photo(im) and not is_watch_tool_text(f"{art_img.get('meta', '')} {art_url}"):
+                if is_usable_photo(im):
                     compose_photo(im, output, variant=seed % 5)
                     used_urls.add(art_url)
                     log.warning("Recovered unused article image for scene %d: %s", seed, art_url[:140])
@@ -2973,15 +3013,16 @@ def download_scene_image(
         except Exception:
             continue
 
-    # 2. Try any other unused candidate URL from this scene's search results
+    # 2. Try any other unused candidate URL matching the target watch identity
     for item in candidates:
         cand_url = item.get("url", "")
+        cand_meta = item.get("meta", "")
         if not cand_url or not is_photo_url(cand_url) or cand_url in used_urls:
             continue
-        if is_watch_tool_text(f"{item.get('meta', '')} {cand_url}"):
+        if _is_irrelevant_fallback_img(cand_url, cand_meta):
             continue
         cached_info = verified_cache.get(cand_url)
-        if cached_info and cached_info.get("score", 0) < 40:
+        if cached_info and cached_info.get("score", 0) < 45:
             continue
         try:
             r = SESSION.get(cand_url, timeout=15)
@@ -3581,16 +3622,6 @@ def render_scene_clip(
         "format=yuv420p,setsar=1"
     )
 
-    fade_out_start = max(
-        0.0,
-        duration - 0.9,
-    )
-
-    gain = max(
-        0.02,
-        min(0.65, MUSIC_GAIN),
-    )
-
     inputs = [
         "-loop",
         "1",
@@ -3600,42 +3631,11 @@ def render_scene_clip(
         str(mp3_path),
     ]
 
-    if music_track:
-        inputs.extend([
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(music_track),
-        ])
-
-        audio_filter = (
-            "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            "channel_layouts=stereo,volume=1.08[voice];"
-            f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            f"channel_layouts=stereo,atrim=0:{duration:.3f},"
-            f"asetpts=PTS-STARTPTS,volume={gain:.3f},"
-            "afade=t=in:st=0:d=0.7,"
-            f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:normalize=0[aout]"
-        )
-
-    else:
-        chord = (
-            "0.018*sin(2*PI*110*t)+"
-            "0.012*sin(2*PI*164.81*t)+"
-            "0.008*sin(2*PI*246.94*t)"
-        )
-        quiet_gain = min(0.035, gain * 0.15)
-
-        audio_filter = (
-            "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            "channel_layouts=stereo,volume=1.15[voice];"
-            f"aevalsrc='{chord}':s=44100:c=stereo:d={duration:.3f},"
-            f"lowpass=f=320,volume={quiet_gain:.4f},"
-            "afade=t=in:st=0:d=0.7,"
-            f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
-            f"[voice][music]amix=inputs=2:duration=first:normalize=0[aout]"
-        )
+    # Keep per-scene clip audio pure voiceover so background music plays continuously across cuts
+    audio_filter = (
+        "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
+        "channel_layouts=stereo,volume=1.08[aout]"
+    )
 
     run([
         "ffmpeg",
@@ -3670,32 +3670,79 @@ def render_scene_clip(
     ], timeout=300)
 
 
-def concat_clips_with_xfade(
-    clips,
-    durations,
-    output,
-):
-    if not clips:
-        raise RuntimeError(
-            "No scene clips to concatenate."
+def _apply_continuous_music(video_in, total_dur, output, music_track=None):
+    gain = max(0.02, min(0.65, MUSIC_GAIN))
+    fade_out_st = max(0.0, total_dur - 1.2)
+    if music_track:
+        filter_complex = (
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume=1.05[voice];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,volume={gain:.3f},"
+            f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.3f}:d=1.2[music];"
+            f"[voice][music]amix=inputs=2:duration=first:normalize=0,{LOUDNORM}[aout]"
         )
-
-    if len(clips) == 1:
         run([
             "ffmpeg",
             "-y",
             "-i",
-            str(clips[0]),
-            "-af",
-            LOUDNORM,
+            str(video_in),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(music_track),
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-t",
+            f"{total_dur:.3f}",
             "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "19",
-            "-pix_fmt",
-            "yuv420p",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            str(output),
+        ], timeout=240)
+    else:
+        chord = (
+            "0.015*sin(2*PI*110*t)+"
+            "0.010*sin(2*PI*164.81*t)+"
+            "0.007*sin(2*PI*246.94*t)"
+        )
+        quiet_gain = min(0.03, gain * 0.14)
+        filter_complex = (
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume=1.08[voice];"
+            f"aevalsrc='{chord}':s=44100:c=stereo:d={total_dur:.3f},"
+            f"lowpass=f=320,volume={quiet_gain:.4f},"
+            f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.3f}:d=1.2[music];"
+            f"[voice][music]amix=inputs=2:duration=first:normalize=0,{LOUDNORM}[aout]"
+        )
+        run([
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_in),
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-t",
+            f"{total_dur:.3f}",
+            "-c:v",
+            "copy",
             "-c:a",
             "aac",
             "-b:a",
@@ -3709,6 +3756,25 @@ def concat_clips_with_xfade(
             str(output),
         ], timeout=240)
 
+
+def concat_clips_with_xfade(
+    clips,
+    durations,
+    output,
+    music_track=None,
+):
+    if not clips:
+        raise RuntimeError(
+            "No scene clips to concatenate."
+        )
+
+    if len(clips) == 1:
+        _apply_continuous_music(
+            clips[0],
+            max(2.0, float(durations[0] if durations else 6.0)),
+            output,
+            music_track=music_track,
+        )
         return
 
     transitions = [
@@ -3769,9 +3835,10 @@ def concat_clips_with_xfade(
         elapsed = offset + durations[index]
 
     parts.append(
-        f"{previous_audio}{LOUDNORM}[aout]"
+        f"{previous_audio}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[vout_a]"
     )
 
+    raw_concat = output.with_name(f"raw_concat_{output.name}")
     run([
         "ffmpeg",
         "-y",
@@ -3781,7 +3848,7 @@ def concat_clips_with_xfade(
         "-map",
         previous_video,
         "-map",
-        "[aout]",
+        "[vout_a]",
         "-c:v",
         "libx264",
         "-preset",
@@ -3800,8 +3867,12 @@ def concat_clips_with_xfade(
         "2",
         "-movflags",
         "+faststart",
-        str(output),
+        str(raw_concat),
     ], timeout=360)
+
+    total_reel_dur = max(2.0, float(elapsed))
+    _apply_continuous_music(raw_concat, total_reel_dur, output, music_track=music_track)
+    raw_concat.unlink(missing_ok=True)
 
 
 # ============================================================
@@ -4223,6 +4294,7 @@ def build_single_reel(
         scene_mp4s,
         scene_durations,
         final_mp4,
+        music_track=music_track,
     )
 
     caption = str(
