@@ -137,40 +137,7 @@ jobs:
             cp reels/used_articles.json /tmp/used_articles_new.json
             git checkout -- reels/used_articles.json 2>/dev/null || true
             git pull --rebase --autostash origin main || true
-            python - <<'PY'
-import json
-from pathlib import Path
-
-dest = Path("reels/used_articles.json")
-src = Path("/tmp/used_articles_new.json")
-
-def load_state(p):
-    if not p.exists():
-        return {"urls": [], "subjects": [], "sources": []}
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(d, list):
-            return {"urls": [str(x) for x in d if x], "subjects": [], "sources": []}
-        if isinstance(d, dict):
-            return {
-                "urls": [str(x) for x in d.get("urls", []) if x],
-                "subjects": [str(x) for x in d.get("subjects", []) if x],
-                "sources": [str(x) for x in d.get("sources", []) if x],
-            }
-    except Exception:
-        pass
-    return {"urls": [], "subjects": [], "sources": []}
-
-a = load_state(dest)
-b = load_state(src)
-merged = {
-    "urls": list(dict.fromkeys(a["urls"] + b["urls"]))[-400:],
-    "subjects": list(dict.fromkeys(a["subjects"] + b["subjects"]))[-100:],
-    "sources": (a["sources"] + [s for s in b["sources"] if s not in a["sources"][-1:]])[-40:],
-}
-dest.parent.mkdir(parents=True, exist_ok=True)
-dest.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-PY
+            python -c 'import json; from pathlib import Path; load = lambda p: (lambda d: {"urls": [str(x) for x in d if x], "subjects": [], "sources": []} if isinstance(d, list) else {"urls": [str(x) for x in d.get("urls", []) if x], "subjects": [str(x) for x in d.get("subjects", []) if x], "sources": [str(x) for x in d.get("sources", []) if x]} if isinstance(d, dict) else {"urls": [], "subjects": [], "sources": []})(json.loads(p.read_text(encoding="utf-8"))) if p.exists() else {"urls": [], "subjects": [], "sources": []}; dest = Path("reels/used_articles.json"); a = load(dest); b = load(Path("/tmp/used_articles_new.json")); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_text(json.dumps({"urls": list(dict.fromkeys(a["urls"] + b["urls"]))[-400:], "subjects": list(dict.fromkeys(a["subjects"] + b["subjects"]))[-100:], "sources": (a["sources"] + [s for s in b["sources"] if s not in a["sources"][-1:]])[-40:]}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")'
             git add -f reels/used_articles.json
             if ! git diff --cached --quiet; then
               git commit -m "update used articles"
