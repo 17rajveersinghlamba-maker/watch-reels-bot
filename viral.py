@@ -125,6 +125,26 @@ shadow = shadow.filter(ImageFilter.GaussianBlur(40))
 canvas.paste(Image.new("RGB", (W, H), (0, 0, 0)), (0, 0), shadow)
 canvas.paste(subj, (x, y), m)
 return canvas
+​def _fallback_sanitize(text):
+cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+replacements = {
+"timepiece": "watch",
+"timepieces": "watches",
+"horological": "watch",
+"masterpiece": "standout",
+"delve": "look",
+"testament": "proof",
+"elevate": "push",
+"stunning": "sharp",
+"boasts": "has",
+"unveils": "drops",
+"craftsmanship": "build",
+"iconic": "well-known",
+"legendary": "famous",
+}
+for bad, good in replacements.items():
+cleaned = re.sub(r"\b" + re.escape(bad) + r"\b", good, cleaned, flags=re.I)
+return re.sub(r"\s+", " ", cleaned).strip()
 ​------------------------------------------------------------------
 ​scripts: viral / convo / meme (with flavors)
 ​------------------------------------------------------------------
@@ -215,7 +235,7 @@ a split-opinion question such as "Would you wear it, or pass?"
 import json
 clean_text = ns["clean_text"]
 limit_scene = ns["limit_scene"]
-sanitize = ns["sanitize_human_words"]
+sanitize = ns.get("sanitize_human_words") or ns.get("sanitize_watchmaker_words") or _fallback_sanitize
 is_bad = ns["is_boilerplate_or_ad_text"]
 build_q = ns["build_scene_query"]
 ​focus = f"Extra focus requested: {topic_query}\n" if topic_query else ""
