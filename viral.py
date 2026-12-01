@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 W, H = 1080, 1920
 
 S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
-     "style": "viral", "ep": 0, "pool": [], "bk": 0, "flavor": ""}
+     "style": "viral", "ep": 0, "pool": [], "bk": 0, "flavor": "", "article": None}
 
 BRAND_TAGS = {
     "Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
@@ -686,7 +686,8 @@ def install(ns):
             return orig_gen(article, research, topic_query,
                             voice_style or ns.get("VOICE_STYLE", "standard"))
         S.update(seen={}, ass_n=0, tts_n=0, hook="", speakers=[],
-                 style=style, ep=0, pool=[], bk=0, flavor="")
+                 style=style, ep=0, pool=[], bk=0, flavor="",
+                 article=article)
         try:
             S["ep"] = len(ns["load_used"]())
         except Exception:
@@ -769,8 +770,30 @@ def install(ns):
         if S["pool"]:
             S["bk"] += 1
             _do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
-        else:
-            orig_backdrop(path, seed)
+            return
+        art = S.get("article") or {}
+        tried = 0
+        for im in (art.get("images") or []):
+            url = im.get("url", "") if isinstance(im, dict) else ""
+            if not url or tried >= 6:
+                continue
+            tried += 1
+            try:
+                if ns["is_watch_tool_text"](f"{im.get('meta', '')} {url}"):
+                    continue
+                r = ns["SESSION"].get(url, timeout=15)
+                if not r.ok or len(r.content) < 12000:
+                    continue
+                pic = ns["load_image_bytes"](r.content)
+                if not ns["is_usable_photo"](pic):
+                    continue
+                ns["compose_photo"](pic, path, 0)
+                ns["log"].warning("Backdrop rescued with article photo: %s",
+                                  url[:120])
+                return
+            except Exception:
+                continue
+        orig_backdrop(path, seed)
 
     def choose_article(candidates, picked_urls, topic_query=""):
         if not topic_query and len(candidates) > 6:
@@ -854,9 +877,15 @@ def install(ns):
 
     def ddg_image_search(query, limit=8):
         key = (query, limit)
-        if key not in ddg_cache:
-            ddg_cache[key] = orig_ddg(query, limit=limit)
-        return list(ddg_cache[key])
+        if key in ddg_cache:
+            return list(ddg_cache[key])
+        res = orig_ddg(query, limit=limit)
+        if not res:
+            time.sleep(1.0)
+            res = orig_ddg(query, limit=limit)
+        if res:
+            ddg_cache[key] = res
+        return list(res or [])
 
     orig_music = ns.get("pick_local_music_track")
 
