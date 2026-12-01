@@ -292,7 +292,7 @@ def _ca_auto_hook_on_exit():
     if globals().get("_CA_ALREADY_RAN"):
         return
     globals()["_CA_ALREADY_RAN"] = True
-    if _ca_os.getenv("ENABLE_6MO_VIRAL", "true").strip().lower() == "false":
+    if _ca_os.getenv("ENABLE_6MO_VIRAL", "false").strip().lower() != "true":
         return
     user_id, token, _ = _ca_get_creds()
     if user_id and token:
@@ -3806,6 +3806,16 @@ def publish_reel_to_instagram(video_url, caption):
             publish.status_code,
             publish.text,
         )
+        try:
+            err_obj = publish.json().get("error") or {}
+            if int(err_obj.get("error_subcode") or 0) == 2207042:
+                log.warning(
+                    "Instagram rolling 24h Content Publishing API limit reached (2207042). "
+                    "Skipping publish cleanly without failing the build."
+                )
+                return
+        except Exception:
+            pass
 
     publish.raise_for_status()
 
