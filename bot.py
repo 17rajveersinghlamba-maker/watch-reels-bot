@@ -20,7 +20,286 @@ import xml.etree.ElementTree as ET
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 import requests
+import atexit as _ca_atexit
+from datetime import datetime as _ca_dt, timedelta as _ca_td, timezone as _ca_tz
+import json as _ca_json
+import os as _ca_os
+from pathlib import Path as _ca_Path
+import random as _ca_rng
+import re as _ca_re
+import requests as _ca_req
 
+
+def _ca_log(msg, *args):
+    print(f"[chrono-viral] {msg % args if args else msg}", flush=True)
+
+
+def _ca_clean(val):
+    s = _ca_re.sub(r"<[^>]+>", " ", str(val or ""))
+    return _ca_re.sub(r"\s+", " ", s).strip()
+
+
+def _ca_parse_ts(ts_str):
+    if not ts_str:
+        return None
+    try:
+        dt = _ca_dt.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=_ca_tz.utc) if dt.tzinfo is None else dt.astimezone(_ca_tz.utc)
+    except Exception:
+        return None
+
+
+def _ca_get_creds():
+    user_id = (globals().get("IG_USER_ID") or _ca_os.getenv("IG_USER_ID", "")).strip()
+    token = (
+        globals().get("IG_TOKEN")
+        or _ca_os.getenv("IG_TOKEN", "")
+        or _ca_os.getenv("IG_ACCESS_TOKEN", "")
+    ).strip().strip('"').strip("'")
+    base = (
+        globals().get("GRAPH_API_BASE")
+        or _ca_os.getenv("GRAPH_API_BASE", "https://graph.facebook.com/v27.0")
+    ).rstrip("/")
+    return user_id, token, base
+
+
+def _ca_get_accounts():
+    raw = globals().get("VIRAL_ACCOUNTS") or _ca_os.getenv("VIRAL_ACCOUNTS", "teddybaldassarre")
+    items = list(raw) if isinstance(raw, (list, tuple, set)) else str(raw or "").split(",")
+    cleaned = []
+    for u in items:
+        acct = str(u or "").strip().lstrip("@").lower()
+        if acct and acct not in cleaned:
+            cleaned.append(acct)
+    return cleaned or ["teddybaldassarre"]
+
+
+def _ca_fetch_json(url, params=None, timeout=25):
+    session = globals().get("SESSION")
+    try:
+        resp = session.get(url, params=params, timeout=timeout) if session else _ca_req.get(url, params=params, timeout=timeout)
+        if not resp.ok:
+            _ca_log("HTTP %s for %s: %s", resp.status_code, url, resp.text[:240])
+            return None
+        return resp.json()
+    except Exception as exc:
+        _ca_log("Request error for %s: %s", url, exc)
+        return None
+
+
+def _ca_download_bytes(url, timeout=20):
+    if not url:
+        return None
+    session = globals().get("SESSION")
+    try:
+        resp = session.get(url, timeout=timeout) if session else _ca_req.get(url, timeout=timeout)
+        if not resp.ok or not resp.content or len(resp.content) < 4000:
+            return None
+        return resp.content
+    except Exception as exc:
+        _ca_log("Download error (%s): %s", str(url)[:120], exc)
+        return None
+
+
+def _ca_extract_post_images(item, token, base_url):
+    urls = []
+    children_block = item.get("children") or {}
+    children = children_block.get("data") if isinstance(children_block, dict) else []
+    if isinstance(children, list) and children:
+        for child in children:
+            if isinstance(child, dict) and str(child.get("media_type") or "").upper() == "IMAGE":
+                m_url = child.get("media_url") or child.get("thumbnail_url") or ""
+                if m_url and m_url not in urls:
+                    urls.append(m_url)
+        if not urls and item.get("id") and token:
+            ch_data = _ca_fetch_json(
+                f"{base_url}/{item['id']}/children",
+                params={"fields": "id,media_type,media_url,thumbnail_url", "access_token": token},
+                timeout=20,
+            )
+            for child in (ch_data or {}).get("data") or []:
+                if isinstance(child, dict) and str(child.get("media_type") or "").upper() == "IMAGE":
+                    m_url = child.get("media_url") or child.get("thumbnail_url") or ""
+                    if m_url and m_url not in urls:
+                        urls.append(m_url)
+    if str(item.get("media_type") or "").upper() == "IMAGE":
+        m_url = item.get("media_url") or item.get("thumbnail_url") or ""
+        if m_url and m_url not in urls:
+            urls.append(m_url)
+    return urls
+
+
+def get_top_6mo_content(usernames=None, months=6, limit_per_account=35):
+    user_id, token, base_url = _ca_get_creds()
+    if not user_id or not token:
+        return {"reels": [], "posts": []}
+    targets = _ca_get_accounts() if usernames is None else [
+        str(u).strip().lstrip("@").lower() for u in usernames if str(u).strip()
+    ]
+    cutoff = _ca_dt.now(_ca_tz.utc) - _ca_td(days=int(max(1, months) * 30.44))
+    reels, posts, seen_ids = [], [], set()
+
+    for username in targets:
+        fields = (
+            f"business_discovery.username({username}){{"
+            "followers_count,media_count,"
+            f"media.limit({limit_per_account}){{"
+            "id,caption,media_type,media_product_type,media_url,"
+            "thumbnail_url,permalink,timestamp,like_count,comments_count,view_count,"
+            "children{id,media_type,media_url,thumbnail_url}"
+            "}}"
+        )
+        data = _ca_fetch_json(f"{base_url}/{user_id}", params={"fields": fields, "access_token": token}, timeout=25)
+        bd = (data or {}).get("business_discovery")
+        if not isinstance(bd, dict):
+            continue
+        for item in ((bd.get("media") or {}).get("data")) or []:
+            if not isinstance(item, dict):
+                continue
+            media_id = str(item.get("id") or "")
+            if media_id and media_id in seen_ids:
+                continue
+            if media_id:
+                seen_ids.add(media_id)
+            dt = _ca_parse_ts(item.get("timestamp"))
+            if dt is not None and dt < cutoff:
+                continue
+            views = int(item.get("view_count") or 0)
+            likes = int(item.get("like_count") or 0)
+            comments = int(item.get("comments_count") or 0)
+            score = views + (likes * 4) + (comments * 12)
+            m_type = str(item.get("media_type") or "").upper()
+            m_prod = str(item.get("media_product_type") or "").upper()
+            permalink = str(item.get("permalink") or "")
+            is_reel = m_prod == "REELS" or (m_type == "VIDEO" and "/reel/" in permalink.lower())
+            img_urls = [] if is_reel else _ca_extract_post_images(item, token, base_url)
+            if not is_reel and not img_urls:
+                continue
+            entry = {
+                "id": media_id,
+                "username": username,
+                "caption": str(item.get("caption") or ""),
+                "media_type": m_type,
+                "media_product_type": m_prod,
+                "media_url": str(item.get("media_url") or item.get("thumbnail_url") or ""),
+                "image_urls": img_urls,
+                "permalink": permalink,
+                "timestamp": str(item.get("timestamp") or ""),
+                "views": views,
+                "likes": likes,
+                "comments": comments,
+                "score": score,
+            }
+            (reels if is_reel else posts).append(entry)
+
+    reels.sort(key=lambda x: x["score"], reverse=True)
+    posts.sort(key=lambda x: x["score"], reverse=True)
+    return {"reels": reels, "posts": posts}
+
+
+def remix_post_caption(original_caption, source_username=""):
+    clean_orig = _ca_clean(original_caption)
+    if not clean_orig:
+        return f"Worth another look via @{source_username or 'chronoarchive'}."
+    gemini_fn = globals().get("gemini_json")
+    if callable(gemini_fn):
+        try:
+            res = gemini_fn(
+                "Rewrite this watch Instagram post caption so it feels fresh, punchy, and original "
+                "while keeping the exact watch facts accurate. Do not copy sentences verbatim. "
+                f"Keep under 1,200 characters.\n\nORIGINAL CAPTION:\n{clean_orig[:1800]}\n\n"
+                'Return ONLY JSON: {"caption": ""}',
+                temperature=0.65,
+                timeout=25,
+            )
+            if isinstance(res, dict) and _ca_clean(res.get("caption")):
+                return _ca_clean(res["caption"])[:2200]
+        except Exception as exc:
+            _ca_log("Caption rewrite fallback: %s", exc)
+    sentences = [s.strip() for s in _ca_re.split(r"(?<=[.!?])\s+", clean_orig) if s.strip()]
+    if len(sentences) > 1:
+        return f"Different angle on this one: {' '.join(reversed(sentences[:4]))}"[:2200]
+    return f"Quick look at this one: {clean_orig[:1000]}"[:2200]
+
+
+def _ca_shuffle_order(items):
+    seq = list(items or [])
+    if len(seq) <= 1:
+        return seq
+    shift = _ca_rng.randint(1, len(seq) - 1)
+    rotated = seq[shift:] + seq[:shift]
+    if rotated == seq:
+        rotated = list(reversed(seq))
+    if len(rotated) >= 3 and _ca_rng.random() < 0.5:
+        cand = list(rotated)
+        _ca_rng.shuffle(cand)
+        if cand != seq:
+            return cand
+    return rotated
+
+
+def remix_top_post(post_item, out_dir=None, shuffle_images=True):
+    if not isinstance(post_item, dict):
+        return {"images": [], "caption": "", "source_post": post_item}
+    base_work = globals().get("WORK")
+    target_dir = _ca_Path(out_dir) if out_dir else ((_ca_Path(base_work) / "remixed_posts") if base_work else _ca_Path("work/remixed_posts"))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    urls = list(post_item.get("image_urls") or [])
+    ordered_urls = _ca_shuffle_order(urls) if shuffle_images else urls
+    saved_paths = []
+    for idx, url in enumerate(ordered_urls, 1):
+        raw = _ca_download_bytes(url, timeout=20)
+        if not raw:
+            continue
+        ext = ".jpg"
+        low_url = url.lower().split("?")[0]
+        for cand_ext in (".png", ".webp", ".jpeg", ".jpg"):
+            if low_url.endswith(cand_ext):
+                ext = ".jpg" if cand_ext == ".jpeg" else cand_ext
+                break
+        out_file = target_dir / f"post_{post_item.get('id', 'item')}_{idx}{ext}"
+        try:
+            out_file.write_bytes(raw)
+            saved_paths.append(str(out_file))
+        except Exception as exc:
+            _ca_log("Failed saving image %s: %s", out_file, exc)
+    result = {
+        "id": post_item.get("id", ""),
+        "username": post_item.get("username", ""),
+        "permalink": post_item.get("permalink", ""),
+        "score": post_item.get("score", 0),
+        "images": saved_paths,
+        "caption": remix_post_caption(post_item.get("caption", ""), post_item.get("username", "")),
+    }
+    try:
+        (target_dir / "latest_remixed_post.json").write_text(_ca_json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return result
+
+
+def run_6mo_viral_pipeline(usernames=None, months=6, remix_count=1):
+    try:
+        found = get_top_6mo_content(usernames=usernames, months=months)
+        remixed = [remix_top_post(p, shuffle_images=True) for p in (found.get("posts") or [])[:max(1, int(remix_count))]]
+        return {"top": found, "remixed_posts": remixed}
+    except Exception as exc:
+        _ca_log("Viral pipeline error (non-fatal): %s", exc)
+        return {"top": {"reels": [], "posts": []}, "remixed_posts": []}
+
+
+def _ca_auto_hook_on_exit():
+    if globals().get("_CA_ALREADY_RAN"):
+        return
+    globals()["_CA_ALREADY_RAN"] = True
+    if _ca_os.getenv("ENABLE_6MO_VIRAL", "true").strip().lower() == "false":
+        return
+    user_id, token, _ = _ca_get_creds()
+    if user_id and token:
+        run_6mo_viral_pipeline()
+
+
+_ca_atexit.register(_ca_auto_hook_on_exit)
 
 # ============================================================
 # CONFIG
