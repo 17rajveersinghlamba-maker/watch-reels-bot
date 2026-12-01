@@ -190,7 +190,7 @@ FLAVORS = {
 def _resolve_style():
     raw = os.getenv("VOICE_STYLE", "").strip().lower()
     if raw == "shuffle":
-        return random.choice(["viral", "convo", "meme", "parable"])
+        return random.choice(["viral", "meme"])
     if raw in ("", "viral"):
         return "viral"
     if raw in ("convo", "meme", "parable"):
@@ -455,29 +455,28 @@ def install(ns):
     def tts_mp3(text, output, timings_out=None, voice_style="standard"):
         st = (voice_style or "").lower()
         if st == "convo":
-            n = S["tts_n"]
-            S["tts_n"] += 1
-            spk = S["speakers"][n] if n < len(S["speakers"]) else "A"
-            voice = VOICE_A if spk == "A" else VOICE_B
-            old = ns["EDGE_VOICES"]
-            ns["EDGE_VOICES"] = [voice] + [v for v in old if v != voice]
+            voice = VOICE_A
+            old_v, old_p = ns["EDGE_VOICES"], ns["TTS_PITCH"]
+            ns["EDGE_VOICES"] = [voice] + [v for v in old_v if v != voice]
+            ns["TTS_PITCH"] = "0Hz"
             try:
                 return orig_tts(text, output, timings_out=timings_out,
                                 voice_style="human")
             finally:
-                ns["EDGE_VOICES"] = old
+                ns["EDGE_VOICES"], ns["TTS_PITCH"] = old_v, old_p
         if st != "meme":
             return orig_tts(text, output, timings_out=timings_out,
                             voice_style=voice_style)
         # meme: deeper voice, natural pace, no pitch shift (accurate cues)
-        old_v, old_r = ns["EDGE_VOICES"], ns["TTS_RATE"]
+        old_v, old_r, old_p = ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"]
         ns["EDGE_VOICES"] = [VOICE_MEME] + [v for v in old_v if v != VOICE_MEME]
         ns["TTS_RATE"] = "+0%"
+        ns["TTS_PITCH"] = "0Hz"
         try:
             return orig_tts(text, output, timings_out=timings_out,
                             voice_style="human")
         finally:
-            ns["EDGE_VOICES"], ns["TTS_RATE"] = old_v, old_r
+            ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"] = old_v, old_r, old_p
 
     def _do_compose(src, output, variant=0):
         fp = _fp(src)
