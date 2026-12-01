@@ -3137,6 +3137,18 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     if timings_out is not None:
         timings_out.clear()
 
+    # Secondary TTS fallback via gTTS (if installed and reachable) before falling back to silent audio
+    try:
+        from gtts import gTTS
+        tts_obj = gTTS(text=spoken or "Watch story.", lang="en", slow=False)
+        tts_obj.save(str(output))
+        if output.exists() and output.stat().st_size > 1000:
+            log.info("TTS succeeded via gTTS fallback.")
+            return
+    except Exception as exc:
+        log.warning("gTTS fallback unavailable/failed: %s", exc)
+
+    log.error("All TTS providers failed for text: %r — generating silent audio track (no hum).", spoken[:80])
     run([
         "ffmpeg",
         "-y",
@@ -3524,17 +3536,17 @@ def render_scene_clip(
 
     else:
         chord = (
-            "0.035*sin(2*PI*110*t)+"
-            "0.025*sin(2*PI*164.81*t)+"
-            "0.020*sin(2*PI*246.94*t)+"
-            "0.012*sin(2*PI*329.63*t)"
+            "0.018*sin(2*PI*110*t)+"
+            "0.012*sin(2*PI*164.81*t)+"
+            "0.008*sin(2*PI*246.94*t)"
         )
+        quiet_gain = min(0.035, gain * 0.15)
 
         audio_filter = (
             "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:"
-            "channel_layouts=stereo,volume=1.08[voice];"
+            "channel_layouts=stereo,volume=1.15[voice];"
             f"aevalsrc='{chord}':s=44100:c=stereo:d={duration:.3f},"
-            f"lowpass=f=480,volume={gain},"
+            f"lowpass=f=320,volume={quiet_gain:.4f},"
             "afade=t=in:st=0:d=0.7,"
             f"afade=t=out:st={fade_out_start:.3f}:d=0.9[music];"
             f"[voice][music]amix=inputs=2:duration=first:normalize=0[aout]"
