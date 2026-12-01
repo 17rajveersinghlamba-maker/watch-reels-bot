@@ -19,7 +19,7 @@ on:
       voice_style:
         description: "shuffle = random each reel. convo = two friends talking"
         type: choice
-        options: [shuffle, viral, convo, meme, standard, human]
+        options: [shuffle, viral, convo, meme, parable, standard, human]
         default: shuffle
       meme_flavor:
         description: "Only used when voice_style is meme (or shuffle picks meme)"
@@ -133,11 +133,52 @@ jobs:
         run: |
           git config user.name "chrono-bot"
           git config user.email "chrono-bot@users.noreply.github.com"
-          git add -f reels/used_articles.json || true
-          if ! git diff --cached --quiet; then
-            git commit -m "update used articles"
-            git pull --rebase --autostash origin main
-            git push origin main
+          if [ -f reels/used_articles.json ]; then
+            cp reels/used_articles.json /tmp/used_articles_new.json
+            git checkout -- reels/used_articles.json 2>/dev/null || true
+            git pull --rebase --autostash origin main || true
+            python - <<'PY'
+import json
+from pathlib import Path
+
+dest = Path("reels/used_articles.json")
+src = Path("/tmp/used_articles_new.json")
+
+def load_state(p):
+    if not p.exists():
+        return {"urls": [], "subjects": [], "sources": []}
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, list):
+            return {"urls": [str(x) for x in d if x], "subjects": [], "sources": []}
+        if isinstance(d, dict):
+            return {
+                "urls": [str(x) for x in d.get("urls", []) if x],
+                "subjects": [str(x) for x in d.get("subjects", []) if x],
+                "sources": [str(x) for x in d.get("sources", []) if x],
+            }
+    except Exception:
+        pass
+    return {"urls": [], "subjects": [], "sources": []}
+
+a = load_state(dest)
+b = load_state(src)
+merged = {
+    "urls": list(dict.fromkeys(a["urls"] + b["urls"]))[-400:],
+    "subjects": list(dict.fromkeys(a["subjects"] + b["subjects"]))[-100:],
+    "sources": (a["sources"] + [s for s in b["sources"] if s not in a["sources"][-1:]])[-40:],
+}
+dest.parent.mkdir(parents=True, exist_ok=True)
+dest.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+            git add -f reels/used_articles.json
+            if ! git diff --cached --quiet; then
+              git commit -m "update used articles"
+              for i in 1 2 3; do
+                git push origin main && break
+                git pull --rebase --autostash origin main || true
+              done
+            fi
           fi
 
       - name: Upload artifact
