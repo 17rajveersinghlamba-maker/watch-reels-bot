@@ -61,11 +61,10 @@ FALLBACK_VISION_MODEL = os.getenv("FALLBACK_VISION_MODEL", FALLBACK_TEXT_MODEL).
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
-TOPIC_QUERY = (
-    os.getenv("TOPIC_QUERY", "").strip()
-    or os.getenv("ARTICLE_URL", "").strip()
-)
-CUSTOM_AUDIO_PATH = os.getenv("CUSTOM_AUDIO_PATH", "").strip()
+TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+VOICE_STYLE = os.getenv("VOICE_STYLE", "standard").strip().lower()
+if VOICE_STYLE not in {"standard", "human", "meme"}:
+    VOICE_STYLE = "standard"
 
 WATCH_RSS_FEEDS = [
     ("Hodinkee", "https://www.hodinkee.com/articles/rss.xml"),
@@ -123,6 +122,19 @@ MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
 MAX_JUDGED_PER_SCENE = 8
 VISION_MIN_SCORE = 72
+
+BANNED_AI_WORDS = (
+    "timepiece",
+    "horological",
+    "masterpiece",
+    "delve",
+    "testament",
+    "elevate",
+    "stunning",
+    "boasts",
+    "unveils",
+    "craftsmanship",
+)
 
 # Excluded over-repeated niche subjects unless explicitly queried
 BLOCKED_TOPICS = (
@@ -283,6 +295,26 @@ def limit_scene(text, max_words=22):
         return match.group(1)
 
     return cut.rstrip(",;:-") + "."
+
+
+def sanitize_human_words(text):
+    cleaned = prep_spoken_text(text)
+    replacements = {
+        "timepiece": "watch",
+        "timepieces": "watches",
+        "horological": "watch",
+        "masterpiece": "standout",
+        "delve": "look",
+        "testament": "proof",
+        "elevate": "push",
+        "stunning": "sharp",
+        "boasts": "has",
+        "unveils": "drops",
+        "craftsmanship": "build",
+    }
+    for bad, good in replacements.items():
+        cleaned = re.sub(r"\b" + re.escape(bad) + r"\b", good, cleaned, flags=re.I)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def load_font(size, bold=False):
@@ -1371,302 +1403,55 @@ FULL ARTICLE TEXT:
 
 
 # ============================================================
-# CUSTOM AUDIO TRANSCRIPTION & SCENE ALIGNMENT
+# SCRIPT GENERATION (STANDARD / HUMAN / MEME)
 # ============================================================
 
-def _resolve_custom_audio():
-    if not CUSTOM_AUDIO_PATH:
-        return None
-    p = Path(CUSTOM_AUDIO_PATH)
-    if not p.is_absolute():
-        p = ROOT / p
-    if p.exists() and p.is_file():
-        return p
-    log.warning("CUSTOM_AUDIO_PATH not found: %s", CUSTOM_AUDIO_PATH)
-    return None
+def _human_fallback_script(article, research):
+    base = fallback_script(article, research)
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
 
-
-def transcribe_custom_audio(audio_path, total_duration):
-    """Transcribe user MP3 into word/segment cues [(start_sec, end_sec, text), ...]."""
-    cues = []
-
-    # 1. Try local faster-whisper if installed
-    try:
-        from faster_whisper import WhisperModel  # type: ignore
-
-        model = WhisperModel("base", device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(str(audio_path), word_timestamps=True)
-        for seg in segments:
-            words = getattr(seg, "words", None) or []
-            if words:
-                for w in words:
-                    wt = clean_text(getattr(w, "word", ""))
-                    ws = float(getattr(w, "start", seg.start) or 0.0)
-                    we = float(getattr(w, "end", seg.end) or ws + 0.15)
-                    if wt and we > ws:
-                        cues.append((ws, we, wt))
-            else:
-                st = clean_text(getattr(seg, "text", ""))
-                ss = float(getattr(seg, "start", 0.0) or 0.0)
-                se = float(getattr(seg, "end", total_duration) or total_duration)
-                if st and se > ss:
-                    cues.append((ss, se, st))
-        if cues:
-            return cues
-    except Exception:
-        pass
-
-    # 2. Try local openai-whisper if installed
-    try:
-        import whisper  # type: ignore
-
-        wmodel = whisper.load_model("base")
-        res = wmodel.transcribe(str(audio_path), word_timestamps=True)
-        for seg in res.get("segments") or []:
-            words = seg.get("words") or []
-            if words:
-                for w in words:
-                    wt = clean_text(w.get("word", ""))
-                    ws = float(w.get("start", seg.get("start", 0.0)) or 0.0)
-                    we = float(w.get("end", seg.get("end", ws + 0.15)) or ws + 0.15)
-                    if wt and we > ws:
-                        cues.append((ws, we, wt))
-            else:
-                st = clean_text(seg.get("text", ""))
-                ss = float(seg.get("start", 0.0) or 0.0)
-                se = float(seg.get("end", total_duration) or total_duration)
-                if st and se > ss:
-                    cues.append((ss, se, st))
-        if cues:
-            return cues
-    except Exception:
-        pass
-
-    # 3. Try Gemini multimodal audio transcription if available
-    if _gemini_available():
-        try:
-            raw_bytes = Path(audio_path).read_bytes()
-            ext = Path(audio_path).suffix.lower()
-            mime = {
-                ".mp3": "audio/mpeg",
-                ".wav": "audio/wav",
-                ".m4a": "audio/mp4",
-                ".ogg": "audio/ogg",
-            }.get(ext, "audio/mpeg")
-            response = SESSION.post(
-                (
-                    "https://generativelanguage.googleapis.com/"
-                    f"v1beta/models/{MODELS[0]}:generateContent"
-                ),
-                params={"key": GEMINI_KEY},
-                json={
-                    "contents": [{
-                        "role": "user",
-                        "parts": [
-                            {
-                                "inline_data": {
-                                    "mime_type": mime,
-                                    "data": base64.b64encode(raw_bytes).decode("ascii"),
-                                }
-                            },
-                            {
-                                "text": (
-                                    "Transcribe this audio accurately into JSON only: "
-                                    '{"transcript":"..."}'
-                                )
-                            },
-                        ],
-                    }],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "temperature": 0.1,
-                    },
-                },
-                timeout=30,
-            )
-            if response.ok:
-                parts = (
-                    response.json()
-                    .get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [])
-                )
-                raw = "".join(p.get("text", "") for p in parts).strip()
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
-                s, e = raw.find("{"), raw.rfind("}")
-                if s >= 0 and e >= 0:
-                    transcript = clean_text(json.loads(raw[s : e + 1]).get("transcript", ""))
-                    words = transcript.split()
-                    if words:
-                        step = total_duration / len(words)
-                        for i, w in enumerate(words):
-                            cues.append((i * step, (i + 1) * step, w))
-                        return cues
-        except Exception as exc:
-            log.warning("Gemini audio transcription failed: %s", exc)
-
-    return cues
-
-
-def build_custom_audio_plan(audio_path, article, research):
-    """Split user MP3 into 5 time-synced scenes matched to article visuals."""
-    total_dur = audio_duration(audio_path)
-    cues = transcribe_custom_audio(audio_path, total_dur)
-
-    full_words = []
-    if cues:
-        for cs, ce, ct in cues:
-            for w in ct.split():
-                full_words.append((cs, ce, w))
-
-    full_text = " ".join(w for _, _, w in full_words) if full_words else clean_text(article.get("title", "Watch story"))
-
-    scene_specs = []
-    num_scenes = 5
-
-    if full_words:
-        total_w = len(full_words)
-        for i in range(num_scenes):
-            w_start = int(round(i * total_w / num_scenes))
-            w_end = int(round((i + 1) * total_w / num_scenes))
-            w_start = max(0, min(total_w - 1, w_start))
-            w_end = max(w_start + 1, min(total_w, w_end))
-
-            slice_words = full_words[w_start:w_end]
-            s_start = 0.0 if i == 0 else slice_words[0][0]
-            s_end = total_dur if i == num_scenes - 1 else slice_words[-1][1]
-            s_end = max(s_start + 0.4, min(total_dur, s_end))
-
-            scene_cues = [
-                (max(0.0, ws - s_start), max(0.05, we - s_start), wt)
-                for ws, we, wt in slice_words
-            ]
-            voice = " ".join(wt for _, _, wt in slice_words).strip()
-            scene_specs.append({
-                "voice": voice,
-                "start": s_start,
-                "end": s_end,
-                "duration": max(0.4, s_end - s_start),
-                "cues": scene_cues,
-            })
-    else:
-        seg_dur = total_dur / num_scenes
-        for i in range(num_scenes):
-            s_start = i * seg_dur
-            s_end = total_dur if i == num_scenes - 1 else (i + 1) * seg_dur
-            scene_specs.append({
-                "voice": full_text if i == 0 else "",
-                "start": s_start,
-                "end": s_end,
-                "duration": max(0.4, s_end - s_start),
-                "cues": [],
-            })
-
-    views = ["front", "detail", "historical", "back", "environment"]
-    hints = [
-        "front dial photograph",
-        "watch dial and case detail",
-        "editorial historical watch photograph",
-        "watch caseback and movement",
-        "watch editorial photograph",
+    reactions = [
+        limit_scene(f"Okay, look at {subject} for a second.", max_words=11),
+        limit_scene(f"Honestly, {base['scenes'][1]['voice']}", max_words=19),
+        limit_scene(f"Wait—{base['scenes'][2]['voice']}", max_words=19),
+        limit_scene(f"Here is the catch: {base['scenes'][3]['voice']}", max_words=19),
+        limit_scene(f"So is {subject} actually worth it? {base['scenes'][4]['voice']}", max_words=19),
     ]
-
-    ai_scenes = None
-    if _gemini_available() or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
-        prompt = f"""
-You are the visual director for THE CHRONO ARCHIVE.
-A user recorded their own narration about an article and provided the transcript below.
-Map each of the 5 spoken segments to a literal visual scene grounded in the article.
-Do NOT rewrite or alter the user's spoken words.
-
-ARTICLE TITLE:
-{article.get('title', '')}
-
-ARTICLE RESEARCH:
-{json.dumps(research, ensure_ascii=False)}
-
-USER TRANSCRIPT:
-{full_text}
-
-SEGMENTS:
-{json.dumps([{"index": i + 1, "voice": s["voice"]} for i, s in enumerate(scene_specs)], ensure_ascii=False)}
-
-Return ONLY JSON:
-{{
- "title":"",
- "scenes":[
-  {{"view":"detail","photo_hint":"","image_search":""}}
- ]
-}}
-"""
-        ai_data = gemini_json(prompt, temperature=0.25, timeout=30)
-        if ai_data and isinstance(ai_data.get("scenes"), list) and len(ai_data["scenes"]) == 5:
-            ai_scenes = ai_data
-
-    valid_views = {
-        "front", "back", "detail", "wrist", "people",
-        "workshop", "historical", "environment",
-    }
-
-    scenes = []
-    for idx, spec in enumerate(scene_specs):
-        ai_s = (ai_scenes["scenes"][idx] if ai_scenes else {}) or {}
-        view = clean_text(ai_s.get("view", views[idx])).lower()
-        if view not in valid_views:
-            view = views[idx]
-        hint = clean_text(ai_s.get("photo_hint", "")) or hints[idx]
-        search = clean_text(ai_s.get("image_search", ""))
-
-        scene_obj = {
-            "voice": spec["voice"],
-            "view": view,
-            "photo_hint": hint,
-            "image_search": search,
-            "start": spec["start"],
-            "end": spec["end"],
-            "duration": spec["duration"],
-            "cues": spec["cues"],
-        }
-        if not scene_obj["image_search"]:
-            scene_obj["image_search"] = build_scene_query(article, research, scene_obj)
-        scenes.append(scene_obj)
-
-    title = clean_text((ai_scenes or {}).get("title")) or article.get("title") or "Watch story"
-    return {
-        "title": title[:80],
-        "caption": build_caption(title, article.get("source", "")),
-        "transcript": full_text,
-        "scenes": scenes,
-    }
+    for idx, scene in enumerate(base["scenes"]):
+        scene["voice"] = sanitize_human_words(reactions[idx])
+    base["caption"] = f"{base['title']} — honest take ({article.get('source', 'The Chrono Archive')})"[:2200]
+    return base
 
 
-def slice_audio_segment(source_audio, start_sec, end_sec, output_mp3):
-    duration = max(0.4, float(end_sec) - float(start_sec))
-    output_mp3.unlink(missing_ok=True)
-    run([
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{max(0.0, float(start_sec)):.3f}",
-        "-t",
-        f"{duration:.3f}",
-        "-i",
-        str(source_audio),
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "192k",
-        str(output_mp3),
-    ], timeout=120)
-    return audio_duration(output_mp3)
+def _meme_fallback_script(article, research):
+    base = fallback_script(article, research)
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
+
+    meme_lines = [
+        limit_scene(f"Yo what kind of {subject} is this?!", max_words=11),
+        limit_scene(f"Bro why is nobody talking about {base['scenes'][1]['voice']}", max_words=19),
+        limit_scene(f"Nah hold on, {base['scenes'][2]['voice']}", max_words=19),
+        limit_scene(f"Ayo what kind of bomboclat move is {base['scenes'][3]['voice']}", max_words=19),
+        limit_scene(f"Chat is {subject} cooked or valid? {base['scenes'][4]['voice']}", max_words=19),
+    ]
+    for idx, scene in enumerate(base["scenes"]):
+        scene["voice"] = prep_spoken_text(meme_lines[idx])
+    base["caption"] = f"{base['title']} — unhinged watch check ({article.get('source', 'The Chrono Archive')})"[:2200]
+    return base
 
 
-# ============================================================
-# SCRIPT GENERATION
-# ============================================================
+def generate_script(article, research, topic_query="", voice_style="standard"):
+    style = (voice_style or VOICE_STYLE or "standard").strip().lower()
 
-def generate_script(article, research, topic_query=""):
     if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+        if style == "meme":
+            return _meme_fallback_script(article, research)
+        if style == "human":
+            return _human_fallback_script(article, research)
         return fallback_script(article, research)
 
     focus = (
@@ -1674,18 +1459,41 @@ def generate_script(article, research, topic_query=""):
         if topic_query else ""
     )
 
+    if style == "meme":
+        style_instructions = """
+VOICE STYLE: UNHINGED MEME / BRAINROT COLLECTOR AUDIO
+- Write chaotic, funny, internet-brained watch reaction lines inspired by viral clip energy like "what kind of fruit is this" or "what kind of bomboclat is this".
+- Keep it punchy, absurd, and expressive for short-form Reels while still referencing real details from the article.
+- Do NOT invent fake specs or reference numbers; keep watch facts grounded in the article.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 10-18 words each.
+"""
+    elif style == "human":
+        style_instructions = """
+VOICE STYLE: HUMAN WATCH COLLECTOR & EDITOR
+- Sound like a sharp, opinionated watch friend talking out loud—not a spec sheet or robotic AI.
+- BANNED WORDS: Never use "timepiece", "horological", "masterpiece", "delve", "testament", "elevate", "stunning", "boasts", "unveils", or "craftsmanship".
+- Mix short 3-6 word reactions ("Honestly, that's bold.", "Wait a second.") with natural conversational sentences.
+- Strictly grounded in the article; never invent facts or specifications.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 13-19 words each.
+"""
+    else:
+        style_instructions = """
+VOICE STYLE: FACTUAL HOROLOGY REEL
+- Short, natural spoken sentences.
+- Strictly grounded in the article; never invent facts or specifications.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 14-19 words each.
+"""
+
     prompt = f"""
 Write a factual, grounded horology Reel script.
 
-{focus}
+{focus}{style_instructions}
 
 RULES:
 - Exactly 5 scenes.
-- 78-100 spoken words total.
-- Scene 1 hook: maximum 11 words.
-- Scenes 2-5: 14-19 words each.
-- Short, natural spoken sentences.
-- Strictly grounded in the article; never invent facts or specifications.
 - Do not include advertisements or unrelated marketing copy.
 - photo_hint describes a literal image for that scene.
 - image_search must include exact brand/model/reference when relevant.
@@ -1719,7 +1527,7 @@ Return ONLY JSON:
 
     data = gemini_json(
         prompt,
-        temperature=0.35,
+        temperature=0.75 if style == "meme" else (0.55 if style == "human" else 0.35),
         timeout=30,
     )
 
@@ -1728,6 +1536,10 @@ Return ONLY JSON:
         or not isinstance(data.get("scenes"), list)
         or len(data["scenes"]) != 5
     ):
+        if style == "meme":
+            return _meme_fallback_script(article, research)
+        if style == "human":
+            return _human_fallback_script(article, research)
         return fallback_script(article, research)
 
     valid_views = {
@@ -1737,8 +1549,12 @@ Return ONLY JSON:
 
     for idx, scene in enumerate(data["scenes"]):
         max_w = 11 if idx == 0 else 20
+        raw_voice = prep_spoken_text(scene.get("voice", ""))
+        if style == "human":
+            raw_voice = sanitize_human_words(raw_voice)
+
         scene["voice"] = limit_scene(
-            prep_spoken_text(scene.get("voice", "")),
+            raw_voice,
             max_words=max_w,
         )
 
@@ -1762,6 +1578,10 @@ Return ONLY JSON:
         )
 
         if not scene["voice"]:
+            if style == "meme":
+                return _meme_fallback_script(article, research)
+            if style == "human":
+                return _human_fallback_script(article, research)
             return fallback_script(article, research)
 
         if not scene["image_search"]:
@@ -2905,14 +2725,48 @@ def _parse_vtt_or_srt_cues(subtitle_path):
     return cues
 
 
-def tts_mp3(text, output, timings_out=None):
+def _apply_meme_audio_flavour(mp3_path):
+    raw_mp3 = mp3_path.with_name(f"raw_{mp3_path.name}")
+    try:
+        mp3_path.replace(raw_mp3)
+        # Slightly higher-pitched + faster unhinged meme delivery without breaking speech clarity
+        run([
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_mp3),
+            "-af",
+            "asetrate=44100*1.12,aresample=44100,atempo=1.06",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(mp3_path),
+        ], timeout=60)
+        raw_mp3.unlink(missing_ok=True)
+    except Exception as exc:
+        log.warning("Meme audio effect skipped: %s", exc)
+        if raw_mp3.exists() and not mp3_path.exists():
+            raw_mp3.replace(mp3_path)
+        else:
+            raw_mp3.unlink(missing_ok=True)
+
+
+def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
     sub_file = output.with_suffix(".vtt")
     sub_file.unlink(missing_ok=True)
 
-    voices = []
+    style = (voice_style or VOICE_STYLE or "standard").strip().lower()
+    rate_val = "+16%" if style == "meme" else TTS_RATE
+    pitch_val = "+5Hz" if style == "meme" else TTS_PITCH
 
+    voices = []
+    if style == "meme":
+        for v in ("en-US-GuyNeural", "en-US-ChristopherNeural", TTS_VOICE):
+            if v and v not in voices:
+                voices.append(v)
     for voice in EDGE_VOICES:
         if voice and voice not in voices:
             voices.append(voice)
@@ -2932,14 +2786,14 @@ def tts_mp3(text, output, timings_out=None):
                     str(sub_file),
                 ]
 
-                if TTS_RATE:
+                if rate_val:
                     command.append(
-                        f"--rate={TTS_RATE}"
+                        f"--rate={rate_val}"
                     )
 
-                if TTS_PITCH:
+                if pitch_val:
                     command.append(
-                        f"--pitch={TTS_PITCH}"
+                        f"--pitch={pitch_val}"
                     )
 
                 run(command, timeout=90)
@@ -2948,11 +2802,22 @@ def tts_mp3(text, output, timings_out=None):
                     output.exists()
                     and output.stat().st_size > 1000
                 ):
-                    if timings_out is not None:
-                        cues = _parse_vtt_or_srt_cues(sub_file)
+                    cues = _parse_vtt_or_srt_cues(sub_file) if timings_out is not None else []
+                    sub_file.unlink(missing_ok=True)
+                    if style == "meme":
+                        before_dur = audio_duration(output)
+                        _apply_meme_audio_flavour(output)
+                        after_dur = audio_duration(output)
+                        factor = (after_dur / before_dur) if before_dur > 0 else 1.0
+                        if timings_out is not None:
+                            timings_out.clear()
+                            timings_out.extend([
+                                (s * factor, e * factor, t)
+                                for s, e, t in cues
+                            ])
+                    elif timings_out is not None:
                         timings_out.clear()
                         timings_out.extend(cues)
-                    sub_file.unlink(missing_ok=True)
                     return
 
             except Exception as exc:
@@ -3717,9 +3582,9 @@ def choose_article(
     if query.startswith(("http://", "https://")):
         return {
             "title": "Selected article",
-            "url": topic_query.strip(),
+            "url": query,
             "summary": "",
-            "source": _infer_source_name(topic_query.strip()),
+            "source": _infer_source_name(query),
         }
 
     def score(candidate):
@@ -3797,7 +3662,6 @@ def build_single_reel(
     picked_urls,
     batch_idx,
     total_reels,
-    custom_audio=None,
 ):
     candidate = choose_article(
         candidates,
@@ -3844,14 +3708,12 @@ def build_single_reel(
         encoding="utf-8",
     )
 
-    if custom_audio:
-        script = build_custom_audio_plan(custom_audio, article, research)
-    else:
-        script = generate_script(
-            article,
-            research,
-            topic_query=TOPIC_QUERY,
-        )
+    script = generate_script(
+        article,
+        research,
+        topic_query=TOPIC_QUERY,
+        voice_style=VOICE_STYLE,
+    )
 
     music_track = pick_local_music_track()
 
@@ -3881,7 +3743,7 @@ def build_single_reel(
             scene.get("voice") or ""
         ).strip()
 
-        if not voice and not custom_audio:
+        if not voice:
             voice = article["title"]
 
         mp3 = scene_dir / f"scene_{index}.mp3"
@@ -3889,18 +3751,10 @@ def build_single_reel(
         ass = scene_dir / f"scene_{index}.ass"
         mp4 = scene_dir / f"scene_{index}.mp4"
 
-        if custom_audio:
-            duration = slice_audio_segment(
-                custom_audio,
-                scene.get("start", 0.0),
-                scene.get("end", scene.get("duration", 4.0)),
-                mp3,
-            )
-            cue_timings = list(scene.get("cues") or [])
-        else:
-            cue_timings = []
-            tts_mp3(voice, mp3, timings_out=cue_timings)
-            duration = audio_duration(mp3)
+        cue_timings = []
+        tts_mp3(voice, mp3, timings_out=cue_timings, voice_style=VOICE_STYLE)
+
+        duration = audio_duration(mp3)
 
         download_scene_image(
             article,
@@ -3912,20 +3766,12 @@ def build_single_reel(
             seed=index + batch_idx,
         )
 
-        if voice:
-            write_ass(
-                voice,
-                duration,
-                ass,
-                cues=cue_timings,
-            )
-        else:
-            write_ass(
-                "",
-                duration,
-                ass,
-                cues=[],
-            )
+        write_ass(
+            voice,
+            duration,
+            ass,
+            cues=cue_timings,
+        )
 
         render_scene_clip(
             jpg,
@@ -3962,10 +3808,10 @@ def build_single_reel(
 
     metadata = {
         "mode": "reel",
+        "voice_style": VOICE_STYLE,
         "batch_index": batch_idx + 1,
         "batch_total": total_reels,
         "topic_query": TOPIC_QUERY,
-        "custom_audio": str(custom_audio) if custom_audio else "",
         "article_source": source_name,
         "article_title": article["title"],
         "article_url": article["url"],
@@ -4046,37 +3892,33 @@ def main():
 
     check_instagram_token()
 
-    custom_audio = _resolve_custom_audio()
-    is_url_topic = TOPIC_QUERY.startswith(("http://", "https://"))
-    candidates = [] if is_url_topic else fetch_candidates()
+    candidates = fetch_candidates()
 
-    if not is_url_topic and not candidates:
+    if not candidates:
         raise RuntimeError(
             "No watch articles discovered."
         )
 
     picked_urls = set()
-    effective_count = 1 if custom_audio else REEL_COUNT
 
-    for index in range(effective_count):
+    for index in range(REEL_COUNT):
         log.info(
-            "GENERATING REEL %d/%d — topic=%r custom_audio=%r",
+            "GENERATING REEL %d/%d — topic=%r style=%s",
             index + 1,
-            effective_count,
+            REEL_COUNT,
             TOPIC_QUERY,
-            str(custom_audio) if custom_audio else "",
+            VOICE_STYLE,
         )
 
         build_single_reel(
             candidates,
             picked_urls,
             batch_idx=index,
-            total_reels=effective_count,
-            custom_audio=custom_audio,
+            total_reels=REEL_COUNT,
         )
 
         if (
-            index + 1 < effective_count
+            index + 1 < REEL_COUNT
             and PUBLISH
             and IG_USER_ID
             and IG_TOKEN
