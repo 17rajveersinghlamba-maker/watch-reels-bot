@@ -7,6 +7,7 @@ Install: keep this file next to bot.py with ONE line directly above
 
 VOICE_STYLE options: shuffle (random each reel), viral, convo (two friends
 talking), meme (+ MEME_FLAVOR: shuffle/confused/hype/roast/unhinged),
+parable (relatable comic/parable watch storytelling),
 standard / human (original bot behaviour, untouched).
 
 Also: plain-language hooks for normal people, big on-screen hook text,
@@ -189,11 +190,13 @@ FLAVORS = {
 def _resolve_style():
     raw = os.getenv("VOICE_STYLE", "").strip().lower()
     if raw == "shuffle":
-        return random.choice(["viral", "convo", "meme"])
+        return random.choice(["viral", "convo", "meme", "parable"])
     if raw in ("", "viral"):
         return "viral"
-    if raw in ("convo", "meme"):
+    if raw in ("convo", "meme", "parable"):
         return raw
+    if raw in ("comic", "comic_parable"):
+        return "parable"
     return None  # standard / human: leave the original bot behaviour
 
 
@@ -203,6 +206,19 @@ def _pick_flavor():
 
 
 def _style_block(style, flavor):
+    if style == "parable":
+        return """
+FORMAT: RELATABLE HOROLOGY PARABLE / COMIC STORY, 5 scenes.
+Tell a crisp, human story or contrast (like two collectors with opposite priorities,
+chasing hype vs. peace of mind, or a classic Aesop-style lesson anchored in the article's watch).
+1 HOOK (max 11 words): set up an immediate contrast or relatable collector dilemma.
+2 SETUP (12-18 words): introduce the first mindset or status trap, grounded in a real detail from the article.
+3 TURN (12-18 words): introduce the second mindset or surprising truth from the article.
+4 REALIZATION (12-18 words): show the ironic twist or quiet payoff that makes people pause.
+5 MORAL + DEBATE (max 18 words): deliver a punchy one-line takeaway that echoes scene 1,
+  then ask viewers a split-opinion question ("Which one are you, or would you still buy it?").
+Keep language conversational, vivid, and grounded strictly in the article's real watch details.
+"""
     if style == "convo":
         return """
 FORMAT: A TEXT-CONVERSATION BETWEEN TWO FRIENDS, 5 lines alternating A, B, A, B, A.
@@ -361,6 +377,15 @@ def _local_script(ns, article, research, style):
     elif style == "meme":
         lines = [f"Bro, what even is {what}?", picks[0], picks[1], picks[2],
                  "So, valid or cooked?"]
+        spk = ["A"] * 5
+    elif style == "parable":
+        lines = [
+            f"Two collectors look at {what}—and see two totally different worlds.",
+            picks[0],
+            picks[1],
+            picks[2],
+            "Most chase hype to impress strangers; the smart ones buy what stays. Which side are you on?",
+        ]
         spk = ["A"] * 5
     else:
         lines = [f"Have you ever seen {what}?", picks[0], picks[1], picks[2],
