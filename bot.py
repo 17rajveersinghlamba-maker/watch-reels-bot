@@ -45,19 +45,21 @@ _env_models = [
 ]
 _single_model = os.getenv("GEMINI_MODEL", "").strip()
 
+_default_models = [
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+]
+
 MODELS = (
     ([_single_model] if _single_model else [])
     + _env_models
-    + [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-flash-latest",
-        "gemini-flash-lite-latest",
-    ]
+    + _default_models
 )
 # Deduplicate preserving order
 MODELS = list(dict.fromkeys(MODELS))
 
+GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "0.8"))
+MAX_VISION_CANDIDATES = int(os.getenv("MAX_VISION_CANDIDATES", "6"))
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
