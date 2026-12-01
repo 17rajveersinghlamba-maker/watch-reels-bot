@@ -61,7 +61,11 @@ FALLBACK_VISION_MODEL = os.getenv("FALLBACK_VISION_MODEL", FALLBACK_TEXT_MODEL).
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
-TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
+TOPIC_QUERY = (
+    os.getenv("TOPIC_QUERY", "").strip()
+    or os.getenv("ARTICLE_URL", "").strip()
+)
+CUSTOM_AUDIO_PATH = os.getenv("CUSTOM_AUDIO_PATH", "").strip()
 
 WATCH_RSS_FEEDS = [
     ("Hodinkee", "https://www.hodinkee.com/articles/rss.xml"),
@@ -1364,6 +1368,297 @@ FULL ARTICLE TEXT:
             research[key] = fallback[key]
 
     return research
+
+
+# ============================================================
+# CUSTOM AUDIO TRANSCRIPTION & SCENE ALIGNMENT
+# ============================================================
+
+def _resolve_custom_audio():
+    if not CUSTOM_AUDIO_PATH:
+        return None
+    p = Path(CUSTOM_AUDIO_PATH)
+    if not p.is_absolute():
+        p = ROOT / p
+    if p.exists() and p.is_file():
+        return p
+    log.warning("CUSTOM_AUDIO_PATH not found: %s", CUSTOM_AUDIO_PATH)
+    return None
+
+
+def transcribe_custom_audio(audio_path, total_duration):
+    """Transcribe user MP3 into word/segment cues [(start_sec, end_sec, text), ...]."""
+    cues = []
+
+    # 1. Try local faster-whisper if installed
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+
+        model = WhisperModel("base", device="cpu", compute_type="int8")
+        segments, _ = model.transcribe(str(audio_path), word_timestamps=True)
+        for seg in segments:
+            words = getattr(seg, "words", None) or []
+            if words:
+                for w in words:
+                    wt = clean_text(getattr(w, "word", ""))
+                    ws = float(getattr(w, "start", seg.start) or 0.0)
+                    we = float(getattr(w, "end", seg.end) or ws + 0.15)
+                    if wt and we > ws:
+                        cues.append((ws, we, wt))
+            else:
+                st = clean_text(getattr(seg, "text", ""))
+                ss = float(getattr(seg, "start", 0.0) or 0.0)
+                se = float(getattr(seg, "end", total_duration) or total_duration)
+                if st and se > ss:
+                    cues.append((ss, se, st))
+        if cues:
+            return cues
+    except Exception:
+        pass
+
+    # 2. Try local openai-whisper if installed
+    try:
+        import whisper  # type: ignore
+
+        wmodel = whisper.load_model("base")
+        res = wmodel.transcribe(str(audio_path), word_timestamps=True)
+        for seg in res.get("segments") or []:
+            words = seg.get("words") or []
+            if words:
+                for w in words:
+                    wt = clean_text(w.get("word", ""))
+                    ws = float(w.get("start", seg.get("start", 0.0)) or 0.0)
+                    we = float(w.get("end", seg.get("end", ws + 0.15)) or ws + 0.15)
+                    if wt and we > ws:
+                        cues.append((ws, we, wt))
+            else:
+                st = clean_text(seg.get("text", ""))
+                ss = float(seg.get("start", 0.0) or 0.0)
+                se = float(seg.get("end", total_duration) or total_duration)
+                if st and se > ss:
+                    cues.append((ss, se, st))
+        if cues:
+            return cues
+    except Exception:
+        pass
+
+    # 3. Try Gemini multimodal audio transcription if available
+    if _gemini_available():
+        try:
+            raw_bytes = Path(audio_path).read_bytes()
+            ext = Path(audio_path).suffix.lower()
+            mime = {
+                ".mp3": "audio/mpeg",
+                ".wav": "audio/wav",
+                ".m4a": "audio/mp4",
+                ".ogg": "audio/ogg",
+            }.get(ext, "audio/mpeg")
+            response = SESSION.post(
+                (
+                    "https://generativelanguage.googleapis.com/"
+                    f"v1beta/models/{MODELS[0]}:generateContent"
+                ),
+                params={"key": GEMINI_KEY},
+                json={
+                    "contents": [{
+                        "role": "user",
+                        "parts": [
+                            {
+                                "inline_data": {
+                                    "mime_type": mime,
+                                    "data": base64.b64encode(raw_bytes).decode("ascii"),
+                                }
+                            },
+                            {
+                                "text": (
+                                    "Transcribe this audio accurately into JSON only: "
+                                    '{"transcript":"..."}'
+                                )
+                            },
+                        ],
+                    }],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": 0.1,
+                    },
+                },
+                timeout=30,
+            )
+            if response.ok:
+                parts = (
+                    response.json()
+                    .get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [])
+                )
+                raw = "".join(p.get("text", "") for p in parts).strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+                s, e = raw.find("{"), raw.rfind("}")
+                if s >= 0 and e >= 0:
+                    transcript = clean_text(json.loads(raw[s : e + 1]).get("transcript", ""))
+                    words = transcript.split()
+                    if words:
+                        step = total_duration / len(words)
+                        for i, w in enumerate(words):
+                            cues.append((i * step, (i + 1) * step, w))
+                        return cues
+        except Exception as exc:
+            log.warning("Gemini audio transcription failed: %s", exc)
+
+    return cues
+
+
+def build_custom_audio_plan(audio_path, article, research):
+    """Split user MP3 into 5 time-synced scenes matched to article visuals."""
+    total_dur = audio_duration(audio_path)
+    cues = transcribe_custom_audio(audio_path, total_dur)
+
+    full_words = []
+    if cues:
+        for cs, ce, ct in cues:
+            for w in ct.split():
+                full_words.append((cs, ce, w))
+
+    full_text = " ".join(w for _, _, w in full_words) if full_words else clean_text(article.get("title", "Watch story"))
+
+    scene_specs = []
+    num_scenes = 5
+
+    if full_words:
+        total_w = len(full_words)
+        for i in range(num_scenes):
+            w_start = int(round(i * total_w / num_scenes))
+            w_end = int(round((i + 1) * total_w / num_scenes))
+            w_start = max(0, min(total_w - 1, w_start))
+            w_end = max(w_start + 1, min(total_w, w_end))
+
+            slice_words = full_words[w_start:w_end]
+            s_start = 0.0 if i == 0 else slice_words[0][0]
+            s_end = total_dur if i == num_scenes - 1 else slice_words[-1][1]
+            s_end = max(s_start + 0.4, min(total_dur, s_end))
+
+            scene_cues = [
+                (max(0.0, ws - s_start), max(0.05, we - s_start), wt)
+                for ws, we, wt in slice_words
+            ]
+            voice = " ".join(wt for _, _, wt in slice_words).strip()
+            scene_specs.append({
+                "voice": voice,
+                "start": s_start,
+                "end": s_end,
+                "duration": max(0.4, s_end - s_start),
+                "cues": scene_cues,
+            })
+    else:
+        seg_dur = total_dur / num_scenes
+        for i in range(num_scenes):
+            s_start = i * seg_dur
+            s_end = total_dur if i == num_scenes - 1 else (i + 1) * seg_dur
+            scene_specs.append({
+                "voice": full_text if i == 0 else "",
+                "start": s_start,
+                "end": s_end,
+                "duration": max(0.4, s_end - s_start),
+                "cues": [],
+            })
+
+    views = ["front", "detail", "historical", "back", "environment"]
+    hints = [
+        "front dial photograph",
+        "watch dial and case detail",
+        "editorial historical watch photograph",
+        "watch caseback and movement",
+        "watch editorial photograph",
+    ]
+
+    ai_scenes = None
+    if _gemini_available() or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+        prompt = f"""
+You are the visual director for THE CHRONO ARCHIVE.
+A user recorded their own narration about an article and provided the transcript below.
+Map each of the 5 spoken segments to a literal visual scene grounded in the article.
+Do NOT rewrite or alter the user's spoken words.
+
+ARTICLE TITLE:
+{article.get('title', '')}
+
+ARTICLE RESEARCH:
+{json.dumps(research, ensure_ascii=False)}
+
+USER TRANSCRIPT:
+{full_text}
+
+SEGMENTS:
+{json.dumps([{"index": i + 1, "voice": s["voice"]} for i, s in enumerate(scene_specs)], ensure_ascii=False)}
+
+Return ONLY JSON:
+{{
+ "title":"",
+ "scenes":[
+  {{"view":"detail","photo_hint":"","image_search":""}}
+ ]
+}}
+"""
+        ai_data = gemini_json(prompt, temperature=0.25, timeout=30)
+        if ai_data and isinstance(ai_data.get("scenes"), list) and len(ai_data["scenes"]) == 5:
+            ai_scenes = ai_data
+
+    valid_views = {
+        "front", "back", "detail", "wrist", "people",
+        "workshop", "historical", "environment",
+    }
+
+    scenes = []
+    for idx, spec in enumerate(scene_specs):
+        ai_s = (ai_scenes["scenes"][idx] if ai_scenes else {}) or {}
+        view = clean_text(ai_s.get("view", views[idx])).lower()
+        if view not in valid_views:
+            view = views[idx]
+        hint = clean_text(ai_s.get("photo_hint", "")) or hints[idx]
+        search = clean_text(ai_s.get("image_search", ""))
+
+        scene_obj = {
+            "voice": spec["voice"],
+            "view": view,
+            "photo_hint": hint,
+            "image_search": search,
+            "start": spec["start"],
+            "end": spec["end"],
+            "duration": spec["duration"],
+            "cues": spec["cues"],
+        }
+        if not scene_obj["image_search"]:
+            scene_obj["image_search"] = build_scene_query(article, research, scene_obj)
+        scenes.append(scene_obj)
+
+    title = clean_text((ai_scenes or {}).get("title")) or article.get("title") or "Watch story"
+    return {
+        "title": title[:80],
+        "caption": build_caption(title, article.get("source", "")),
+        "transcript": full_text,
+        "scenes": scenes,
+    }
+
+
+def slice_audio_segment(source_audio, start_sec, end_sec, output_mp3):
+    duration = max(0.4, float(end_sec) - float(start_sec))
+    output_mp3.unlink(missing_ok=True)
+    run([
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{max(0.0, float(start_sec)):.3f}",
+        "-t",
+        f"{duration:.3f}",
+        "-i",
+        str(source_audio),
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        str(output_mp3),
+    ], timeout=120)
+    return audio_duration(output_mp3)
 
 
 # ============================================================
@@ -3422,9 +3717,9 @@ def choose_article(
     if query.startswith(("http://", "https://")):
         return {
             "title": "Selected article",
-            "url": query,
+            "url": topic_query.strip(),
             "summary": "",
-            "source": _infer_source_name(query),
+            "source": _infer_source_name(topic_query.strip()),
         }
 
     def score(candidate):
@@ -3502,6 +3797,7 @@ def build_single_reel(
     picked_urls,
     batch_idx,
     total_reels,
+    custom_audio=None,
 ):
     candidate = choose_article(
         candidates,
@@ -3548,11 +3844,14 @@ def build_single_reel(
         encoding="utf-8",
     )
 
-    script = generate_script(
-        article,
-        research,
-        topic_query=TOPIC_QUERY,
-    )
+    if custom_audio:
+        script = build_custom_audio_plan(custom_audio, article, research)
+    else:
+        script = generate_script(
+            article,
+            research,
+            topic_query=TOPIC_QUERY,
+        )
 
     music_track = pick_local_music_track()
 
@@ -3582,7 +3881,7 @@ def build_single_reel(
             scene.get("voice") or ""
         ).strip()
 
-        if not voice:
+        if not voice and not custom_audio:
             voice = article["title"]
 
         mp3 = scene_dir / f"scene_{index}.mp3"
@@ -3590,10 +3889,18 @@ def build_single_reel(
         ass = scene_dir / f"scene_{index}.ass"
         mp4 = scene_dir / f"scene_{index}.mp4"
 
-        cue_timings = []
-        tts_mp3(voice, mp3, timings_out=cue_timings)
-
-        duration = audio_duration(mp3)
+        if custom_audio:
+            duration = slice_audio_segment(
+                custom_audio,
+                scene.get("start", 0.0),
+                scene.get("end", scene.get("duration", 4.0)),
+                mp3,
+            )
+            cue_timings = list(scene.get("cues") or [])
+        else:
+            cue_timings = []
+            tts_mp3(voice, mp3, timings_out=cue_timings)
+            duration = audio_duration(mp3)
 
         download_scene_image(
             article,
@@ -3605,12 +3912,20 @@ def build_single_reel(
             seed=index + batch_idx,
         )
 
-        write_ass(
-            voice,
-            duration,
-            ass,
-            cues=cue_timings,
-        )
+        if voice:
+            write_ass(
+                voice,
+                duration,
+                ass,
+                cues=cue_timings,
+            )
+        else:
+            write_ass(
+                "",
+                duration,
+                ass,
+                cues=[],
+            )
 
         render_scene_clip(
             jpg,
@@ -3650,6 +3965,7 @@ def build_single_reel(
         "batch_index": batch_idx + 1,
         "batch_total": total_reels,
         "topic_query": TOPIC_QUERY,
+        "custom_audio": str(custom_audio) if custom_audio else "",
         "article_source": source_name,
         "article_title": article["title"],
         "article_url": article["url"],
@@ -3730,32 +4046,37 @@ def main():
 
     check_instagram_token()
 
-    candidates = fetch_candidates()
+    custom_audio = _resolve_custom_audio()
+    is_url_topic = TOPIC_QUERY.startswith(("http://", "https://"))
+    candidates = [] if is_url_topic else fetch_candidates()
 
-    if not candidates:
+    if not is_url_topic and not candidates:
         raise RuntimeError(
             "No watch articles discovered."
         )
 
     picked_urls = set()
+    effective_count = 1 if custom_audio else REEL_COUNT
 
-    for index in range(REEL_COUNT):
+    for index in range(effective_count):
         log.info(
-            "GENERATING REEL %d/%d — topic=%r",
+            "GENERATING REEL %d/%d — topic=%r custom_audio=%r",
             index + 1,
-            REEL_COUNT,
+            effective_count,
             TOPIC_QUERY,
+            str(custom_audio) if custom_audio else "",
         )
 
         build_single_reel(
             candidates,
             picked_urls,
             batch_idx=index,
-            total_reels=REEL_COUNT,
+            total_reels=effective_count,
+            custom_audio=custom_audio,
         )
 
         if (
-            index + 1 < REEL_COUNT
+            index + 1 < effective_count
             and PUBLISH
             and IG_USER_ID
             and IG_TOKEN
