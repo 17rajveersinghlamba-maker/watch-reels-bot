@@ -292,7 +292,8 @@ article facts only, never invent specs or prices. Keep it PG.
 """
     if style == "meme":
         return f"""
-FORMAT: SINGLE NARRATOR, MEME ENERGY, 5 scenes. Flavor: {FLAVORS[flavor]}
+FORMAT: SINGLE NARRATOR, MEME ENERGY, 5 scenes.
+DELIVERY ATTITUDE (this is HOW the narrator sounds; never write it as a line): {FLAVORS[flavor]}
 1 (max 11 words): the funniest possible hook, a reaction a normal person would have.
 2-4 (10-18 words each): jokes and reactions, each tied to ONE real fact from the article.
 5 (18 words): punchline that echoes the hook, then ask viewers a
@@ -351,7 +352,7 @@ ARTICLE TEXT:
 
 Return ONLY JSON:
 {{"title":"","hook_text":"","caption_body":"",
-"scenes":[{{"speaker":"A","voice":"","view":"detail","photo_hint":"","image_search":""}}]}}
+"scenes":[{{"speaker":"A","voice":"<the full sentence spoken out loud, at least 6 words>","view":"detail","photo_hint":"","image_search":""}}]}}
 """
     data = ns["gemini_json"](
         prompt, temperature=0.9 if style in ("meme", "ai") else 0.8,
@@ -363,11 +364,19 @@ Return ONLY JSON:
     valid = {"front", "back", "detail", "wrist", "people",
              "workshop", "historical", "environment"}
     first_max = 20  # never chop the hook mid-sentence
+    seen_voices = set()
     for i, sc in enumerate(data["scenes"]):
         voice = limit_scene(sanitize(sc.get("voice", "")),
                             max_words=first_max if i == 0 else 30)
         if not voice or is_bad(voice):
             return None
+        key = re.sub(r"[^a-z ]", "", voice.lower()).strip()
+        if len(voice.split()) < 3 or any(
+                key and key in re.sub(r"[^a-z ]", "", f.lower())
+                for f in FLAVORS.values()) or key in seen_voices:
+            ns["log"].warning("Rejected bad scene line %r, retrying", voice)
+            return None
+        seen_voices.add(key)
         sc["voice"] = voice
         sc["photo_hint"] = clean_text(sc.get("photo_hint", ""))
         sc["image_search"] = clean_text(sc.get("image_search", ""))
