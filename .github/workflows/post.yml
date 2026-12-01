@@ -81,6 +81,7 @@ jobs:
           TTS_RATE: "+3%"
           TTS_PITCH: "-2Hz"
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
           GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
           PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
@@ -94,7 +95,11 @@ jobs:
           git config user.name "chrono-bot"
           git config user.email "chrono-bot@users.noreply.github.com"
           git add -f reels/used_articles.json || true
-          git diff --cached --quiet || (git commit -m "update used articles" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "update used articles"
+            git pull --rebase --autostash origin main
+            git push origin main
+          fi
 
       - name: Upload artifact
         if: always()
