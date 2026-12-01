@@ -2396,10 +2396,14 @@ def metadata_score(item, article, research, scene):
 
     known_brands = (
         "rolex", "cartier", "omega", "tudor",
-        "seiko", "citizen", "casio", "fossil",
-        "tag heuer", "patek philippe",
+        "seiko", "grand seiko", "citizen", "casio", "fossil",
+        "tag heuer", "heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
         "longines", "iwc", "breitling", "anoma",
+        "alpina", "frederique constant", "atelier wen",
+        "hanhart", "nomos", "oris", "sinn", "tissot",
+        "blancpain", "breguet", "zenith", "panerai",
+        "richard mille", "jaeger-lecoultre", "piaget",
     )
 
     for other_brand in known_brands:
@@ -2905,7 +2909,7 @@ def download_scene_image(
         )
         return url
 
-    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 45):
+    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 55):
         url, raw, origin = best_identity_unverified
         compose_photo(
             load_image_bytes(raw),
@@ -3794,6 +3798,13 @@ def publish_reel_to_instagram(video_url, caption):
         timeout=40,
     )
 
+    if not publish.ok:
+        log.error(
+            "Instagram media_publish failed (%s): %s",
+            publish.status_code,
+            publish.text,
+        )
+
     publish.raise_for_status()
 
     log.info(
@@ -3917,13 +3928,18 @@ def choose_article(
     if not non_picked:
         raise RuntimeError("No articles found.")
 
-    clean_pool = [
+    filtered_pool = [
         c for c in non_picked
         if not is_blocked_niche_text(
             f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}"
         )
-        or (query and query in f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower())
-    ] or non_picked
+        or (
+            query
+            and query
+            in f"{c.get('title', '')} {c.get('summary', '')} {c.get('url', '')}".lower()
+        )
+    ]
+    clean_pool = filtered_pool or non_picked
 
     fresh_pool = [c for c in clean_pool if c.get("url") not in used]
     ranked = sorted(
@@ -4207,3 +4223,4 @@ def main():
 import viral; viral.install(globals())
 if __name__ == "__main__":
     main()
+```[cite: 1]
