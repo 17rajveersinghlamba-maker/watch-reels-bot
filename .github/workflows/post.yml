@@ -115,7 +115,9 @@ jobs:
           PUBLISH: ${{ github.event.inputs.publish || 'true' }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
-          FALLBACK_BASE_URL: "https://openrouter.ai/api/v1"
+          FALLBACK_BASE_URL: "https://api.groq.com/openai/v1"
+          FALLBACK_TEXT_MODEL: "openai/gpt-oss-120b"
+          FALLBACK_VISION_MODEL: "qwen/qwen3.6-27b"
           TTS_VOICE: en-US-AndrewNeural
           TTS_RATE: "+3%"
           TTS_PITCH: "-2Hz"
