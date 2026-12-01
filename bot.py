@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""THE CHRONO ARCHIVE — Research-first watch Reel generator (IG virality tuned)."""
+"""THE CHRONO ARCHIVE — Research-first watch Reel generator."""
 
 import base64
 from datetime import datetime, timezone
@@ -63,16 +63,12 @@ PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
-# Multi-source watch publication feeds (RSS/Atom) + discovery pages
 WATCH_RSS_FEEDS = [
     ("Hodinkee", "https://www.hodinkee.com/articles/rss.xml"),
     ("Hodinkee", "https://www.hodinkee.com/feed"),
     ("Fratello", "https://www.fratellowatches.com/feed/"),
     ("Worn & Wound", "https://wornandwound.com/feed/"),
     ("Monochrome", "https://monochrome-watches.com/feed/"),
-    ("Gear Patrol", "https://www.gearpatrol.com/watches/feed/"),
-    ("Revolution", "https://revolutionwatch.com/feed/"),
-    ("Time and Tide", "https://timeandtidewatches.com/feed/"),
 ]
 
 WATCH_DISCOVERY_PAGES = [
@@ -87,9 +83,6 @@ WATCH_DOMAINS = (
     "fratellowatches.com",
     "wornandwound.com",
     "monochrome-watches.com",
-    "gearpatrol.com",
-    "revolutionwatch.com",
-    "timeandtidewatches.com",
 )
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
@@ -124,10 +117,10 @@ LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 MAX_ARTICLE_TEXT = 18000
 MAX_IMAGES_PER_SCENE = 50
-MAX_JUDGED_PER_SCENE = 20
+MAX_JUDGED_PER_SCENE = 8
 VISION_MIN_SCORE = 72
 
-# Blocked niche/over-repeated topics to keep feeds fresh and diverse
+# Excluded over-repeated niche subjects unless explicitly queried
 BLOCKED_TOPICS = (
     "enamel",
     "enamel dial",
@@ -139,40 +132,6 @@ BLOCKED_TOPICS = (
     "porchet",
     "sound in the mist",
     "simon brette",
-)
-
-# High-appeal horology subjects to prioritize when no explicit topic is given
-HIGH_APPEAL_KEYWORDS = (
-    "rolex",
-    "patek philippe",
-    "audemars piguet",
-    "omega",
-    "cartier",
-    "tudor",
-    "grand seiko",
-    "seiko",
-    "vacheron constantin",
-    "jaeger-lecoultre",
-    "iwc",
-    "breitling",
-    "zenith",
-    "tag heuer",
-    "longines",
-    "f.p. journe",
-    "a. lange",
-    "chronograph",
-    "gmt",
-    "diver",
-    "daytona",
-    "submariner",
-    "speedmaster",
-    "nautilus",
-    "royal oak",
-    "tank",
-    "reverso",
-    "auction",
-    "prototype",
-    "world record",
 )
 
 BAD_IMAGE_TERMS = (
@@ -244,7 +203,7 @@ AD_CONTAINER_TERMS = (
     "taboola",
 )
 
-GEMINI_DISABLED_FOR_RUN = False
+GEMINI_COOLDOWN_UNTIL = 0.0
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -382,7 +341,6 @@ def is_boilerplate_or_ad_text(text):
 
 
 def clean_article_text(text):
-    """Remove boilerplate and advertising while preserving article paragraphs."""
     paragraphs = []
 
     for paragraph in str(text or "").splitlines():
@@ -399,25 +357,16 @@ def clean_article_text(text):
     return "\n\n".join(paragraphs)[:MAX_ARTICLE_TEXT]
 
 
-def build_viral_caption(title, hook="", body_note="", source_name=""):
+def build_caption(title, source_name=""):
     clean_title = clean_text(title)
-    clean_hook = clean_text(hook)
-    clean_note = clean_text(body_note)
     clean_src = clean_text(source_name)
+    if clean_title and clean_src:
+        return f"{clean_title} — {clean_src}"
+    return clean_title or clean_src or "THE CHRONO ARCHIVE"
 
-    lines = []
-    if clean_hook:
-        lines.append(clean_hook)
-    if clean_note and clean_note.lower() not in clean_hook.lower():
-        lines.append(clean_note)
-    if clean_title:
-        lines.append(
-            f"Source: {clean_src} — {clean_title}" if clean_src else f"Full story: {clean_title}"
-        )
-    lines.append("Which detail stood out to you—dial, caliber, or price?")
-    lines.append("Save this for later & send it to a watch friend.")
-    lines.append("#watches #horology #watchcollector #luxurywatches #watchgeek #vintagewatches #chronoarchive")
-    return "\n\n".join(lines)[:2200]
+
+def _gemini_available():
+    return bool(GEMINI_KEY) and time.monotonic() >= GEMINI_COOLDOWN_UNTIL
 
 
 # ============================================================
@@ -430,7 +379,6 @@ def call_openai_compatible_fallback(
     timeout=35,
     images=None,
 ):
-    """Fallback to an OpenAI-compatible chat/completions endpoint (e.g. OpenRouter/Groq)."""
     if not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
@@ -518,8 +466,8 @@ def call_openai_compatible_fallback(
 
 
 def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
-    """Gemini JSON helper with fast failover to OpenAI-compatible fallback on 429/503/timeout."""
-    global GEMINI_DISABLED_FOR_RUN
+    """Gemini JSON helper with cooldown on quota limits and fallback support."""
+    global GEMINI_COOLDOWN_UNTIL
 
     effective_timeout = min(timeout, 30)
     parts = [{"text": prompt}]
@@ -538,7 +486,7 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
     quota_hits = 0
     transient_failures = 0
 
-    if GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN:
+    if _gemini_available():
         for model in MODELS:
             try:
                 response = SESSION.post(
@@ -625,9 +573,9 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
                 continue
 
         if MODELS and quota_hits >= len(MODELS):
-            GEMINI_DISABLED_FOR_RUN = True
+            GEMINI_COOLDOWN_UNTIL = time.monotonic() + 45.0
 
-    if transient_failures > 0 or not GEMINI_KEY or GEMINI_DISABLED_FOR_RUN:
+    if transient_failures > 0 or not _gemini_available():
         fallback_result = call_openai_compatible_fallback(
             prompt,
             temperature=temperature,
@@ -641,7 +589,7 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
 
 
 # ============================================================
-# MULTI-SOURCE ARTICLE SCRAPER & DEDUPLICATION HISTORY
+# ARTICLE SCRAPER & DEDUPLICATION HISTORY
 # ============================================================
 
 def _is_watch_article_link(url):
@@ -661,7 +609,6 @@ def _is_watch_article_link(url):
     ):
         return False
 
-    # Accept date-based article URLs or multi-segment watch editorial slugs
     if re.search(r"/20\d{2}/\d{1,2}/", path):
         return True
 
@@ -884,9 +831,7 @@ class ArticleParser(HTMLParser):
         if self.block_stack:
             if tag in self.block_stack:
                 index = len(self.block_stack) - 1 - (
-                    self.skip_stack[::-1].index(tag)
-                    if tag in self.skip_stack
-                    else self.block_stack[::-1].index(tag)
+                    self.block_stack[::-1].index(tag)
                 )
                 self.block_stack = self.block_stack[:index]
             return
@@ -992,11 +937,6 @@ def save_used(url, subject="", source_name=""):
     )
 
 
-def _matches_high_appeal(blob):
-    text = str(blob or "").lower()
-    return any(term in text for term in HIGH_APPEAL_KEYWORDS)
-
-
 def _infer_source_name(url, fallback=""):
     if fallback:
         return fallback
@@ -1006,9 +946,6 @@ def _infer_source_name(url, fallback=""):
         "fratellowatches.com": "Fratello",
         "wornandwound.com": "Worn & Wound",
         "monochrome-watches.com": "Monochrome",
-        "gearpatrol.com": "Gear Patrol",
-        "revolutionwatch.com": "Revolution",
-        "timeandtidewatches.com": "Time and Tide",
     }
     for domain, label in mapping.items():
         if domain in host:
@@ -1020,7 +957,6 @@ def _parse_feed_entries(xml_bytes, source_name):
     entries = []
     root = ET.fromstring(xml_bytes)
 
-    # RSS 2.0 <item>
     for item in root.findall(".//item"):
         title = clean_text(item.findtext("title"))
         link = (item.findtext("link") or "").strip()
@@ -1037,15 +973,20 @@ def _parse_feed_entries(xml_bytes, source_name):
                 "source": source_name,
             })
 
-    # Atom <entry>
     atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
-    for entry in root.findall(".//atom:entry", atom_ns) + root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+    for entry in (
+        root.findall(".//atom:entry", atom_ns)
+        + root.findall(".//{http://www.w3.org/2005/Atom}entry")
+    ):
         title = clean_text(
             entry.findtext("atom:title", namespaces=atom_ns)
             or entry.findtext("{http://www.w3.org/2005/Atom}title")
         )
         link = ""
-        for link_el in entry.findall("atom:link", atom_ns) + entry.findall("{http://www.w3.org/2005/Atom}link"):
+        for link_el in (
+            entry.findall("atom:link", atom_ns)
+            + entry.findall("{http://www.w3.org/2005/Atom}link")
+        ):
             href = (link_el.attrib.get("href") or "").strip()
             rel = (link_el.attrib.get("rel") or "alternate").strip()
             if href and rel in ("alternate", ""):
@@ -1084,26 +1025,20 @@ def fetch_candidates():
             if not response.ok:
                 continue
 
-            parsed_items = _parse_feed_entries(response.content, source_name)
-            added_for_source = 0
-            for item in parsed_items:
+            for item in _parse_feed_entries(response.content, source_name):
                 link = item["url"]
                 if link and link not in seen:
                     seen.add(link)
                     candidates.append(item)
-                    added_for_source += 1
                     per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
                     if per_source_counts[source_name] >= 18:
                         break
-
-            if added_for_source:
-                log.info("Feed %s (%s): +%d candidates", source_name, feed_url, added_for_source)
 
         except Exception as exc:
             log.warning("RSS error (%s): %s", feed_url, exc)
 
     for source_name, page_url in WATCH_DISCOVERY_PAGES:
-        if per_source_counts.get(source_name, 0) >= 12:
+        if per_source_counts.get(source_name, 0) >= 18:
             continue
         try:
             response = SESSION.get(
@@ -1116,7 +1051,6 @@ def fetch_candidates():
             parser = ArticleParser(response.url)
             parser.feed(response.text)
 
-            added_for_page = 0
             for link in parser.links[:35]:
                 if link not in seen:
                     seen.add(link)
@@ -1126,13 +1060,9 @@ def fetch_candidates():
                         "summary": "",
                         "source": source_name,
                     })
-                    added_for_page += 1
                     per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
                     if per_source_counts[source_name] >= 18:
                         break
-
-            if added_for_page:
-                log.info("Discovery %s (%s): +%d links", source_name, page_url, added_for_page)
 
         except Exception as exc:
             log.warning("Discovery error (%s): %s", page_url, exc)
@@ -1149,7 +1079,6 @@ def fetch_candidates():
         )
     ]
 
-    # Interleave across publications so no single outlet dominates the pool
     buckets = {}
     bucket_order = []
     for cand in candidates:
@@ -1166,7 +1095,7 @@ def fetch_candidates():
             if i < len(buckets[src]):
                 interleaved.append(buckets[src][i])
 
-    return interleaved[:90]
+    return interleaved[:80]
 
 
 def scrape_article(candidate):
@@ -1189,15 +1118,9 @@ def scrape_article(candidate):
         )
 
         if len(body) < 200:
-            log.warning(
-                "Article body extraction was short; "
-                "using cleaned RSS summary if available."
-            )
-
             summary = clean_article_text(
                 candidate.get("summary", "")
             )
-
             if len(summary) > len(body):
                 body = summary
 
@@ -1245,7 +1168,7 @@ WATCH_BRANDS = (
     "Richard Mille", "F.P. Journe", "A. Lange & Söhne",
     "Hublot", "Chopard", "Piaget", "Girard-Perregaux",
     "Universal Genève", "Universal Geneve",
-    "Hamilton", "Bulova", "Timex", "Doxa",
+    "Hamilton", "Bulova", "Timex", "Doxa", "Anoma",
 )
 
 
@@ -1321,7 +1244,7 @@ def deterministic_research(article):
     for brand in found_brands[1:3]:
         search_terms.append(brand)
     if not search_terms:
-        search_terms.append("luxury watch article")
+        search_terms.append("watch article")
 
     return {
         "article_summary": summary or title,
@@ -1357,10 +1280,7 @@ def deterministic_research(article):
 def analyze_entire_article(article):
     fallback = deterministic_research(article)
 
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
-        log.warning(
-            "AI research unavailable; using deterministic article research."
-        )
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return fallback
 
     prompt = f"""
@@ -1415,9 +1335,6 @@ FULL ARTICLE TEXT:
     )
 
     if not research:
-        log.warning(
-            "Article analysis unavailable; using deterministic research."
-        )
         return fallback
 
     for key, default in {
@@ -1446,13 +1363,6 @@ FULL ARTICLE TEXT:
         if not clean_text(research.get(key)):
             research[key] = fallback[key]
 
-    log.info(
-        "Article research: brand=%s model=%s ref=%s",
-        research.get("brand"),
-        research.get("model"),
-        research.get("reference"),
-    )
-
     return research
 
 
@@ -1461,7 +1371,7 @@ FULL ARTICLE TEXT:
 # ============================================================
 
 def generate_script(article, research, topic_query=""):
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return fallback_script(article, research)
 
     focus = (
@@ -1470,26 +1380,21 @@ def generate_script(article, research, topic_query=""):
     )
 
     prompt = f"""
-Write a punchy, high-retention, factual horology Instagram Reel script.
+Write a factual, grounded horology Reel script.
 
 {focus}
 
-VIRALITY & RETENTION RULES:
+RULES:
 - Exactly 5 scenes.
-- 78-100 spoken words total (snappy pace, zero fluff).
-- Scene 1 is an immediate curiosity or pattern-interrupt hook, maximum 11 words. Lead with a concrete detail, surprising number, rare quirk, or sharp tension—never a slow throat-clearing intro.
-- Scenes 2-4 build momentum with tight, concrete article facts and visual shifts.
-- Scene 5 lands a sharp payoff, collector takeaway, or open debate grounded in the article.
-- Each scene should be 12-20 words, except scene 1 may be shorter.
-- Short, natural spoken sentences that sound effortless out loud.
-- No invented facts or specifications.
+- 78-100 spoken words total.
+- Scene 1 hook: maximum 11 words.
+- Scenes 2-5: 14-19 words each.
+- Short, natural spoken sentences.
+- Strictly grounded in the article; never invent facts or specifications.
 - Do not include advertisements or unrelated marketing copy.
-- Avoid "timeless", "game changer", "testament to", "iconic", "elevate", "delve".
-- Include a curiosity-driving, save/share-worthy caption with a natural watch-community question.
 - photo_hint describes a literal image for that scene.
 - image_search must include exact brand/model/reference when relevant.
 - Match the visual to the narration.
-- Do not make every scene a watch-face close-up.
 - view must be front, back, detail, wrist, people, workshop,
   historical or environment.
 
@@ -1519,7 +1424,7 @@ Return ONLY JSON:
 
     data = gemini_json(
         prompt,
-        temperature=0.72,
+        temperature=0.35,
         timeout=30,
     )
 
@@ -1528,9 +1433,6 @@ Return ONLY JSON:
         or not isinstance(data.get("scenes"), list)
         or len(data["scenes"]) != 5
     ):
-        log.warning(
-            "AI script unavailable; using article-grounded fallback."
-        )
         return fallback_script(article, research)
 
     valid_views = {
@@ -1577,24 +1479,15 @@ Return ONLY JSON:
         or article["title"]
     )
 
-    raw_caption = clean_text(data.get("caption"))
-    hook_line = data["scenes"][0]["voice"] if data["scenes"] else ""
-    payoff_line = data["scenes"][-1]["voice"] if data["scenes"] else ""
-    if raw_caption and "#watches" in raw_caption.lower():
-        data["caption"] = raw_caption[:2200]
-    else:
-        data["caption"] = build_viral_caption(
-            data["title"],
-            hook=raw_caption or hook_line,
-            body_note=payoff_line,
-            source_name=article.get("source", ""),
-        )
+    data["caption"] = (
+        clean_text(data.get("caption"))
+        or build_caption(data["title"], article.get("source", ""))
+    )[:2200]
 
     return data
 
 
 def fallback_script(article, research=None):
-    """Five-scene factual fallback that never narrates advertising or boilerplate."""
     research = research or deterministic_research(article)
 
     text = clean_article_text(article.get("text", ""))
@@ -1647,7 +1540,7 @@ def fallback_script(article, research=None):
 
     body_pool = []
     for sentence in sentences:
-        cleaned = limit_scene(sentence, max_words=20)
+        cleaned = limit_scene(sentence, max_words=19)
         if cleaned and cleaned not in body_pool and cleaned != hook:
             body_pool.append(cleaned)
         if len(body_pool) == 4:
@@ -1656,15 +1549,15 @@ def fallback_script(article, research=None):
     while len(body_pool) < 4:
         if len(body_pool) == 0:
             body_pool.append(
-                limit_scene(f"This story covers {title}.", max_words=20)
+                limit_scene(f"This story covers {title}.", max_words=19)
             )
         elif identity and len(body_pool) == 1:
             body_pool.append(
-                limit_scene(f"The focus is on {identity}.", max_words=20)
+                limit_scene(f"The focus is on {identity}.", max_words=19)
             )
         else:
             body_pool.append(
-                "Key design and collector details come straight from the feature."
+                "Details come directly from the published article."
             )
 
     selected = [hook] + body_pool[:4]
@@ -1682,7 +1575,7 @@ def fallback_script(article, research=None):
         "watch dial and case detail",
         "editorial historical watch photograph",
         "watch caseback and movement",
-        "watch auction editorial photograph",
+        "watch editorial photograph",
     ]
 
     scenes = []
@@ -1708,12 +1601,7 @@ def fallback_script(article, research=None):
 
     return {
         "title": title[:80],
-        "caption": build_viral_caption(
-            title,
-            hook=hook,
-            body_note=selected[-1],
-            source_name=article.get("source", ""),
-        ),
+        "caption": build_caption(title, article.get("source", "")),
         "scenes": scenes,
     }
 
@@ -1777,7 +1665,6 @@ def build_scene_query(article, research, scene):
 
 
 def build_scene_queries(article, research, scene):
-    """Prioritize exact identity searches and clean visual queries."""
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
     reference = clean_text(research.get("reference", ""))
@@ -1908,10 +1795,6 @@ def ddg_image_search(query, limit=8):
             )
 
         if not match:
-            log.warning(
-                "DDG image token not found: %s",
-                query,
-            )
             return results
 
         response = SESSION.get(
@@ -2020,18 +1903,27 @@ def search_scene_images(article, research, scene):
         reverse=True,
     )
 
-    log.info(
-        "Scene search found %d unique candidates from %d queries",
-        len(candidates),
-        len(queries),
-    )
-
     return candidates[:MAX_IMAGES_PER_SCENE]
 
 
 # ============================================================
-# IMAGE FILTERING + GEMINI VISUAL JUDGE
+# IMAGE FILTERING + VISION JUDGE
 # ============================================================
+
+def _matches_target_identity(item, research):
+    blob = f"{clean_text(item.get('meta', '')).lower()} {str(item.get('url', '')).lower()}"
+    brand = clean_text(research.get("brand", "")).lower()
+    model = clean_text(research.get("model", "")).lower()
+    reference = clean_text(research.get("reference", "")).lower()
+
+    if reference and reference in blob:
+        return True
+    if model and len(model) >= 3 and model in blob:
+        return True
+    if brand and brand in blob:
+        return True
+    return not (brand or model or reference)
+
 
 def metadata_score(item, article, research, scene):
     meta = clean_text(
@@ -2039,6 +1931,7 @@ def metadata_score(item, article, research, scene):
     ).lower()
 
     url = item.get("url", "").lower()
+    blob = f"{meta} {url}"
     source = clean_text(
         item.get("source", "")
     ).lower()
@@ -2064,13 +1957,13 @@ def metadata_score(item, article, research, scene):
     if item.get("search_query") == "article image":
         score += 45
 
-    if reference and reference in meta:
+    if reference and reference in blob:
         score += 100
 
-    if brand and brand in meta:
-        score += 35
+    if brand and brand in blob:
+        score += 45
 
-    if model and model in meta:
+    if model and model in blob:
         score += 45
 
     if reference:
@@ -2112,17 +2005,20 @@ def metadata_score(item, article, research, scene):
         "seiko", "citizen", "casio", "fossil",
         "tag heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
-        "longines", "iwc", "breitling",
+        "longines", "iwc", "breitling", "anoma",
     )
 
     for other_brand in known_brands:
         if (
-            other_brand in meta
+            other_brand in blob
             and brand
             and other_brand not in brand
             and brand not in other_brand
         ):
-            score -= 40
+            score -= 120
+
+    if brand and brand not in blob:
+        score -= 50
 
     return score
 
@@ -2145,7 +2041,8 @@ def is_mostly_white_cutout(image):
         Image.Resampling.BILINEAR,
     )
 
-    pixels = list(small.getdata())
+    data_fn = getattr(small, "get_flattened_data", small.getdata)
+    pixels = list(data_fn())
 
     bright = sum(
         1
@@ -2358,7 +2255,7 @@ def judge_image_with_gemini(
     research,
     scene,
 ):
-    if not (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+    if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         return None
 
     try:
@@ -2501,8 +2398,9 @@ def download_scene_image(
     best = None
     best_score = -1
     best_reason = ""
-    best_unverified = None
-    best_unverified_score = -1
+    best_identity_unverified = None
+    best_identity_unverified_score = -1
+    vision_was_used = False
 
     max_judged = min(
         MAX_JUDGED_PER_SCENE,
@@ -2551,11 +2449,11 @@ def download_scene_image(
             if url in used_urls:
                 meta_pts -= 25
 
-            if meta_pts > best_unverified_score:
-                best_unverified_score = meta_pts
-                best_unverified = (url, raw, item.get("search_query", ""))
+            if _matches_target_identity(item, research) and meta_pts > best_identity_unverified_score:
+                best_identity_unverified_score = meta_pts
+                best_identity_unverified = (url, raw, item.get("search_query", ""))
 
-            if (GEMINI_KEY and not GEMINI_DISABLED_FOR_RUN) or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
+            if _gemini_available() or (FALLBACK_API_KEY and FALLBACK_BASE_URL):
                 candidate_path = output.with_name(
                     f"candidate_{seed}_{index}.jpg"
                 )
@@ -2574,6 +2472,7 @@ def download_scene_image(
                 candidate_path.unlink(missing_ok=True)
 
                 if verdict is not None:
+                    vision_was_used = True
                     score = int(verdict.get("score", 0))
                     reason = verdict.get("reason", "")
 
@@ -2582,21 +2481,13 @@ def download_scene_image(
                         "reason": reason,
                     }
 
-                    log.info(
-                        "CANDIDATE %d/%d: score=%d %s",
-                        index,
-                        max_judged,
-                        score,
-                        reason,
-                    )
-
                     adj_score = score - (8 if url in used_urls else 0)
                     if adj_score > best_score:
                         best_score = adj_score
                         best = (url, raw)
                         best_reason = reason
 
-                    if best_score >= 96:
+                    if best_score >= 92:
                         break
 
         except Exception as exc:
@@ -2620,8 +2511,8 @@ def download_scene_image(
         )
         return url
 
-    if best_unverified:
-        url, raw, origin = best_unverified
+    if best_identity_unverified and (not vision_was_used or best_identity_unverified_score >= 45):
+        url, raw, origin = best_identity_unverified
         compose_photo(
             load_image_bytes(raw),
             output,
@@ -2629,17 +2520,39 @@ def download_scene_image(
         )
         used_urls.add(url)
         log.warning(
-            "Using best candidate (%s, meta_score=%d) for scene %d: %s",
+            "Using identity-matched candidate (%s, meta_score=%d) for scene %d: %s",
             origin,
-            best_unverified_score,
+            best_identity_unverified_score,
             seed,
             url[:140],
         )
         return url
 
-    log.error(
-        "No usable image found for scene. Using designed backdrop."
-    )
+    verified_reuse = [
+        (u, info)
+        for u, info in verified_cache.items()
+        if info.get("score", 0) >= VISION_MIN_SCORE
+    ]
+    if verified_reuse:
+        verified_reuse.sort(key=lambda pair: pair[1].get("score", 0), reverse=True)
+        reuse_url, reuse_info = verified_reuse[0]
+        try:
+            resp = SESSION.get(reuse_url, timeout=20)
+            if resp.ok and len(resp.content) >= 12000:
+                compose_photo(
+                    load_image_bytes(resp.content),
+                    output,
+                    variant=seed % 5,
+                )
+                log.warning(
+                    "Reusing verified scene image (score=%d) for scene %d instead of unverified/wrong watch",
+                    reuse_info.get("score", 0),
+                    seed,
+                )
+                return reuse_url
+        except Exception:
+            pass
+
     make_backdrop(output, seed)
     return ""
 
@@ -2649,7 +2562,6 @@ def download_scene_image(
 # ============================================================
 
 def _parse_vtt_or_srt_cues(subtitle_path):
-    """Parse WebVTT or SRT cue timings into [(start_sec, end_sec, text), ...]."""
     if not subtitle_path or not Path(subtitle_path).exists():
         return []
 
@@ -2762,10 +2674,6 @@ def tts_mp3(text, output, timings_out=None):
     if timings_out is not None:
         timings_out.clear()
 
-    log.error(
-        "TTS failed; creating silent audio fallback."
-    )
-
     run([
         "ffmpeg",
         "-y",
@@ -2845,7 +2753,6 @@ def ass_time(seconds):
 
 
 def _wrap_chunk_to_safe_box(chunk, font, max_width_px):
-    """Wrap words so no line ever exceeds max_width_px (staying strictly inside safe margins)."""
     words = [w for w in str(chunk or "").split() if w]
     if not words:
         return []
@@ -2915,7 +2822,6 @@ def caption_chunks(text, max_words=3, font=None, max_width_px=820):
 
 
 def _align_chunks_to_voiceover(chunks, duration, cues=None):
-    """Map caption chunks onto actual TTS cue timestamps so captions match voiceover."""
     total_dur = max(0.2, float(duration))
     n = len(chunks)
     if n == 0:
@@ -3532,20 +3438,16 @@ def choose_article(
 
         value = 0
 
-        # Rotate away from the immediately preceding publication to diversify feeds
         if last_source and source_name == last_source:
-            value -= 75
+            value -= 70
         elif source_name and source_name not in {s.lower() for s in recent_sources[-3:]}:
-            value += 45
+            value += 40
 
         if is_blocked_niche_text(blob):
             if query and query in blob:
                 value += 20
             else:
                 value -= 2500
-
-        if _matches_high_appeal(blob):
-            value += 65
 
         if query and query in blob:
             value += 140
@@ -3591,7 +3493,7 @@ def choose_article(
         reverse=True,
     )
 
-    top_slice = ranked[:min(6, len(ranked))]
+    top_slice = ranked[:min(5, len(ranked))]
     return random.choice(top_slice)
 
 
@@ -3609,30 +3511,15 @@ def build_single_reel(
 
     article = scrape_article(candidate)
     source_name = article.get("source") or _infer_source_name(article.get("url", ""))
+    article["source"] = source_name
 
     if article.get("url"):
         picked_urls.add(article["url"])
-        save_used(
-            article["url"],
-            subject=article.get("title", ""),
-            source_name=source_name,
-        )
 
     if len(article.get("text", "")) < 200:
         log.warning(
             "Article is short; proceeding with available content."
         )
-
-    log.info("=" * 70)
-    log.info("READING AND ANALYZING FULL ARTICLE")
-    log.info("SOURCE: %s", source_name)
-    log.info("TITLE: %s", article["title"])
-    log.info("URL: %s", article["url"])
-    log.info(
-        "ARTICLE TEXT LENGTH: %d",
-        len(article.get("text", "")),
-    )
-    log.info("=" * 70)
 
     research = analyze_entire_article(article)
 
@@ -3659,19 +3546,6 @@ def build_single_reel(
             ensure_ascii=False,
         ),
         encoding="utf-8",
-    )
-
-    log.info("ARTICLE ANALYSIS COMPLETE")
-    log.info(
-        "SUBJECT: %s",
-        research.get("primary_subject"),
-    )
-
-    log.info(
-        "WATCH: %s %s %s",
-        research.get("brand"),
-        research.get("model"),
-        research.get("reference"),
     )
 
     script = generate_script(
@@ -3708,23 +3582,8 @@ def build_single_reel(
             scene.get("voice") or ""
         ).strip()
 
-        hint = clean_text(
-            scene.get("photo_hint", "")
-        )
-
-        search_query = clean_text(
-            scene.get("image_search", "")
-        )
-
         if not voice:
             voice = article["title"]
-
-        log.info("=" * 60)
-        log.info("SCENE %d/5", index)
-        log.info("VOICE: %s", voice)
-        log.info("VISUAL: %s", hint)
-        log.info("SEARCH: %s", search_query)
-        log.info("=" * 60)
 
         mp3 = scene_dir / f"scene_{index}.mp3"
         jpg = scene_dir / f"scene_{index}.jpg"
