@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 W, H = 1080, 1920
 
 S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
-     "style": "viral", "ep": 0, "pool": [], "bk": 0, "flavor": ""}
+     "style": "viral", "ep": 0, "pool": [], "bk": 0, "flavor": "", "quota_dead": False}
 
 BRAND_TAGS = {
     "Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
@@ -578,12 +578,14 @@ def install(ns):
         flavor = _pick_flavor() if style == "meme" else ""
         S["flavor"] = flavor
         data = None
-        for attempt in range(4):
+        for attempt in range(3):
+            if S["quota_dead"]:
+                break
             ns["GEMINI_COOLDOWN_UNTIL"] = 0.0
             data = _script(ns, article, research, topic_query, style, flavor)
             if data:
                 break
-            if attempt < 3:
+            if attempt < 2 and not S["quota_dead"]:
                 ns["log"].warning("Script attempt %d failed, retrying in 20s",
                                   attempt + 1)
                 time.sleep(20)
@@ -704,7 +706,10 @@ def install(ns):
         later calls stop wasting a second on it."""
         def emit(self, record):
             try:
-                m = re.search(r"quota/rate limit on (\S+?):", record.getMessage())
+                msg = record.getMessage()
+                if "PerDay" in msg or "per day" in msg:
+                    S["quota_dead"] = True
+                m = re.search(r"quota/rate limit on (\S+?):", msg)
                 models = ns.get("MODELS")
                 if m and isinstance(models, list) and m.group(1) in models:
                     models.remove(m.group(1))
@@ -716,6 +721,22 @@ def install(ns):
         ns["log"].addHandler(_Demote())
     except Exception:
         pass
+
+    orig_parser = ns.get("ArticleParser")
+    if orig_parser:
+        class SafeArticleParser(orig_parser):
+            def feed(self, data):
+                super().feed(data)
+                try:
+                    self.paragraphs = [x for x in self.paragraphs
+                                       if isinstance(x, str)]
+                    self.images = [x for x in self.images
+                                   if isinstance(x, dict)]
+                    self.links = [x for x in self.links
+                                  if isinstance(x, str)]
+                except Exception:
+                    pass
+        ns["ArticleParser"] = SafeArticleParser
 
     orig_ddg = ns["ddg_image_search"]
     ddg_cache = {}
@@ -734,4 +755,4 @@ def install(ns):
     ns["choose_article"] = choose_article
     ns["write_ass"] = write_ass
     ns["TTS_RATE"] = "+5%"
-    ns["MAX_JUDGED_PER_SCENE"] = 5  # fewer vision calls = fewer free-tier 429s
+    ns["MAX_JUDGED_PER_SCENE"] = 3  # fewer vision calls = fewer free-tier 429s
