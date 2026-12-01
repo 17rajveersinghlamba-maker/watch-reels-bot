@@ -15,9 +15,11 @@ hashtags, clean studio cutouts for white-background shots, punch-in on
 repeated photos, viral-leaning story picking, fewer vision-judge calls.
 """
 
+import logging
 import os
 import random
 import re
+import time
 import textwrap
 from pathlib import Path
 
@@ -320,6 +322,66 @@ Return ONLY JSON:
     return data
 
 
+
+def _local_script(ns, article, research, style):
+    """No-AI backup that still makes sense: a plain hook, the 3 most
+    concrete real sentences from the article, then a debate question."""
+    clean_text = ns["clean_text"]
+    limit_scene = ns["limit_scene"]
+    is_bad = ns["is_boilerplate_or_ad_text"]
+    text = ns["clean_article_text"](article.get("text", ""))
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x)
+    if len(subject) > 40 or not subject:
+        subject = ""
+    hot = ("first", "only", "never", "rare", "limited", "sold", "record",
+           "price", "million", "launch", "new", "cheap", "lightweight")
+    scored = []
+    for i, sent in enumerate(re.split(r"(?<=[.!?])\s+", text)):
+        sent = clean_text(re.sub(r"\s+([.,!?])", r"\1",
+                                 re.sub(r"\([^)]*\)", "", sent)))
+        if not 40 <= len(sent) <= 220 or is_bad(sent):
+            continue
+        low = " " + sent.lower() + " "
+        if any(w in low for w in (" i ", " we ", " our ", " my ")):
+            continue
+        pts = 2 * bool(re.search(r"\d", sent)) + sum(w in low for w in hot)
+        scored.append((-pts, i, sent))
+    picks = [x[2] for x in sorted(sorted(scored)[:3], key=lambda t: t[1])]
+    while len(picks) < 3:
+        picks.append("The details come straight from the published review.")
+    picks = [limit_scene(x, max_words=20) for x in picks]
+    what = f"the {subject}" if subject else "this watch"
+    if style == "convo":
+        lines = [f"Wait, what even is {what}?", picks[0],
+                 "Okay, that's actually kind of interesting.", picks[1],
+                 "Fine, I'd wear it. Would you?"]
+        spk = ["A", "B", "A", "B", "A"]
+    elif style == "meme":
+        lines = [f"Bro, what even is {what}?", picks[0], picks[1], picks[2],
+                 "So, valid or cooked?"]
+        spk = ["A"] * 5
+    else:
+        lines = [f"Have you ever seen {what}?", picks[0], picks[1], picks[2],
+                 "So would you wear it, or pass?"]
+        spk = ["A"] * 5
+    base = ns["fallback_script"](article, research)
+    for i, sc in enumerate(base["scenes"][:5]):
+        sc["voice"] = lines[i]
+        sc["speaker"] = spk[i]
+    hook_text = " ".join(lines[0].upper().split()[:6]).rstrip(".,!?")
+    base["hook_text"] = hook_text
+    base["style"] = style
+    base["caption"] = (
+        f"{lines[0]}\n\n{lines[4]}\n\n"
+        "Send this to a friend who is into watches (or isn't, yet).\n"
+        "Follow @chrono_archivist for a new watch story every day.\n\n"
+        f"Source: {article.get('source', '')}\n\n"
+        f"{' '.join(_hashtags(research))}"
+    )[:2200]
+    return base
+
 # ------------------------------------------------------------------
 # install
 # ------------------------------------------------------------------
@@ -344,12 +406,21 @@ def install(ns):
         except Exception:
             pass
         flavor = _pick_flavor() if style == "meme" else ""
-        data = _script(ns, article, research, topic_query, style, flavor)
-        if not data:
-            fb = "meme" if style == "meme" else "human"
-            ns["VOICE_STYLE"] = fb
-            S["style"] = fb
-            return orig_gen(article, research, topic_query, fb)
+        data = None
+        for attempt in range(4):
+            ns["GEMINI_COOLDOWN_UNTIL"] = 0.0
+            data = _script(ns, article, research, topic_query, style, flavor)
+            if data:
+                break
+            if attempt < 3:
+                ns["log"].warning("Script attempt %d failed, retrying in 20s",
+                                  attempt + 1)
+                time.sleep(20)
+        if data:
+            ns["log"].info("SCRIPT SOURCE: AI (%s)", style)
+        else:
+            ns["log"].warning("SCRIPT SOURCE: LOCAL BACKUP (AI unavailable)")
+            data = _local_script(ns, article, research, style)
         ns["VOICE_STYLE"] = style
         S["hook"] = data.get("hook_text", "")
         S["speakers"] = [sc["speaker"] for sc in data["scenes"]]
@@ -456,6 +527,34 @@ def install(ns):
         if s != orig_s:
             path.write_text(s, encoding="utf-8")
 
+    class _Demote(logging.Handler):
+        """A model that just hit its quota goes to the back of the line, so
+        later calls stop wasting a second on it."""
+        def emit(self, record):
+            try:
+                m = re.search(r"quota/rate limit on (\S+?):", record.getMessage())
+                models = ns.get("MODELS")
+                if m and isinstance(models, list) and m.group(1) in models:
+                    models.remove(m.group(1))
+                    models.append(m.group(1))
+            except Exception:
+                pass
+
+    try:
+        ns["log"].addHandler(_Demote())
+    except Exception:
+        pass
+
+    orig_ddg = ns["ddg_image_search"]
+    ddg_cache = {}
+
+    def ddg_image_search(query, limit=8):
+        key = (query, limit)
+        if key not in ddg_cache:
+            ddg_cache[key] = orig_ddg(query, limit=limit)
+        return list(ddg_cache[key])
+
+    ns["ddg_image_search"] = ddg_image_search
     ns["generate_script"] = generate_script
     ns["tts_mp3"] = tts_mp3
     ns["compose_photo"] = compose_photo
