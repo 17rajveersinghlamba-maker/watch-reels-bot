@@ -2506,7 +2506,6 @@ def write_ass(text, duration, output):
         encoding="utf-8",
     )
 
-
 # ============================================================
 # VIDEO RENDERING
 # ============================================================
@@ -2788,12 +2787,29 @@ def concat_clips_with_xfade(
 
 def upload_release_asset(file_path):
     if not (GH_TOKEN and REPO):
+        log.warning("Skipping GitHub release upload: GH_TOKEN or REPO missing.")
         return ""
 
     path = Path(file_path)
 
     env = os.environ.copy()
     env["GH_TOKEN"] = GH_TOKEN
+
+    check_rel = run(
+        ["gh", "release", "view", "latest-reel", "--repo", REPO],
+        check=False,
+        env=env,
+    )
+    if check_rel.returncode != 0:
+        run(
+            [
+                "gh", "release", "create", "latest-reel",
+                "--repo", REPO,
+                "--title", "Latest Reel",
+                "--notes", "Automated Reel asset hosting",
+            ],
+            env=env,
+        )
 
     run([
         "gh",
@@ -2804,7 +2820,7 @@ def upload_release_asset(file_path):
         "--repo",
         REPO,
         "--clobber",
-    ], timeout=120)
+    ], timeout=120, env=env)
 
     return (
         f"https://github.com/{REPO}/releases/download/"
@@ -2823,8 +2839,12 @@ def publish_reel_to_instagram(video_url, caption):
         and IG_TOKEN
         and video_url
     ):
-        log.info(
-            "Instagram Reel publishing skipped."
+        log.warning(
+            "Instagram Reel publishing skipped (PUBLISH=%s, has_user=%s, has_token=%s, has_url=%s).",
+            PUBLISH,
+            bool(IG_USER_ID),
+            bool(IG_TOKEN),
+            bool(video_url),
         )
         return
 
@@ -3236,9 +3256,22 @@ def build_single_reel(
                 f"{PUBLIC_REEL_BASE_URL}/{filename}"
             )
 
+        log.info(
+            "Instagram publish attempt: user_id=%s hosted_url=%s",
+            IG_USER_ID,
+            hosted_url or "<empty>",
+        )
+
         publish_reel_to_instagram(
             hosted_url,
             caption,
+        )
+    else:
+        log.warning(
+            "Skipping Instagram publish: PUBLISH=%s has_user_id=%s has_token=%s",
+            PUBLISH,
+            bool(IG_USER_ID),
+            bool(IG_TOKEN),
         )
 
     log.info(
