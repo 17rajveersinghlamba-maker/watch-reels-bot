@@ -42,6 +42,16 @@ BRAND_TAGS = {
     "Panerai": "#panerai", "Hamilton": "#hamilton", "Casio": "#gshock",
     "Richard Mille": "#richardmille", "Hublot": "#hublot",
     "Blancpain": "#blancpain", "Breguet": "#breguet",
+    "Baume & Mercier": "#baumeetmercier", "Baume et Mercier": "#baumeetmercier",
+    "Oris": "#oris", "Nomos": "#nomos", "Citizen": "#citizenwatch",
+    "Orient": "#orientwatch", "Rado": "#rado", "Tissot": "#tissot",
+    "Montblanc": "#montblanc", "Baltic": "#balticwatches",
+    "Christopher Ward": "#christopherward", "Farer": "#farerwatches",
+    "Frederique Constant": "#frederiqueconstant", "Bell & Ross": "#bellross",
+    "Lange": "#alange", "Glashutte": "#glashutte", "Sinn": "#sinnuhren",
+    "Alba": "#albawatch", "Atelier Wen": "#atelierwen", "Swatch": "#swatch",
+    "Piaget": "#piaget", "Chopard": "#chopard", "Girard-Perregaux": "#girardperregaux",
+    "Universal Geneve": "#universalgeneve", "Ulysse Nardin": "#ulyssenardin",
 }
 
 CORE_TAGS = [
@@ -64,16 +74,34 @@ VIRAL_TERMS = {
 # helpers
 # ------------------------------------------------------------------
 
-def _hashtags(research):
+def _hashtags(research, article=None):
+    """Brand tags come from what the article actually talks about (title
+    counts 5x), so a story about one brand never gets another brand's tag."""
     tags = []
-    brands = [research.get("brand", "")] + [
-        w.get("brand", "") for w in (research.get("other_watches") or [])[:2]
-    ]
-    for b in brands:
-        t = BRAND_TAGS.get(str(b).strip())
-        if t and t not in tags:
-            tags.append(t)
+    if article:
+        title = str(article.get("title", "")).lower()
+        text = str(article.get("text", ""))[:6000].lower()
+        scored = []
+        for name, tag in BRAND_TAGS.items():
+            pat = r"(?<![a-z])" + re.escape(name.lower()) + r"(?![a-z])"
+            score = 5 * len(re.findall(pat, title)) + len(re.findall(pat, text))
+            if score >= 3 and tag not in [t for _, t in scored]:
+                scored.append((score, tag))
+        scored.sort(key=lambda x: -x[0])
+        tags = [t for _, t in scored[:2]]
+    else:
+        brands = [research.get("brand", "")]
+        for b in brands:
+            t = BRAND_TAGS.get(str(b).strip())
+            if t and t not in tags:
+                tags.append(t)
     return (tags[:2] + CORE_TAGS)[:11]
+
+
+def _kw(article):
+    """Keyword line for Instagram search: the real story headline."""
+    t = re.sub(r"\s+", " ", str(article.get("title", ""))).strip()
+    return f"Story: {t[:120]}\n" if len(t) > 8 else ""
 
 
 def _viral_bonus(candidate):
@@ -208,9 +236,17 @@ WRITE LIKE A SHARP COMEDY WRITER, NOT A BROCHURE:
 
 def _share(style):
     if style == "ai":
-        return ("Yes, an AI made this. Yes, it knows. "
-                "Tell the robot it's wrong in the comments, it can take it.")
-    return "Send this to a friend who is into watches (or isn't, yet)."
+        return random.choice([
+            "Yes, an AI made this. Yes, it knows. Tell the robot it's wrong in the comments, it can take it.",
+            "An AI wrote this about a watch it can never wear. Send it to a human who can.",
+            "The robot has spoken. Humans, overrule it in the comments.",
+        ])
+    return random.choice([
+        "Send this to the friend who would wear it (or the one who would roast it).",
+        "Send this to a friend who is into watches (or isn't, yet).",
+        "Save this for later, then send it to your watch friend.",
+        "Wear it or skip it? Settle it in the comments, then send this to a friend.",
+    ])
 
 
 FLAVORS = {
@@ -405,7 +441,7 @@ Return ONLY JSON:
         f"{hook_voice}\n\n{body}\n\n"
         f"{_share(style)}\n"
         "Follow @chrono_archivist for a new watch story every day.\n\n"
-        f"Source: {src}\n\n{' '.join(_hashtags(research))}"
+        f"{_kw(article)}Source: {src}\n\n{' '.join(_hashtags(research, article))}"
     )[:2200]
     return data
 
@@ -478,8 +514,8 @@ def _local_script(ns, article, research, style):
         f"{lines[0]}\n\n{lines[4]}\n\n"
         f"{_share(style)}\n"
         "Follow @chrono_archivist for a new watch story every day.\n\n"
-        f"Source: {article.get('source', '')}\n\n"
-        f"{' '.join(_hashtags(research))}"
+        f"{_kw(article)}Source: {article.get('source', '')}\n\n"
+        f"{' '.join(_hashtags(research, article))}"
     )[:2200]
     return base
 
@@ -550,6 +586,86 @@ def _polish(ns, path):
     finally:
         tmp.unlink(missing_ok=True)
     return False
+
+
+# ------------------------------------------------------------------
+# music: original synthesized bed (royalty-free, nothing to upload)
+# ------------------------------------------------------------------
+
+_PRESETS = [
+    [(57, (0, 3, 7, 10)), (53, (0, 4, 7, 11)), (60, (0, 4, 7, 11)), (55, (0, 4, 7, 10))],
+    [(48, (0, 4, 7, 11)), (57, (0, 3, 7, 10)), (53, (0, 4, 7, 11)), (55, (0, 4, 7, 10))],
+    [(50, (0, 3, 7, 10)), (58, (0, 4, 7, 11)), (53, (0, 4, 7)), (48, (0, 4, 7, 11))],
+]
+_ARP = [0, 2, 1, 3, 2, 1, 3, 2]
+_BED_CACHE = {}
+
+
+def _synth_bed(path, preset, bpm):
+    """Soft pad + warm bass + gentle plucks. Seamless loop (tails wrap)."""
+    import math
+    import struct
+    import wave
+    sr = 22050
+    beat = 60.0 / bpm
+    chord_len = int(8 * beat * sr)
+    n = chord_len * len(preset)
+    buf = [0.0] * n
+    tau = 2 * math.pi
+
+    def hz(m):
+        return 440.0 * 2 ** ((m - 69) / 12.0)
+
+    att, rel = int(1.1 * sr), int(1.0 * sr)
+    for ci, (root, ivs) in enumerate(preset):
+        start = ci * chord_len
+        total = chord_len + rel
+        for iv in ivs:
+            f = hz(root + iv + 12)
+            w1, w2, w3 = tau * f / sr, tau * f * 1.004 / sr, tau * f * 2 / sr
+            for k in range(total):
+                e = min(k / att, 1.0)
+                if k > chord_len:
+                    e *= max(0.0, 1.0 - (k - chord_len) / rel)
+                buf[(start + k) % n] += 0.05 * e * (
+                    math.sin(w1 * k) + 0.5 * math.sin(w2 * k)
+                    + 0.2 * math.sin(w3 * k))
+        fb = tau * hz(root - 12) / sr
+        for b in range(4):
+            s0 = start + int(b * 2 * beat * sr)
+            for k in range(int(1.6 * beat * sr)):
+                buf[(s0 + k) % n] += 0.20 * math.exp(-k / sr * 2.2) * math.sin(fb * k)
+        step = int(beat * 0.5 * sr)
+        notes = [root + iv + 24 for iv in ivs] + [root + ivs[0] + 36]
+        for j in range(16):
+            m = notes[_ARP[j % len(_ARP)] % len(notes)]
+            fp = tau * hz(m) / sr
+            s0 = start + j * step
+            for k in range(int(0.5 * sr)):
+                buf[(s0 + k) % n] += 0.07 * math.exp(-k / sr * 7.0) * math.sin(fp * k)
+    peak = max(abs(x) for x in buf) or 1.0
+    g = 0.9 / peak
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"".join(
+            struct.pack("<h", int(max(-1.0, min(1.0, x * g)) * 32767))
+            for x in buf))
+
+
+def _music_bed(ns, style):
+    fast = style in ("meme", "ai", "convo")
+    pi = random.randrange(len(_PRESETS))
+    key = (pi, fast)
+    work = Path(ns.get("WORK") or "work")
+    work.mkdir(parents=True, exist_ok=True)
+    path = work / f"bed_{pi}_{'f' if fast else 's'}.wav"
+    if key in _BED_CACHE and _BED_CACHE[key].exists():
+        return _BED_CACHE[key]
+    _synth_bed(path, _PRESETS[pi], 104 if fast else 80)
+    _BED_CACHE[key] = path
+    return path
 
 
 # ------------------------------------------------------------------
@@ -742,6 +858,22 @@ def install(ns):
             ddg_cache[key] = orig_ddg(query, limit=limit)
         return list(ddg_cache[key])
 
+    orig_music = ns.get("pick_local_music_track")
+
+    def pick_local_music_track():
+        track = orig_music() if orig_music else None
+        if track:  # your own files in music/ always win
+            return track
+        try:
+            t = _music_bed(ns, S["style"])
+            ns["log"].info("MUSIC: original synthesized bed %s", t.name)
+            return t
+        except Exception as exc:
+            ns["log"].warning("Music bed skipped: %s", exc)
+            return None
+
+    if orig_music:
+        ns["pick_local_music_track"] = pick_local_music_track
     ns["ddg_image_search"] = ddg_image_search
     ns["generate_script"] = generate_script
     ns["tts_mp3"] = tts_mp3
