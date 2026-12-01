@@ -16,6 +16,11 @@ on:
         description: "Optional topic or article URL (e.g. https://...)"
         type: string
         default: ""
+      voice_style:
+        description: "viral (default), standard, human or meme"
+        type: choice
+        options: [viral, standard, human, meme]
+        default: viral
       custom_audio:
         description: "Optional repo MP3 path (e.g. audio/take.mp3) or direct MP3 URL"
         type: string
@@ -99,9 +104,12 @@ jobs:
           CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
           REEL_COUNT: ${{ github.event.inputs.count || '1' }}
           TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
+          VOICE_STYLE: ${{ github.event.inputs.voice_style || 'viral' }}
           CUSTOM_AUDIO_PATH: ${{ steps.custom_audio_prep.outputs.audio_path || '' }}
           PUBLISH: ${{ github.event.inputs.publish || 'true' }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
+          FALLBACK_BASE_URL: "https://openrouter.ai/api/v1"
           TTS_VOICE: en-US-AndrewNeural
           TTS_RATE: "+3%"
           TTS_PITCH: "-2Hz"
