@@ -68,7 +68,7 @@ jobs:
       - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          pip install requests pillow edge-tts
+          pip install --upgrade requests pillow edge-tts gtts
 
       - name: Prepare custom MP3 if provided
         id: custom_audio_prep
@@ -118,7 +118,7 @@ jobs:
           FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
           FALLBACK_BASE_URL: "https://api.groq.com/openai/v1"
           FALLBACK_TEXT_MODEL: "openai/gpt-oss-120b"
-          FALLBACK_VISION_MODEL: "qwen/qwen3.6-27b"
+          FALLBACK_VISION_MODEL: "qwen/qwen3.8-27b"
           MUSIC_GAIN: "0.26"
           TTS_VOICE: en-US-AndrewNeural
           TTS_RATE: "+3%"
