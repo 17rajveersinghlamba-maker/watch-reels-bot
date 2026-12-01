@@ -15,7 +15,7 @@ What it changes (everything else in bot.py stays as is):
   5. A photo used twice in one reel is punched in on a different detail,
      so it never looks like the same slide again.
   6. Picks stories more likely to travel (big brands, prices, records).
-  7. Faster voice and more Gemini model fallbacks.
+  7. Slightly faster voice.
 """
 
 import os
@@ -322,8 +322,3 @@ def install(ns):
     if os.getenv("VOICE_STYLE", "").strip().lower() in ("", "viral"):
         ns["VOICE_STYLE"] = "viral"
     ns["TTS_RATE"] = "+9%"
-    models = ns.get("MODELS")
-    if isinstance(models, list):
-        for m in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
-            if m not in models:
-                models.insert(0, m)
