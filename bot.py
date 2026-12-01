@@ -63,6 +63,35 @@ PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
 TOPIC_QUERY = os.getenv("TOPIC_QUERY", "").strip()
 
+# Multi-source watch publication feeds (RSS/Atom) + discovery pages
+WATCH_RSS_FEEDS = [
+    ("Hodinkee", "https://www.hodinkee.com/articles/rss.xml"),
+    ("Hodinkee", "https://www.hodinkee.com/feed"),
+    ("Fratello", "https://www.fratellowatches.com/feed/"),
+    ("Worn & Wound", "https://wornandwound.com/feed/"),
+    ("Monochrome", "https://monochrome-watches.com/feed/"),
+    ("Gear Patrol", "https://www.gearpatrol.com/watches/feed/"),
+    ("Revolution", "https://revolutionwatch.com/feed/"),
+    ("Time and Tide", "https://timeandtidewatches.com/feed/"),
+]
+
+WATCH_DISCOVERY_PAGES = [
+    ("Hodinkee", "https://www.hodinkee.com/latest"),
+    ("Fratello", "https://www.fratellowatches.com/"),
+    ("Worn & Wound", "https://wornandwound.com/"),
+    ("Monochrome", "https://monochrome-watches.com/"),
+]
+
+WATCH_DOMAINS = (
+    "hodinkee.com",
+    "fratellowatches.com",
+    "wornandwound.com",
+    "monochrome-watches.com",
+    "gearpatrol.com",
+    "revolutionwatch.com",
+    "timeandtidewatches.com",
+)
+
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
 TTS_RATE = os.getenv("TTS_RATE", "+6%")
 TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz")
@@ -224,7 +253,6 @@ SESSION.headers.update({
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/129.0.0.0 Safari/537.36"
     ),
-    "Referer": "https://www.hodinkee.com/",
 })
 
 logging.basicConfig(
@@ -371,17 +399,21 @@ def clean_article_text(text):
     return "\n\n".join(paragraphs)[:MAX_ARTICLE_TEXT]
 
 
-def build_viral_caption(title, hook="", body_note=""):
+def build_viral_caption(title, hook="", body_note="", source_name=""):
     clean_title = clean_text(title)
     clean_hook = clean_text(hook)
     clean_note = clean_text(body_note)
+    clean_src = clean_text(source_name)
 
     lines = []
     if clean_hook:
         lines.append(clean_hook)
     if clean_note and clean_note.lower() not in clean_hook.lower():
         lines.append(clean_note)
-    lines.append(f"Full story: {clean_title}" if clean_title else "Full breakdown in the archive.")
+    if clean_title:
+        lines.append(
+            f"Source: {clean_src} — {clean_title}" if clean_src else f"Full story: {clean_title}"
+        )
     lines.append("Which detail stood out to you—dial, caliber, or price?")
     lines.append("Save this for later & send it to a watch friend.")
     lines.append("#watches #horology #watchcollector #luxurywatches #watchgeek #vintagewatches #chronoarchive")
@@ -609,8 +641,36 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
 
 
 # ============================================================
-# ARTICLE SCRAPER & DEDUPLICATION HISTORY
+# MULTI-SOURCE ARTICLE SCRAPER & DEDUPLICATION HISTORY
 # ============================================================
+
+def _is_watch_article_link(url):
+    parsed = urlparse(str(url or ""))
+    netloc = parsed.netloc.lower()
+    path = parsed.path.lower()
+
+    if not any(domain in netloc for domain in WATCH_DOMAINS):
+        return False
+
+    if any(
+        bad in path
+        for bad in (
+            "/tag/", "/category/", "/author/", "/page/",
+            "/wp-json", "/feed", "/rss", "/login", "/account",
+        )
+    ):
+        return False
+
+    # Accept date-based article URLs or multi-segment watch editorial slugs
+    if re.search(r"/20\d{2}/\d{1,2}/", path):
+        return True
+
+    segments = [seg for seg in path.split("/") if seg]
+    if len(segments) >= 2 and any("-" in seg for seg in segments):
+        return True
+
+    return False
+
 
 class ArticleParser(HTMLParser):
     SKIP = {
@@ -805,12 +865,7 @@ class ArticleParser(HTMLParser):
                 full = urljoin(self.base_url, href)
 
                 if (
-                    "hodinkee.com"
-                    in urlparse(full).netloc.lower()
-                    and re.search(
-                        r"/20\d{2}/\d{1,2}/\d{1,2}/",
-                        full,
-                    )
+                    _is_watch_article_link(full)
                     and full not in self.links
                 ):
                     self.links.append(full)
@@ -829,7 +884,9 @@ class ArticleParser(HTMLParser):
         if self.block_stack:
             if tag in self.block_stack:
                 index = len(self.block_stack) - 1 - (
-                    self.block_stack[::-1].index(tag)
+                    self.skip_stack[::-1].index(tag)
+                    if tag in self.skip_stack
+                    else self.block_stack[::-1].index(tag)
                 )
                 self.block_stack = self.block_stack[:index]
             return
@@ -873,15 +930,17 @@ def _load_history_state():
             return {
                 "urls": [str(u) for u in data if u][-400:],
                 "subjects": [],
+                "sources": [],
             }
         if isinstance(data, dict):
             return {
                 "urls": [str(u) for u in data.get("urls", []) if u][-400:],
                 "subjects": [str(s) for s in data.get("subjects", []) if s][-100:],
+                "sources": [str(src) for src in data.get("sources", []) if src][-40:],
             }
     except Exception:
         pass
-    return {"urls": [], "subjects": []}
+    return {"urls": [], "subjects": [], "sources": []}
 
 
 def load_used():
@@ -892,7 +951,11 @@ def load_recent_subjects():
     return [s.lower() for s in _load_history_state()["subjects"]]
 
 
-def save_used(url, subject=""):
+def load_recent_sources():
+    return [s.lower() for s in _load_history_state()["sources"]]
+
+
+def save_used(url, subject="", source_name=""):
     if not url:
         return
 
@@ -901,6 +964,7 @@ def save_used(url, subject=""):
 
     urls = list(dict.fromkeys(state["urls"] + [url]))[-400:]
     subjects = list(state["subjects"])
+    sources = list(state.get("sources", []))
 
     clean_subj = clean_text(subject)
     if clean_subj:
@@ -909,9 +973,18 @@ def save_used(url, subject=""):
             subjects.append(clean_subj)
     subjects = subjects[-100:]
 
+    clean_src = clean_text(source_name)
+    if clean_src:
+        sources.append(clean_src)
+    sources = sources[-40:]
+
     USED_FILE.write_text(
         json.dumps(
-            {"urls": urls, "subjects": subjects},
+            {
+                "urls": urls,
+                "subjects": subjects,
+                "sources": sources,
+            },
             indent=2,
             ensure_ascii=False,
         ),
@@ -924,74 +997,145 @@ def _matches_high_appeal(blob):
     return any(term in text for term in HIGH_APPEAL_KEYWORDS)
 
 
+def _infer_source_name(url, fallback=""):
+    if fallback:
+        return fallback
+    host = urlparse(str(url or "")).netloc.lower()
+    mapping = {
+        "hodinkee.com": "Hodinkee",
+        "fratellowatches.com": "Fratello",
+        "wornandwound.com": "Worn & Wound",
+        "monochrome-watches.com": "Monochrome",
+        "gearpatrol.com": "Gear Patrol",
+        "revolutionwatch.com": "Revolution",
+        "timeandtidewatches.com": "Time and Tide",
+    }
+    for domain, label in mapping.items():
+        if domain in host:
+            return label
+    return host or "Watch publication"
+
+
+def _parse_feed_entries(xml_bytes, source_name):
+    entries = []
+    root = ET.fromstring(xml_bytes)
+
+    # RSS 2.0 <item>
+    for item in root.findall(".//item"):
+        title = clean_text(item.findtext("title"))
+        link = (item.findtext("link") or "").strip()
+        description = clean_text(
+            item.findtext("description")
+            or item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded")
+            or ""
+        )
+        if link:
+            entries.append({
+                "title": title or f"{source_name} watch story",
+                "url": link,
+                "summary": description[:2000],
+                "source": source_name,
+            })
+
+    # Atom <entry>
+    atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
+    for entry in root.findall(".//atom:entry", atom_ns) + root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+        title = clean_text(
+            entry.findtext("atom:title", namespaces=atom_ns)
+            or entry.findtext("{http://www.w3.org/2005/Atom}title")
+        )
+        link = ""
+        for link_el in entry.findall("atom:link", atom_ns) + entry.findall("{http://www.w3.org/2005/Atom}link"):
+            href = (link_el.attrib.get("href") or "").strip()
+            rel = (link_el.attrib.get("rel") or "alternate").strip()
+            if href and rel in ("alternate", ""):
+                link = href
+                break
+        summary = clean_text(
+            entry.findtext("atom:summary", namespaces=atom_ns)
+            or entry.findtext("atom:content", namespaces=atom_ns)
+            or entry.findtext("{http://www.w3.org/2005/Atom}summary")
+            or ""
+        )
+        if link:
+            entries.append({
+                "title": title or f"{source_name} watch story",
+                "url": link,
+                "summary": summary[:2000],
+                "source": source_name,
+            })
+
+    return entries
+
+
 def fetch_candidates():
     candidates, seen = [], set()
+    per_source_counts = {}
 
-    feeds = [
-        "https://www.hodinkee.com/articles/rss.xml",
-        "https://www.hodinkee.com/feed",
-    ]
-
-    for feed in feeds:
+    for source_name, feed_url in WATCH_RSS_FEEDS:
+        if per_source_counts.get(source_name, 0) >= 18:
+            continue
         try:
-            response = SESSION.get(feed, timeout=20)
-
-            if not response.ok or "<item" not in response.text:
+            response = SESSION.get(
+                feed_url,
+                headers={"Referer": f"https://{urlparse(feed_url).netloc}/"},
+                timeout=18,
+            )
+            if not response.ok:
                 continue
 
-            root = ET.fromstring(response.content)
-
-            for item in root.findall(".//item"):
-                title = clean_text(
-                    item.findtext("title")
-                )
-
-                link = (
-                    item.findtext("link") or ""
-                ).strip()
-
-                description = clean_text(
-                    item.findtext("description")
-                )
-
+            parsed_items = _parse_feed_entries(response.content, source_name)
+            added_for_source = 0
+            for item in parsed_items:
+                link = item["url"]
                 if link and link not in seen:
                     seen.add(link)
+                    candidates.append(item)
+                    added_for_source += 1
+                    per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
+                    if per_source_counts[source_name] >= 18:
+                        break
 
-                    candidates.append({
-                        "title": title or "Watch story",
-                        "url": link,
-                        "summary": description[:2000],
-                    })
-
-            if candidates:
-                break
+            if added_for_source:
+                log.info("Feed %s (%s): +%d candidates", source_name, feed_url, added_for_source)
 
         except Exception as exc:
-            log.warning("RSS error: %s", exc)
+            log.warning("RSS error (%s): %s", feed_url, exc)
 
-    try:
-        response = SESSION.get(
-            "https://www.hodinkee.com/latest",
-            timeout=25,
-        )
+    for source_name, page_url in WATCH_DISCOVERY_PAGES:
+        if per_source_counts.get(source_name, 0) >= 12:
+            continue
+        try:
+            response = SESSION.get(
+                page_url,
+                headers={"Referer": page_url},
+                timeout=20,
+            )
+            response.raise_for_status()
 
-        response.raise_for_status()
+            parser = ArticleParser(response.url)
+            parser.feed(response.text)
 
-        parser = ArticleParser(response.url)
-        parser.feed(response.text)
+            added_for_page = 0
+            for link in parser.links[:35]:
+                if link not in seen:
+                    seen.add(link)
+                    candidates.append({
+                        "title": f"{source_name} watch article",
+                        "url": link,
+                        "summary": "",
+                        "source": source_name,
+                    })
+                    added_for_page += 1
+                    per_source_counts[source_name] = per_source_counts.get(source_name, 0) + 1
+                    if per_source_counts[source_name] >= 18:
+                        break
 
-        for link in parser.links[:50]:
-            if link not in seen:
-                seen.add(link)
+            if added_for_page:
+                log.info("Discovery %s (%s): +%d links", source_name, page_url, added_for_page)
 
-                candidates.append({
-                    "title": "Hodinkee watch article",
-                    "url": link,
-                    "summary": "",
-                })
-
-    except Exception as exc:
-        log.warning("Latest discovery error: %s", exc)
+        except Exception as exc:
+            log.warning("Discovery error (%s): %s", page_url, exc)
 
     candidates = [
         candidate
@@ -1005,14 +1149,36 @@ def fetch_candidates():
         )
     ]
 
-    return candidates[:80]
+    # Interleave across publications so no single outlet dominates the pool
+    buckets = {}
+    bucket_order = []
+    for cand in candidates:
+        src = cand.get("source") or _infer_source_name(cand.get("url", ""))
+        if src not in buckets:
+            buckets[src] = []
+            bucket_order.append(src)
+        buckets[src].append(cand)
+
+    interleaved = []
+    max_len = max((len(v) for v in buckets.values()), default=0)
+    for i in range(max_len):
+        for src in bucket_order:
+            if i < len(buckets[src]):
+                interleaved.append(buckets[src][i])
+
+    return interleaved[:90]
 
 
 def scrape_article(candidate):
     url = candidate["url"]
+    source_name = candidate.get("source") or _infer_source_name(url)
 
     try:
-        response = SESSION.get(url, timeout=30)
+        response = SESSION.get(
+            url,
+            headers={"Referer": f"https://{urlparse(url).netloc}/"},
+            timeout=25,
+        )
         response.raise_for_status()
 
         parser = ArticleParser(response.url)
@@ -1042,6 +1208,7 @@ def scrape_article(candidate):
                 or "Watch story"
             ),
             "url": response.url,
+            "source": source_name,
             "text": body[:MAX_ARTICLE_TEXT],
             "images": parser.images[:60],
         }
@@ -1056,6 +1223,7 @@ def scrape_article(candidate):
         return {
             "title": candidate.get("title") or "Watch story",
             "url": url,
+            "source": source_name,
             "text": clean_article_text(
                 candidate.get("summary", "")
             ),
@@ -1153,7 +1321,7 @@ def deterministic_research(article):
     for brand in found_brands[1:3]:
         search_terms.append(brand)
     if not search_terms:
-        search_terms.append("Hodinkee watch article")
+        search_terms.append("luxury watch article")
 
     return {
         "article_summary": summary or title,
@@ -1226,6 +1394,9 @@ Return JSON only:
  "visual_facts":[],
  "search_terms":[]
 }}
+
+ARTICLE SOURCE:
+{article.get('source', '')}
 
 ARTICLE TITLE:
 {article['title']}
@@ -1416,6 +1587,7 @@ Return ONLY JSON:
             data["title"],
             hook=raw_caption or hook_line,
             body_note=payoff_line,
+            source_name=article.get("source", ""),
         )
 
     return data
@@ -1540,6 +1712,7 @@ def fallback_script(article, research=None):
             title,
             hook=hook,
             body_note=selected[-1],
+            source_name=article.get("source", ""),
         ),
         "scenes": scenes,
     }
@@ -3336,6 +3509,8 @@ def choose_article(
 ):
     used = load_used()
     recent_subjects = load_recent_subjects()
+    recent_sources = load_recent_sources()
+    last_source = recent_sources[-1].lower() if recent_sources else ""
     query = clean_text(topic_query).lower()
 
     if query.startswith(("http://", "https://")):
@@ -3343,27 +3518,32 @@ def choose_article(
             "title": "Selected article",
             "url": query,
             "summary": "",
+            "source": _infer_source_name(query),
         }
 
     def score(candidate):
         title = clean_text(candidate.get("title", "")).lower()
         summary = clean_text(candidate.get("summary", "")).lower()
         url = str(candidate.get("url", "")).lower()
-        blob = f"{title} {summary} {url}"
+        source_name = clean_text(
+            candidate.get("source") or _infer_source_name(url)
+        ).lower()
+        blob = f"{title} {summary} {url} {source_name}"
 
         value = 0
 
-        if "hodinkee.com" in url:
-            value += 25
+        # Rotate away from the immediately preceding publication to diversify feeds
+        if last_source and source_name == last_source:
+            value -= 75
+        elif source_name and source_name not in {s.lower() for s in recent_sources[-3:]}:
+            value += 45
 
-        # Hard penalty for overused / blocked niche subjects unless explicitly asked
         if is_blocked_niche_text(blob):
             if query and query in blob:
                 value += 20
             else:
                 value -= 2500
 
-        # Boost mainstream / high-appeal watch topics so quality & variety stay high
         if _matches_high_appeal(blob):
             value += 65
 
@@ -3396,7 +3576,6 @@ def choose_article(
     if not non_picked:
         raise RuntimeError("No articles found.")
 
-    # Filter out blocked niche stories first unless user explicitly requested one
     clean_pool = [
         c for c in non_picked
         if not is_blocked_niche_text(
@@ -3429,10 +3608,15 @@ def build_single_reel(
     )
 
     article = scrape_article(candidate)
+    source_name = article.get("source") or _infer_source_name(article.get("url", ""))
 
     if article.get("url"):
         picked_urls.add(article["url"])
-        save_used(article["url"], subject=article.get("title", ""))
+        save_used(
+            article["url"],
+            subject=article.get("title", ""),
+            source_name=source_name,
+        )
 
     if len(article.get("text", "")) < 200:
         log.warning(
@@ -3441,6 +3625,7 @@ def build_single_reel(
 
     log.info("=" * 70)
     log.info("READING AND ANALYZING FULL ARTICLE")
+    log.info("SOURCE: %s", source_name)
     log.info("TITLE: %s", article["title"])
     log.info("URL: %s", article["url"])
     log.info(
@@ -3461,7 +3646,11 @@ def build_single_reel(
     ) or article.get("title", "")
 
     if article.get("url"):
-        save_used(article["url"], subject=subject_tag)
+        save_used(
+            article["url"],
+            subject=subject_tag,
+            source_name=source_name,
+        )
 
     (WORK / "last_article_analysis.json").write_text(
         json.dumps(
@@ -3602,6 +3791,7 @@ def build_single_reel(
         "batch_index": batch_idx + 1,
         "batch_total": total_reels,
         "topic_query": TOPIC_QUERY,
+        "article_source": source_name,
         "article_title": article["title"],
         "article_url": article["url"],
         "article_text": article["text"],
@@ -3685,7 +3875,7 @@ def main():
 
     if not candidates:
         raise RuntimeError(
-            "No Hodinkee articles discovered."
+            "No watch articles discovered."
         )
 
     picked_urls = set()
