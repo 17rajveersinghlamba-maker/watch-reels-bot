@@ -1,10 +1,16 @@
-[
-  "https://www.hodinkee.com/articles/a-zenith-pacific-a-favre-leuba-bivouac-a-jaeger-midas-and-a-lip-stop",
-  "https://www.hodinkee.com/articles/bangalore-watch-company-epoch",
-  "https://www.hodinkee.com/articles/hanhart-417-c-panna-flyback",
-  "https://www.hodinkee.com/articles/holthinrichs-signature-ornament-hand-engraved",
-  "https://www.hodinkee.com/articles/introducing-anoma-a2",
-  "https://www.hodinkee.com/articles/seven-picks-from-christies-sothebys-and-phillips-new-york-auction",
-  "https://www.hodinkee.com/articles/simon-brette-and-anita-porchets-chronometre-artisans-sound-in-the-mist-offered-for-charity-at-time-f",
-  "https://www.hodinkee.com/articles/swatch-offers-winter-whimsy-with-the-moonswatch-mission-to-earthphase-silver-snowflake"
-]
+{
+  "urls": [
+    "https://www.hodinkee.com/articles/a-zenith-pacific-a-favre-leuba-bivouac-a-jaeger-midas-and-a-lip-stop",
+    "https://www.hodinkee.com/articles/bangalore-watch-company-epoch",
+    "https://www.hodinkee.com/articles/hanhart-417-c-panna-flyback",
+    "https://www.hodinkee.com/articles/holthinrichs-signature-ornament-hand-engraved",
+    "https://www.hodinkee.com/articles/introducing-anoma-a2",
+    "https://www.hodinkee.com/articles/seven-picks-from-christies-sothebys-and-phillips-new-york-auction",
+    "https://www.hodinkee.com/articles/simon-brette-and-anita-porchets-chronometre-artisans-sound-in-the-mist-offered-for-charity-at-time-f",
+    "https://www.hodinkee.com/articles/swatch-offers-winter-whimsy-with-the-moonswatch-mission-to-earthphase-silver-snowflake"
+  ],
+  "subjects": [
+    "Introducing Simon Brette And Anita Porchet's Chronomètre Artisans \"Sound in the Mist,\" Offered For Charity At Time For Art",
+    "Simon Brette Chronomètre Artisans Grand Feu enamel using blacks and a graduated grey, with floating black lines of enamel over a brushed surface and an external track done in enamel"
+  ]
+}
