@@ -60,6 +60,16 @@ MODELS = list(dict.fromkeys(MODELS))
 
 GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "0.8"))
 MAX_VISION_CANDIDATES = int(os.getenv("MAX_VISION_CANDIDATES", "6"))
+
+GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "0.8"))
+MAX_VISION_CANDIDATES = int(os.getenv("MAX_VISION_CANDIDATES", "6"))
+
+FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "").strip()
+FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
+FALLBACK_TEXT_MODEL = os.getenv("FALLBACK_TEXT_MODEL", "openrouter/free").strip()
+FALLBACK_VISION_MODEL = os.getenv("FALLBACK_VISION_MODEL", FALLBACK_TEXT_MODEL).strip()
+
+CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
