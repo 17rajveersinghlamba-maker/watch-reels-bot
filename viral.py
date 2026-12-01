@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 W, H = 1080, 1920
 
 S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
-     "style": "viral", "ep": 0}
+     "style": "viral", "ep": 0, "pool": [], "bk": 0}
 
 BRAND_TAGS = {
     "Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
@@ -160,6 +160,7 @@ def _compose_cutout(src, mask):
 
 VOICE_A = "en-US-AndrewNeural"
 VOICE_B = "en-US-AriaNeural"
+VOICE_MEME = "en-US-GuyNeural"
 
 PLAIN = """
 WRITE FOR NORMAL PEOPLE who know NOTHING about watches. Zero jargon: if you
@@ -329,6 +330,7 @@ def install(ns):
     orig_choose = ns["choose_article"]
     orig_ass = ns["write_ass"]
     orig_tts = ns["tts_mp3"]
+    orig_backdrop = ns["make_backdrop"]
 
     def generate_script(article, research, topic_query="", voice_style=None):
         style = _resolve_style()
@@ -336,7 +338,7 @@ def install(ns):
             return orig_gen(article, research, topic_query,
                             voice_style or ns.get("VOICE_STYLE", "standard"))
         S.update(seen={}, ass_n=0, tts_n=0, hook="", speakers=[],
-                 style=style, ep=0)
+                 style=style, ep=0, pool=[], bk=0)
         try:
             S["ep"] = len(ns["load_used"]())
         except Exception:
@@ -371,41 +373,45 @@ def install(ns):
         if st != "meme":
             return orig_tts(text, output, timings_out=timings_out,
                             voice_style=voice_style)
-        # meme: normal-speed TTS (accurate cues) + gentle pitch-up, cues
-        # rescaled by the real duration change
-        orig_tts(text, output, timings_out=timings_out, voice_style="human")
-        before = ns["audio_duration"](output)
-        raw = output.with_name("raw_" + output.name)
-        output.replace(raw)
+        # meme: deeper voice, natural pace, no pitch shift (accurate cues)
+        old_v, old_r = ns["EDGE_VOICES"], ns["TTS_RATE"]
+        ns["EDGE_VOICES"] = [VOICE_MEME] + [v for v in old_v if v != VOICE_MEME]
+        ns["TTS_RATE"] = "+0%"
         try:
-            ns["run"](["ffmpeg", "-y", "-i", raw, "-af",
-                       "asetrate=44100*1.06,aresample=44100,atempo=1.02",
-                       "-c:a", "libmp3lame", "-b:a", "128k", output],
-                      timeout=60)
-            raw.unlink(missing_ok=True)
-        except Exception:
-            raw.replace(output)
-            return
-        after = ns["audio_duration"](output)
-        f = after / before if before > 0 else 1.0
-        if timings_out is not None:
-            timings_out[:] = [(a * f, b * f, t) for a, b, t in timings_out]
+            return orig_tts(text, output, timings_out=timings_out,
+                            voice_style="human")
+        finally:
+            ns["EDGE_VOICES"], ns["TTS_RATE"] = old_v, old_r
 
-    def compose_photo(source, output, variant=0):
-        src = ImageOps.exif_transpose(source).convert("RGB")
+    def _do_compose(src, output, variant=0):
         fp = _fp(src)
         n = S["seen"].get(fp, 0)
         S["seen"][fp] = n + 1
-        if n:
-            src = _punch(src, n)
-        small = src.copy()
+        shown = _punch(src, n) if n else src
+        small = shown.copy()
         small.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
         mask = _bg_mask(small)
         bg_frac = mask.histogram()[0] / float(small.width * small.height)
         if bg_frac > 0.22:
             _finish(_compose_cutout(small, mask), output)
         else:
-            orig_compose(src, output, variant)
+            orig_compose(shown, output, variant)
+
+    def compose_photo(source, output, variant=0):
+        src = ImageOps.exif_transpose(source).convert("RGB")
+        keep = src.copy()
+        keep.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        S["pool"] = (S["pool"] + [keep])[-6:]
+        _do_compose(src, output, variant)
+
+    def make_backdrop(path, seed=0):
+        # no photo found for a scene: reuse an earlier real photo of this
+        # reel (punched in on a new detail) instead of an empty dark card
+        if S["pool"]:
+            S["bk"] += 1
+            _do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
+        else:
+            orig_backdrop(path, seed)
 
     def choose_article(candidates, picked_urls, topic_query=""):
         if not topic_query and len(candidates) > 6:
@@ -453,7 +459,8 @@ def install(ns):
     ns["generate_script"] = generate_script
     ns["tts_mp3"] = tts_mp3
     ns["compose_photo"] = compose_photo
+    ns["make_backdrop"] = make_backdrop
     ns["choose_article"] = choose_article
     ns["write_ass"] = write_ass
-    ns["TTS_RATE"] = "+9%"
+    ns["TTS_RATE"] = "+5%"
     ns["MAX_JUDGED_PER_SCENE"] = 5  # fewer vision calls = fewer free-tier 429s
