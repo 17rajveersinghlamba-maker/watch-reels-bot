@@ -35,7 +35,8 @@ on:
         type: boolean
         default: true
   schedule:
-    - cron: "0 12,18 * * *"
+    - cron: "17 12 * * *"
+    - cron: "43 18 * * *"
 
 permissions:
   contents: write
@@ -118,6 +119,7 @@ jobs:
           FALLBACK_BASE_URL: "https://api.groq.com/openai/v1"
           FALLBACK_TEXT_MODEL: "openai/gpt-oss-120b"
           FALLBACK_VISION_MODEL: "qwen/qwen3.6-27b"
+          MUSIC_GAIN: "0.26"
           TTS_VOICE: en-US-AndrewNeural
           TTS_RATE: "+3%"
           TTS_PITCH: "-2Hz"
