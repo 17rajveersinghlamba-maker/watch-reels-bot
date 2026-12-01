@@ -17,9 +17,9 @@ on:
         type: string
         default: ""
       voice_style:
-        description: "shuffle = random each reel. convo = two friends talking"
+        description: "shuffle = random each reel. ai = self-aware robot comedian. convo = two friends talking"
         type: choice
-        options: [shuffle, viral, convo, meme, parable, standard, human]
+        options: [shuffle, ai, meme, viral, convo, parable, standard, human]
         default: shuffle
       meme_flavor:
         description: "Only used when voice_style is meme (or shuffle picks meme)"
