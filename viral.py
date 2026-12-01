@@ -314,6 +314,33 @@ def install(ns):
         )
         path.write_text(s, encoding="utf-8")
 
+    orig_tts = ns["tts_mp3"]
+
+    def tts_mp3(text, output, timings_out=None, voice_style="standard"):
+        # meme voice: normal-speed TTS (accurate subtitle cues) + gentle
+        # pitch-up, with cues rescaled by the real duration change
+        if (voice_style or "").lower() != "meme":
+            return orig_tts(text, output, timings_out=timings_out,
+                            voice_style=voice_style)
+        orig_tts(text, output, timings_out=timings_out, voice_style="human")
+        before = ns["audio_duration"](output)
+        raw = output.with_name("raw_" + output.name)
+        output.replace(raw)
+        try:
+            ns["run"](["ffmpeg", "-y", "-i", raw, "-af",
+                       "asetrate=44100*1.06,aresample=44100,atempo=1.02",
+                       "-c:a", "libmp3lame", "-b:a", "128k", output],
+                      timeout=60)
+            raw.unlink(missing_ok=True)
+        except Exception:
+            raw.replace(output)
+            return
+        after = ns["audio_duration"](output)
+        f = after / before if before > 0 else 1.0
+        if timings_out is not None:
+            timings_out[:] = [(a * f, b * f, t) for a, b, t in timings_out]
+
+    ns["tts_mp3"] = tts_mp3
     ns["generate_script"] = generate_script
     ns["compose_photo"] = compose_photo
     ns["choose_article"] = choose_article
@@ -322,3 +349,5 @@ def install(ns):
     if os.getenv("VOICE_STYLE", "").strip().lower() in ("", "viral"):
         ns["VOICE_STYLE"] = "viral"
     ns["TTS_RATE"] = "+9%"
+    # fewer vision-judge calls per scene = far fewer free-tier 429s
+    ns["MAX_JUDGED_PER_SCENE"] = 5
