@@ -830,9 +830,10 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
                     log.warning(
                         "Gemini quota/rate limit on %s: %s",
                         model,
-                        response.text[:300],
+                        response.text[:1000],
                     )
-                    continue
+                    GEMINI_COOLDOWN_UNTIL = time.monotonic() + 60.0
+                    break
 
                 if response.status_code in (500, 502, 503, 504):
                     transient_failures += 1
@@ -1504,11 +1505,12 @@ def deterministic_research(article):
     text = clean_article_text(article.get("text", ""))
     title = clean_text(article.get("title", ""))
 
-    lead_text = "\n".join([title] + text.splitlines()[:4])
-    title_and_lead_brands = _find_brands(lead_text)
+    title_brands = _find_brands(title)
+    lead_text = "\n".join(text.splitlines()[:4])
+    lead_brands = _find_brands(lead_text)
     all_brands = _find_brands(f"{title}\n{text}")
 
-    found_brands = list(dict.fromkeys(title_and_lead_brands + all_brands))
+    found_brands = list(dict.fromkeys(title_brands + lead_brands + all_brands))
     primary_brand = found_brands[0] if found_brands else ""
 
     sentences = [
@@ -2396,10 +2398,10 @@ def metadata_score(item, article, research, scene):
 
     known_brands = (
         "rolex", "cartier", "omega", "tudor",
-        "seiko", "grand seiko", "citizen", "casio", "fossil",
+        "seiko", "grand seiko", "longines", "citizen", "casio", "fossil",
         "tag heuer", "heuer", "patek philippe",
         "audemars piguet", "vacheron constantin",
-        "longines", "iwc", "breitling", "anoma",
+        "iwc", "breitling", "anoma",
         "alpina", "frederique constant", "atelier wen",
         "hanhart", "nomos", "oris", "sinn", "tissot",
         "blancpain", "breguet", "zenith", "panerai",
