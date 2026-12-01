@@ -487,7 +487,11 @@ def install(ns):
         small.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
         mask = _bg_mask(small)
         bg_frac = mask.histogram()[0] / float(small.width * small.height)
-        if bg_frac > 0.22:
+        bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
+        subj_area_frac = 0.0
+        if bbox:
+            subj_area_frac = ((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) / float(max(1, small.width * small.height))
+        if 0.22 < bg_frac <= 0.78 and subj_area_frac >= 0.08:
             _finish(_compose_cutout(small, mask), output)
         else:
             orig_compose(shown, output, variant)
