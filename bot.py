@@ -2953,6 +2953,24 @@ def download_scene_image(
         except Exception:
             pass
 
+    # Last-resort image recovery before falling back to an editorial graphic card:
+    # try any raw image in article["images"] that is usable and not blocked
+    for art_img in (article.get("images") or []):
+        art_url = art_img.get("url", "")
+        if not art_url or not is_photo_url(art_url) or art_url in used_urls:
+            continue
+        try:
+            r = SESSION.get(art_url, timeout=15)
+            if r.ok and len(r.content) >= 12000:
+                im = load_image_bytes(r.content)
+                if is_usable_photo(im):
+                    compose_photo(im, output, variant=seed % 5)
+                    used_urls.add(art_url)
+                    log.warning("Recovered article image for scene %d: %s", seed, art_url[:140])
+                    return art_url
+        except Exception:
+            continue
+
     make_backdrop(output, seed)
     return ""
 
