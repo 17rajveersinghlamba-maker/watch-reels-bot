@@ -20,286 +20,8 @@ import xml.etree.ElementTree as ET
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 import requests
-import atexit as _ca_atexit
-from datetime import datetime as _ca_dt, timedelta as _ca_td, timezone as _ca_tz
-import json as _ca_json
-import os as _ca_os
-from pathlib import Path as _ca_Path
-import random as _ca_rng
-import re as _ca_re
-import requests as _ca_req
 
-
-def _ca_log(msg, *args):
-    print(f"[chrono-viral] {msg % args if args else msg}", flush=True)
-
-
-def _ca_clean(val):
-    s = _ca_re.sub(r"<[^>]+>", " ", str(val or ""))
-    return _ca_re.sub(r"\s+", " ", s).strip()
-
-
-def _ca_parse_ts(ts_str):
-    if not ts_str:
-        return None
-    try:
-        dt = _ca_dt.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-        return dt.replace(tzinfo=_ca_tz.utc) if dt.tzinfo is None else dt.astimezone(_ca_tz.utc)
-    except Exception:
-        return None
-
-
-def _ca_get_creds():
-    user_id = (globals().get("IG_USER_ID") or _ca_os.getenv("IG_USER_ID", "")).strip()
-    token = (
-        globals().get("IG_TOKEN")
-        or _ca_os.getenv("IG_TOKEN", "")
-        or _ca_os.getenv("IG_ACCESS_TOKEN", "")
-    ).strip().strip('"').strip("'")
-    base = (
-        globals().get("GRAPH_API_BASE")
-        or _ca_os.getenv("GRAPH_API_BASE", "https://graph.facebook.com/v27.0")
-    ).rstrip("/")
-    return user_id, token, base
-
-
-def _ca_get_accounts():
-    raw = globals().get("VIRAL_ACCOUNTS") or _ca_os.getenv("VIRAL_ACCOUNTS", "teddybaldassarre")
-    items = list(raw) if isinstance(raw, (list, tuple, set)) else str(raw or "").split(",")
-    cleaned = []
-    for u in items:
-        acct = str(u or "").strip().lstrip("@").lower()
-        if acct and acct not in cleaned:
-            cleaned.append(acct)
-    return cleaned or ["teddybaldassarre"]
-
-
-def _ca_fetch_json(url, params=None, timeout=25):
-    session = globals().get("SESSION")
-    try:
-        resp = session.get(url, params=params, timeout=timeout) if session else _ca_req.get(url, params=params, timeout=timeout)
-        if not resp.ok:
-            _ca_log("HTTP %s for %s: %s", resp.status_code, url, resp.text[:240])
-            return None
-        return resp.json()
-    except Exception as exc:
-        _ca_log("Request error for %s: %s", url, exc)
-        return None
-
-
-def _ca_download_bytes(url, timeout=20):
-    if not url:
-        return None
-    session = globals().get("SESSION")
-    try:
-        resp = session.get(url, timeout=timeout) if session else _ca_req.get(url, timeout=timeout)
-        if not resp.ok or not resp.content or len(resp.content) < 4000:
-            return None
-        return resp.content
-    except Exception as exc:
-        _ca_log("Download error (%s): %s", str(url)[:120], exc)
-        return None
-
-
-def _ca_extract_post_images(item, token, base_url):
-    urls = []
-    children_block = item.get("children") or {}
-    children = children_block.get("data") if isinstance(children_block, dict) else []
-    if isinstance(children, list) and children:
-        for child in children:
-            if isinstance(child, dict) and str(child.get("media_type") or "").upper() == "IMAGE":
-                m_url = child.get("media_url") or child.get("thumbnail_url") or ""
-                if m_url and m_url not in urls:
-                    urls.append(m_url)
-        if not urls and item.get("id") and token:
-            ch_data = _ca_fetch_json(
-                f"{base_url}/{item['id']}/children",
-                params={"fields": "id,media_type,media_url,thumbnail_url", "access_token": token},
-                timeout=20,
-            )
-            for child in (ch_data or {}).get("data") or []:
-                if isinstance(child, dict) and str(child.get("media_type") or "").upper() == "IMAGE":
-                    m_url = child.get("media_url") or child.get("thumbnail_url") or ""
-                    if m_url and m_url not in urls:
-                        urls.append(m_url)
-    if str(item.get("media_type") or "").upper() == "IMAGE":
-        m_url = item.get("media_url") or item.get("thumbnail_url") or ""
-        if m_url and m_url not in urls:
-            urls.append(m_url)
-    return urls
-
-
-def get_top_6mo_content(usernames=None, months=6, limit_per_account=35):
-    user_id, token, base_url = _ca_get_creds()
-    if not user_id or not token:
-        return {"reels": [], "posts": []}
-    targets = _ca_get_accounts() if usernames is None else [
-        str(u).strip().lstrip("@").lower() for u in usernames if str(u).strip()
-    ]
-    cutoff = _ca_dt.now(_ca_tz.utc) - _ca_td(days=int(max(1, months) * 30.44))
-    reels, posts, seen_ids = [], [], set()
-
-    for username in targets:
-        fields = (
-            f"business_discovery.username({username}){{"
-            "followers_count,media_count,"
-            f"media.limit({limit_per_account}){{"
-            "id,caption,media_type,media_product_type,media_url,"
-            "thumbnail_url,permalink,timestamp,like_count,comments_count,view_count,"
-            "children{id,media_type,media_url,thumbnail_url}"
-            "}}"
-        )
-        data = _ca_fetch_json(f"{base_url}/{user_id}", params={"fields": fields, "access_token": token}, timeout=25)
-        bd = (data or {}).get("business_discovery")
-        if not isinstance(bd, dict):
-            continue
-        for item in ((bd.get("media") or {}).get("data")) or []:
-            if not isinstance(item, dict):
-                continue
-            media_id = str(item.get("id") or "")
-            if media_id and media_id in seen_ids:
-                continue
-            if media_id:
-                seen_ids.add(media_id)
-            dt = _ca_parse_ts(item.get("timestamp"))
-            if dt is not None and dt < cutoff:
-                continue
-            views = int(item.get("view_count") or 0)
-            likes = int(item.get("like_count") or 0)
-            comments = int(item.get("comments_count") or 0)
-            score = views + (likes * 4) + (comments * 12)
-            m_type = str(item.get("media_type") or "").upper()
-            m_prod = str(item.get("media_product_type") or "").upper()
-            permalink = str(item.get("permalink") or "")
-            is_reel = m_prod == "REELS" or (m_type == "VIDEO" and "/reel/" in permalink.lower())
-            img_urls = [] if is_reel else _ca_extract_post_images(item, token, base_url)
-            if not is_reel and not img_urls:
-                continue
-            entry = {
-                "id": media_id,
-                "username": username,
-                "caption": str(item.get("caption") or ""),
-                "media_type": m_type,
-                "media_product_type": m_prod,
-                "media_url": str(item.get("media_url") or item.get("thumbnail_url") or ""),
-                "image_urls": img_urls,
-                "permalink": permalink,
-                "timestamp": str(item.get("timestamp") or ""),
-                "views": views,
-                "likes": likes,
-                "comments": comments,
-                "score": score,
-            }
-            (reels if is_reel else posts).append(entry)
-
-    reels.sort(key=lambda x: x["score"], reverse=True)
-    posts.sort(key=lambda x: x["score"], reverse=True)
-    return {"reels": reels, "posts": posts}
-
-
-def remix_post_caption(original_caption, source_username=""):
-    clean_orig = _ca_clean(original_caption)
-    if not clean_orig:
-        return f"Worth another look via @{source_username or 'chronoarchive'}."
-    gemini_fn = globals().get("gemini_json")
-    if callable(gemini_fn):
-        try:
-            res = gemini_fn(
-                "Rewrite this watch Instagram post caption so it feels fresh, punchy, and original "
-                "while keeping the exact watch facts accurate. Do not copy sentences verbatim. "
-                f"Keep under 1,200 characters.\n\nORIGINAL CAPTION:\n{clean_orig[:1800]}\n\n"
-                'Return ONLY JSON: {"caption": ""}',
-                temperature=0.65,
-                timeout=25,
-            )
-            if isinstance(res, dict) and _ca_clean(res.get("caption")):
-                return _ca_clean(res["caption"])[:2200]
-        except Exception as exc:
-            _ca_log("Caption rewrite fallback: %s", exc)
-    sentences = [s.strip() for s in _ca_re.split(r"(?<=[.!?])\s+", clean_orig) if s.strip()]
-    if len(sentences) > 1:
-        return f"Different angle on this one: {' '.join(reversed(sentences[:4]))}"[:2200]
-    return f"Quick look at this one: {clean_orig[:1000]}"[:2200]
-
-
-def _ca_shuffle_order(items):
-    seq = list(items or [])
-    if len(seq) <= 1:
-        return seq
-    shift = _ca_rng.randint(1, len(seq) - 1)
-    rotated = seq[shift:] + seq[:shift]
-    if rotated == seq:
-        rotated = list(reversed(seq))
-    if len(rotated) >= 3 and _ca_rng.random() < 0.5:
-        cand = list(rotated)
-        _ca_rng.shuffle(cand)
-        if cand != seq:
-            return cand
-    return rotated
-
-
-def remix_top_post(post_item, out_dir=None, shuffle_images=True):
-    if not isinstance(post_item, dict):
-        return {"images": [], "caption": "", "source_post": post_item}
-    base_work = globals().get("WORK")
-    target_dir = _ca_Path(out_dir) if out_dir else ((_ca_Path(base_work) / "remixed_posts") if base_work else _ca_Path("work/remixed_posts"))
-    target_dir.mkdir(parents=True, exist_ok=True)
-    urls = list(post_item.get("image_urls") or [])
-    ordered_urls = _ca_shuffle_order(urls) if shuffle_images else urls
-    saved_paths = []
-    for idx, url in enumerate(ordered_urls, 1):
-        raw = _ca_download_bytes(url, timeout=20)
-        if not raw:
-            continue
-        ext = ".jpg"
-        low_url = url.lower().split("?")[0]
-        for cand_ext in (".png", ".webp", ".jpeg", ".jpg"):
-            if low_url.endswith(cand_ext):
-                ext = ".jpg" if cand_ext == ".jpeg" else cand_ext
-                break
-        out_file = target_dir / f"post_{post_item.get('id', 'item')}_{idx}{ext}"
-        try:
-            out_file.write_bytes(raw)
-            saved_paths.append(str(out_file))
-        except Exception as exc:
-            _ca_log("Failed saving image %s: %s", out_file, exc)
-    result = {
-        "id": post_item.get("id", ""),
-        "username": post_item.get("username", ""),
-        "permalink": post_item.get("permalink", ""),
-        "score": post_item.get("score", 0),
-        "images": saved_paths,
-        "caption": remix_post_caption(post_item.get("caption", ""), post_item.get("username", "")),
-    }
-    try:
-        (target_dir / "latest_remixed_post.json").write_text(_ca_json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
-    return result
-
-
-def run_6mo_viral_pipeline(usernames=None, months=6, remix_count=1):
-    try:
-        found = get_top_6mo_content(usernames=usernames, months=months)
-        remixed = [remix_top_post(p, shuffle_images=True) for p in (found.get("posts") or [])[:max(1, int(remix_count))]]
-        return {"top": found, "remixed_posts": remixed}
-    except Exception as exc:
-        _ca_log("Viral pipeline error (non-fatal): %s", exc)
-        return {"top": {"reels": [], "posts": []}, "remixed_posts": []}
-
-
-def _ca_auto_hook_on_exit():
-    if globals().get("_CA_ALREADY_RAN"):
-        return
-    globals()["_CA_ALREADY_RAN"] = True
-    if _ca_os.getenv("ENABLE_6MO_VIRAL", "false").strip().lower() != "true":
-        return
-    user_id, token, _ = _ca_get_creds()
-    if user_id and token:
-        run_6mo_viral_pipeline()
-
-
-_ca_atexit.register(_ca_auto_hook_on_exit)
+import viral
 
 # ============================================================
 # CONFIG
@@ -327,6 +49,7 @@ MODELS = list(dict.fromkeys(
     ([_single_model] if _single_model else [])
     + _env_models
     + [
+        "gemini-2.5-flash",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     ]
@@ -367,17 +90,18 @@ WATCH_DOMAINS = (
     "monochrome-watches.com",
 )
 
-TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
-TTS_RATE = os.getenv("TTS_RATE", "+6%")
-TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz")
-MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.18"))
+# Smooth, grounded watchmaker voice defaults (deep male voice first)
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-ChristopherNeural").strip()
+TTS_RATE = os.getenv("TTS_RATE", "+0%").strip()
+TTS_PITCH = os.getenv("TTS_PITCH", "-6Hz").strip()
+MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.14"))
 
 EDGE_VOICES = list(dict.fromkeys([
     TTS_VOICE,
-    "en-US-AndrewNeural",
-    "en-US-BrianNeural",
     "en-US-ChristopherNeural",
     "en-US-GuyNeural",
+    "en-US-BrianNeural",
+    "en-US-AndrewNeural",
 ]))
 
 IG_USER_ID = os.getenv("IG_USER_ID", "").strip()
@@ -427,6 +151,22 @@ BLOCKED_TOPICS = (
     "porchet",
     "sound in the mist",
     "simon brette",
+)
+
+WATCH_TOOL_TERMS = (
+    "loupe",
+    "magnifying glass",
+    "magnifier",
+    "eye loupe",
+    "jeweler loupe",
+    "watchmaker tool",
+    "watch tools",
+    "spring bar tool",
+    "caseback opener",
+    "screwdriver set",
+    "bench mat",
+    "movement holder",
+    "bergeon",
 )
 
 BAD_IMAGE_TERMS = (
@@ -556,40 +296,56 @@ def is_photo_url(url):
 
 def prep_spoken_text(text):
     text = clean_text(text)
-    text = text.replace(" — ", ", ")
+    text = text.replace(" — ", ", ").replace("—", ", ")
     text = re.sub(r"\s+([,.!?])", r"\1", text)
-    return text.strip()
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def limit_scene(text, max_words=22):
-    words = prep_spoken_text(text).split()
-
+    cleaned = prep_spoken_text(text)
+    if not cleaned:
+        return ""
+    words = cleaned.split()
     if len(words) <= max_words:
-        return " ".join(words)
+        return cleaned
 
-    cut = " ".join(words[:max_words])
-    match = re.match(r"^(.*[.!?])\s", cut + " ")
+    # Prefer cutting cleanly at a sentence boundary within max_words if substantial
+    cut_words = words[:max_words]
+    cut_str = " ".join(cut_words)
+    sent_match = re.match(r"^(.*[.!?])\s+\S+", cut_str)
+    if sent_match and len(sent_match.group(1).split()) >= max(6, max_words // 2):
+        return sent_match.group(1).strip()
 
-    if match and len(match.group(1).split()) >= 7:
-        return match.group(1)
+    # Otherwise trim trailing dangling conjunctions/prepositions while preserving meaning
+    dangling = {
+        "a", "an", "the", "and", "or", "but", "for", "nor", "so", "yet",
+        "in", "on", "at", "to", "from", "with", "by", "of", "as", "into",
+        "like", "that", "which", "who", "whose", "where", "when", "is", "are",
+        "was", "were", "be", "been", "being", "has", "have", "had", "this", "these",
+    }
+    while len(cut_words) > 5 and cut_words[-1].lower().strip(".,!?;:-") in dangling:
+        cut_words.pop()
 
-    return cut.rstrip(",;:-") + "."
+    trimmed = " ".join(cut_words).rstrip(",;:-")
+    if not trimmed.endswith((".", "!", "?")):
+        trimmed += "."
+    return trimmed
 
 
-def sanitize_human_words(text):
+def sanitize_watchmaker_words(text):
     cleaned = prep_spoken_text(text)
     replacements = {
         "timepiece": "watch",
         "timepieces": "watches",
-        "horological": "watch",
+        "horological": "watchmaking",
         "masterpiece": "standout",
         "delve": "look",
         "testament": "proof",
-        "elevate": "push",
-        "stunning": "sharp",
-        "boasts": "has",
-        "unveils": "drops",
-        "craftsmanship": "build",
+        "elevate": "refine",
+        "stunning": "clean",
+        "boasts": "carries",
+        "unveils": "introduces",
+        "craftsmanship": "benchwork",
     }
     for bad, good in replacements.items():
         cleaned = re.sub(r"\b" + re.escape(bad) + r"\b", good, cleaned, flags=re.I)
@@ -619,23 +375,6 @@ def load_font(size, bold=False):
                 pass
 
     return ImageFont.load_default()
-
-
-WATCH_TOOL_TERMS = (
-    "loupe",
-    "magnifying glass",
-    "magnifier",
-    "eye loupe",
-    "jeweler loupe",
-    "watchmaker tool",
-    "watch tools",
-    "spring bar tool",
-    "caseback opener",
-    "screwdriver set",
-    "bench mat",
-    "movement holder",
-    "bergeon",
-)
 
 
 def is_watch_tool_text(text):
@@ -1711,53 +1450,74 @@ FULL ARTICLE TEXT:
 # SCRIPT GENERATION (STANDARD / HUMAN / MEME)
 # ============================================================
 
-def _human_fallback_script(article, research):
-    base = fallback_script(article, research)
+def _subject_label(article, research):
     brand = clean_text(research.get("brand", ""))
     model = clean_text(research.get("model", ""))
-    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
+    ref = clean_text(research.get("reference", ""))
+    joined = " ".join(x for x in (brand, model, ref) if x)
+    return joined or clean_text(article.get("title", "this watch"))
 
-    reactions = [
-        limit_scene(f"Okay, look at {subject} for a second.", max_words=11),
-        limit_scene(f"Honestly, {base['scenes'][1]['voice']}", max_words=19),
-        limit_scene(f"Wait—{base['scenes'][2]['voice']}", max_words=19),
-        limit_scene(f"Here is the catch: {base['scenes'][3]['voice']}", max_words=19),
-        limit_scene(f"So is {subject} actually worth it? {base['scenes'][4]['voice']}", max_words=19),
+
+def _watchmaker_fallback_script(article, research):
+    base = fallback_script(article, research)
+    subject = _subject_label(article, research)
+    lines = [
+        limit_scene(f"A closer look at {subject}.", max_words=11),
+        limit_scene(base["scenes"][1]["voice"], max_words=18),
+        limit_scene(base["scenes"][2]["voice"], max_words=18),
+        limit_scene(base["scenes"][3]["voice"], max_words=18),
+        limit_scene(base["scenes"][4]["voice"], max_words=18),
     ]
     for idx, scene in enumerate(base["scenes"]):
-        scene["voice"] = sanitize_human_words(reactions[idx])
-    base["caption"] = f"{base['title']} — honest take ({article.get('source', 'The Chrono Archive')})"[:2200]
+        scene["voice"] = sanitize_watchmaker_words(lines[idx])
+    base["caption"] = build_caption(base["title"], article.get("source", ""))[:2200]
+    return base
+
+
+def _human_fallback_script(article, research):
+    base = fallback_script(article, research)
+    subject = _subject_label(article, research)
+
+    reactions = [
+        limit_scene(f"Look closely at {subject}.", max_words=11),
+        limit_scene(f"What stands out first: {base['scenes'][1]['voice']}", max_words=18),
+        limit_scene(f"Notice the details here: {base['scenes'][2]['voice']}", max_words=18),
+        limit_scene(f"The practical takeaway: {base['scenes'][3]['voice']}", max_words=18),
+        limit_scene(f"Bottom line on {subject}: {base['scenes'][4]['voice']}", max_words=18),
+    ]
+    for idx, scene in enumerate(base["scenes"]):
+        scene["voice"] = sanitize_watchmaker_words(reactions[idx])
+    base["caption"] = f"{base['title']} — collector notes ({article.get('source', 'The Chrono Archive')})"[:2200]
     return base
 
 
 def _meme_fallback_script(article, research):
     base = fallback_script(article, research)
-    brand = clean_text(research.get("brand", ""))
-    model = clean_text(research.get("model", ""))
-    subject = " ".join(x for x in (brand, model) if x) or clean_text(article.get("title", "this watch"))
+    subject = _subject_label(article, research)
 
     meme_lines = [
-        limit_scene(f"Yo what kind of {subject} is this?!", max_words=11),
-        limit_scene(f"Bro why is nobody talking about {base['scenes'][1]['voice']}", max_words=19),
-        limit_scene(f"Nah hold on, {base['scenes'][2]['voice']}", max_words=19),
-        limit_scene(f"Ayo what kind of bomboclat move is {base['scenes'][3]['voice']}", max_words=19),
-        limit_scene(f"Chat is {subject} cooked or valid? {base['scenes'][4]['voice']}", max_words=19),
+        limit_scene(f"Hold up, look at {subject}.", max_words=11),
+        limit_scene(f"Nobody warned us about {base['scenes'][1]['voice']}", max_words=18),
+        limit_scene(f"Wait a second, {base['scenes'][2]['voice']}", max_words=18),
+        limit_scene(f"Wild choice right here: {base['scenes'][3]['voice']}", max_words=18),
+        limit_scene(f"So where does {subject} land? {base['scenes'][4]['voice']}", max_words=18),
     ]
     for idx, scene in enumerate(base["scenes"]):
         scene["voice"] = prep_spoken_text(meme_lines[idx])
-    base["caption"] = f"{base['title']} — unhinged watch check ({article.get('source', 'The Chrono Archive')})"[:2200]
+    base["caption"] = f"{base['title']} — quick watch take ({article.get('source', 'The Chrono Archive')})"[:2200]
     return base
 
 
 def generate_script(article, research, topic_query="", voice_style="standard"):
     style = (voice_style or VOICE_STYLE or "standard").strip().lower()
+    log.info("SCRIPT MODE: style=%s", style)
 
     if not _gemini_available() and not (FALLBACK_API_KEY and FALLBACK_BASE_URL):
         if style == "meme":
             return _meme_fallback_script(article, research)
         if style == "human":
             return _human_fallback_script(article, research)
-        return fallback_script(article, research)
+        return _watchmaker_fallback_script(article, research)
 
     focus = (
         f"Additional user topic: {topic_query}\n"
@@ -1766,34 +1526,36 @@ def generate_script(article, research, topic_query="", voice_style="standard"):
 
     if style == "meme":
         style_instructions = """
-VOICE STYLE: UNHINGED MEME / BRAINROT COLLECTOR AUDIO
-- Write chaotic, funny, internet-brained watch reaction lines inspired by viral clip energy like "what kind of fruit is this" or "what kind of bomboclat is this".
-- Keep it punchy, absurd, and expressive for short-form Reels while still referencing real details from the article.
+VOICE STYLE: SHARP, PUNCHY COLLECTOR MEME NARRATION
+- Keep lines snappy, lively, and easy to follow on a deep male voiceover without sounding messy or cut off.
+- Every scene must be a complete spoken thought—never trail off mid-clause.
 - Do NOT invent fake specs or reference numbers; keep watch facts grounded in the article.
-- Scene 1 hook: maximum 11 words.
-- Scenes 2-5: 10-18 words each.
+- Scene 1 hook: 5 to 11 words.
+- Scenes 2-5: 10 to 17 complete words each.
 """
     elif style == "human":
         style_instructions = """
-VOICE STYLE: HUMAN WATCH COLLECTOR & EDITOR
-- Sound like a sharp, opinionated watch friend talking out loud—not a spec sheet or robotic AI.
+VOICE STYLE: GROUNDED WATCH COLLECTOR & EDITOR
+- Sound like an experienced collector sharing clear, measured observations for a deep male voiceover.
 - BANNED WORDS: Never use "timepiece", "horological", "masterpiece", "delve", "testament", "elevate", "stunning", "boasts", "unveils", or "craftsmanship".
-- Mix short 3-6 word reactions ("Honestly, that's bold.", "Wait a second.") with natural conversational sentences.
+- Every scene must be a complete sentence that lands cleanly at the end.
 - Strictly grounded in the article; never invent facts or specifications.
-- Scene 1 hook: maximum 11 words.
-- Scenes 2-5: 13-19 words each.
+- Scene 1 hook: 5 to 11 words.
+- Scenes 2-5: 12 to 18 complete words each.
 """
     else:
         style_instructions = """
-VOICE STYLE: FACTUAL HOROLOGY REEL
-- Short, natural spoken sentences.
-- Strictly grounded in the article; never invent facts or specifications.
-- Scene 1 hook: maximum 11 words.
-- Scenes 2-5: 14-19 words each.
+VOICE STYLE: SMOOTH WATCHMAKER & ARCHIVE NARRATOR
+- Calm, unhurried, deliberate watchmaker delivery suited to a deep, steady male voice.
+- Emphasize proportions, dial clarity, case lines, movement architecture, and real article facts.
+- BANNED WORDS: Never use "timepiece", "horological", "masterpiece", "delve", "testament", "elevate", "stunning", "boasts", "unveils", or "craftsmanship".
+- Every scene must be a complete, smooth spoken sentence—never cut off mid-thought.
+- Scene 1 hook: 5 to 11 words.
+- Scenes 2-5: 12 to 18 complete words each.
 """
 
     prompt = f"""
-Write a factual, grounded horology Reel script.
+Write a factual, grounded watch Reel script.
 
 {focus}{style_instructions}
 
@@ -1832,7 +1594,7 @@ Return ONLY JSON:
 
     data = gemini_json(
         prompt,
-        temperature=0.75 if style == "meme" else (0.55 if style == "human" else 0.35),
+        temperature=0.65 if style == "meme" else (0.45 if style == "human" else 0.3),
         timeout=30,
     )
 
@@ -1845,7 +1607,7 @@ Return ONLY JSON:
             return _meme_fallback_script(article, research)
         if style == "human":
             return _human_fallback_script(article, research)
-        return fallback_script(article, research)
+        return _watchmaker_fallback_script(article, research)
 
     valid_views = {
         "front", "back", "detail", "wrist", "people",
@@ -1853,10 +1615,10 @@ Return ONLY JSON:
     }
 
     for idx, scene in enumerate(data["scenes"]):
-        max_w = 11 if idx == 0 else 20
+        max_w = 11 if idx == 0 else 19
         raw_voice = prep_spoken_text(scene.get("voice", ""))
-        if style == "human":
-            raw_voice = sanitize_human_words(raw_voice)
+        if style in {"standard", "human"}:
+            raw_voice = sanitize_watchmaker_words(raw_voice)
 
         scene["voice"] = limit_scene(
             raw_voice,
@@ -1887,7 +1649,7 @@ Return ONLY JSON:
                 return _meme_fallback_script(article, research)
             if style == "human":
                 return _human_fallback_script(article, research)
-            return fallback_script(article, research)
+            return _watchmaker_fallback_script(article, research)
 
         if not scene["image_search"]:
             scene["image_search"] = build_scene_query(
@@ -1960,7 +1722,7 @@ def fallback_script(article, research=None):
 
     body_pool = []
     for sentence in sentences:
-        cleaned = limit_scene(sentence, max_words=19)
+        cleaned = limit_scene(sentence, max_words=18)
         if cleaned and cleaned not in body_pool and cleaned != hook:
             body_pool.append(cleaned)
         if len(body_pool) == 4:
@@ -1969,11 +1731,11 @@ def fallback_script(article, research=None):
     while len(body_pool) < 4:
         if len(body_pool) == 0:
             body_pool.append(
-                limit_scene(f"This story covers {title}.", max_words=19)
+                limit_scene(f"This story covers {title}.", max_words=18)
             )
         elif identity and len(body_pool) == 1:
             body_pool.append(
-                limit_scene(f"The focus is on {identity}.", max_words=19)
+                limit_scene(f"The focus is on {identity}.", max_words=18)
             )
         else:
             body_pool.append(
@@ -3085,33 +2847,6 @@ def _parse_vtt_or_srt_cues(subtitle_path):
     return cues
 
 
-def _apply_meme_audio_flavour(mp3_path):
-    raw_mp3 = mp3_path.with_name(f"raw_{mp3_path.name}")
-    try:
-        mp3_path.replace(raw_mp3)
-        # Slightly higher-pitched + faster unhinged meme delivery without breaking speech clarity
-        run([
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_mp3),
-            "-af",
-            "asetrate=44100*1.12,aresample=44100,atempo=1.06",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "128k",
-            str(mp3_path),
-        ], timeout=60)
-        raw_mp3.unlink(missing_ok=True)
-    except Exception as exc:
-        log.warning("Meme audio effect skipped: %s", exc)
-        if raw_mp3.exists() and not mp3_path.exists():
-            raw_mp3.replace(mp3_path)
-        else:
-            raw_mp3.unlink(missing_ok=True)
-
-
 def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     spoken = prep_spoken_text(text)
     output.unlink(missing_ok=True)
@@ -3119,8 +2854,15 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     sub_file.unlink(missing_ok=True)
 
     style = (voice_style or VOICE_STYLE or "standard").strip().lower()
-    raw_rate = "+16%" if style == "meme" else TTS_RATE
-    raw_pitch = "+5Hz" if style == "meme" else TTS_PITCH
+    if style == "meme":
+        raw_rate = os.getenv("TTS_MEME_RATE", "+4%").strip()
+        raw_pitch = os.getenv("TTS_MEME_PITCH", "-4Hz").strip()
+    elif style == "human":
+        raw_rate = os.getenv("TTS_HUMAN_RATE", "-1%").strip()
+        raw_pitch = os.getenv("TTS_HUMAN_PITCH", "-6Hz").strip()
+    else:
+        raw_rate = TTS_RATE
+        raw_pitch = TTS_PITCH
 
     def _norm_edge_rate(val):
         s = str(val or "").strip()
@@ -3145,14 +2887,15 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     rate_val = _norm_edge_rate(raw_rate)
     pitch_val = _norm_edge_pitch(raw_pitch)
 
-    voices = []
-    if style == "meme":
-        for v in ("en-US-GuyNeural", "en-US-ChristopherNeural", TTS_VOICE):
-            if v and v not in voices:
-                voices.append(v)
-    for voice in EDGE_VOICES:
-        if voice and voice not in voices:
-            voices.append(voice)
+    # Single deep male voice primary, followed by ordered fallbacks only if unavailable
+    voices = list(dict.fromkeys([
+        TTS_VOICE,
+        "en-US-ChristopherNeural",
+        "en-US-GuyNeural",
+        "en-US-BrianNeural",
+        "en-US-AndrewNeural",
+    ]))
+    voices = [v for v in voices if v]
 
     for voice in voices:
         for attempt in range(2):
@@ -3170,37 +2913,20 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
                 ]
 
                 if rate_val:
-                    command.append(
-                        f"--rate={rate_val}"
-                    )
+                    command.append(f"--rate={rate_val}")
 
                 if pitch_val:
-                    command.append(
-                        f"--pitch={pitch_val}"
-                    )
+                    command.append(f"--pitch={pitch_val}")
 
                 run(command, timeout=90)
 
-                if (
-                    output.exists()
-                    and output.stat().st_size > 1000
-                ):
+                if output.exists() and output.stat().st_size > 1000:
                     cues = _parse_vtt_or_srt_cues(sub_file) if timings_out is not None else []
                     sub_file.unlink(missing_ok=True)
-                    if style == "meme":
-                        before_dur = audio_duration(output)
-                        _apply_meme_audio_flavour(output)
-                        after_dur = audio_duration(output)
-                        factor = (after_dur / before_dur) if before_dur > 0 else 1.0
-                        if timings_out is not None:
-                            timings_out.clear()
-                            timings_out.extend([
-                                (s * factor, e * factor, t)
-                                for s, e, t in cues
-                            ])
-                    elif timings_out is not None:
+                    if timings_out is not None:
                         timings_out.clear()
                         timings_out.extend(cues)
+                    log.info("TTS voice used: %s (pitch=%s rate=%s)", voice, pitch_val or "default", rate_val or "default")
                     return
 
             except Exception as exc:
@@ -3217,7 +2943,6 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     if timings_out is not None:
         timings_out.clear()
 
-    # Secondary TTS fallback via gTTS (if installed and reachable) before falling back to silent audio
     try:
         from gtts import gTTS
         tts_obj = gTTS(text=spoken or "Watch story.", lang="en", slow=False)
@@ -3228,7 +2953,7 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     except Exception as exc:
         log.warning("gTTS fallback unavailable/failed: %s", exc)
 
-    log.error("All TTS providers failed for text: %r — generating silent audio track (no hum).", spoken[:80])
+    log.error("All TTS providers failed for text: %r — generating silent audio track.", spoken[:80])
     run([
         "ffmpeg",
         "-y",
@@ -4343,6 +4068,8 @@ def main():
         ):
             time.sleep(8)
 
-import viral; viral.install(globals())
+
+viral.install(globals())
+
 if __name__ == "__main__":
     main()
