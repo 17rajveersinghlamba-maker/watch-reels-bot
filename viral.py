@@ -1,157 +1,171 @@
 """viral.py - add-on for bot.py (THE CHRONO ARCHIVE). Only adds, never removes.
-​Install: keep this file next to bot.py with ONE line directly above
-if __name__ == "__main__": at the bottom of bot.py:
-​import viral; viral.install(globals())
-​VOICE_STYLE options: shuffle (random each reel), viral, convo (two friends
+
+Install: keep this file next to bot.py with ONE line directly above
+`if __name__ == "__main__":` at the bottom of bot.py:
+
+    import viral; viral.install(globals())
+
+VOICE_STYLE options: shuffle (random each reel), viral, convo (two friends
 talking), meme (+ MEME_FLAVOR: shuffle/confused/hype/roast/unhinged),
 parable (relatable comic/parable watch storytelling),
 standard / human (original bot behaviour, untouched).
-​Also: plain-language hooks for normal people, big on-screen hook text,
+
+Also: plain-language hooks for normal people, big on-screen hook text,
 episode number in the brand line, caption with question + share line +
 hashtags, clean studio cutouts for white-background shots, punch-in on
 repeated photos, viral-leaning story picking, fewer vision-judge calls.
 """
-​import logging
+
+import logging
 import os
 import random
 import re
 import time
 import textwrap
 from pathlib import Path
-​from PIL import Image, ImageDraw, ImageFilter, ImageOps
-​W, H = 1080, 1920
-​S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
-"style": "viral", "ep": 0, "pool": [], "bk": 0}
-​BRAND_TAGS = {
-"Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
-"Audemars Piguet": "#audemarspiguet", "Tudor": "#tudor",
-"Seiko": "#seiko", "Grand Seiko": "#grandseiko", "Cartier": "#cartier",
-"Breitling": "#breitling", "IWC": "#iwc", "Jaeger-LeCoultre": "#jlc",
-"Vacheron Constantin": "#vacheronconstantin", "Longines": "#longines",
-"TAG Heuer": "#tagheuer", "Heuer": "#heuer", "Zenith": "#zenith",
-"Panerai": "#panerai", "Hamilton": "#hamilton", "Casio": "#gshock",
-"Richard Mille": "#richardmille", "Hublot": "#hublot",
-"Blancpain": "#blancpain", "Breguet": "#breguet",
+
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+W, H = 1080, 1920
+
+S = {"hook": "", "ass_n": 0, "tts_n": 0, "seen": {}, "speakers": [],
+     "style": "viral", "ep": 0, "pool": [], "bk": 0}
+
+BRAND_TAGS = {
+    "Rolex": "#rolex", "Omega": "#omega", "Patek Philippe": "#patekphilippe",
+    "Audemars Piguet": "#audemarspiguet", "Tudor": "#tudor",
+    "Seiko": "#seiko", "Grand Seiko": "#grandseiko", "Cartier": "#cartier",
+    "Breitling": "#breitling", "IWC": "#iwc", "Jaeger-LeCoultre": "#jlc",
+    "Vacheron Constantin": "#vacheronconstantin", "Longines": "#longines",
+    "TAG Heuer": "#tagheuer", "Heuer": "#heuer", "Zenith": "#zenith",
+    "Panerai": "#panerai", "Hamilton": "#hamilton", "Casio": "#gshock",
+    "Richard Mille": "#richardmille", "Hublot": "#hublot",
+    "Blancpain": "#blancpain", "Breguet": "#breguet",
 }
-​CORE_TAGS = [
-"#watches", "#watchesofinstagram", "#watchcollector", "#horology",
-"#watchnerd", "#wruw", "#watchfam", "#watchreels", "#chronoarchive",
+
+CORE_TAGS = [
+    "#watches", "#watchesofinstagram", "#watchcollector", "#horology",
+    "#watchnerd", "#wruw", "#watchfam", "#watchreels", "#chronoarchive",
 ]
-​VIRAL_TERMS = {
-"rolex": 3, "patek": 3, "audemars": 3, "royal oak": 2, "nautilus": 2,
-"omega": 2, "speedmaster": 2, "moonwatch": 2, "submariner": 2,
-"daytona": 2, "tudor": 1, "seiko": 1, "casio": 1, "swatch": 2,
-"million": 3, "record": 3, "auction": 2, "sold": 2, "price": 2,
-"$": 2, "discontinued": 3, "rare": 2, "vintage": 1, "first": 1,
-"launch": 1, "new": 1, "vs": 2, "worth": 2, "secret": 2, "never": 1,
-"limited": 2, "steal": 2, "iconic": 1,
+
+VIRAL_TERMS = {
+    "rolex": 3, "patek": 3, "audemars": 3, "royal oak": 2, "nautilus": 2,
+    "omega": 2, "speedmaster": 2, "moonwatch": 2, "submariner": 2,
+    "daytona": 2, "tudor": 1, "seiko": 1, "casio": 1, "swatch": 2,
+    "million": 3, "record": 3, "auction": 2, "sold": 2, "price": 2,
+    "$": 2, "discontinued": 3, "rare": 2, "vintage": 1, "first": 1,
+    "launch": 1, "new": 1, "vs": 2, "worth": 2, "secret": 2, "never": 1,
+    "limited": 2, "steal": 2, "iconic": 1,
 }
-​------------------------------------------------------------------
-​helpers
-​------------------------------------------------------------------
-​def _hashtags(research):
-tags = []
-brands = [research.get("brand", "")] + [
-w.get("brand", "") for w in (research.get("other_watches") or [])[:2]
+
+
+# ------------------------------------------------------------------
+# helpers
+# ------------------------------------------------------------------
+
+def _hashtags(research):
+    tags = []
+    brands = [research.get("brand", "")] + [
+        w.get("brand", "") for w in (research.get("other_watches") or [])[:2]
+    ]
+    for b in brands:
+        t = BRAND_TAGS.get(str(b).strip())
+        if t and t not in tags:
+            tags.append(t)
+    return (tags[:2] + CORE_TAGS)[:11]
+
+
+def _viral_bonus(candidate):
+    blob = (
+        f"{candidate.get('title', '')} {candidate.get('summary', '')}"
+    ).lower()
+    return sum(w for term, w in VIRAL_TERMS.items() if term in blob)
+
+
+def _fp(img):
+    return bytes(p // 32 for p in img.convert("L").resize((8, 8)).tobytes())
+
+
+_REGIONS = [
+    (0.5, 0.5, 1.7), (0.5, 0.35, 2.0), (0.62, 0.6, 1.9), (0.4, 0.45, 2.3),
 ]
-for b in brands:
-t = BRAND_TAGS.get(str(b).strip())
-if t and t not in tags:
-tags.append(t)
-return (tags[:2] + CORE_TAGS)[:11]
-​def _viral_bonus(candidate):
-blob = (
-f"{candidate.get('title', '')} {candidate.get('summary', '')}"
-).lower()
-return sum(w for term, w in VIRAL_TERMS.items() if term in blob)
-​def _fp(img):
-return bytes(p // 32 for p in img.convert("L").resize((8, 8)).tobytes())
-​_REGIONS = [
-(0.5, 0.5, 1.7), (0.5, 0.35, 2.0), (0.62, 0.6, 1.9), (0.4, 0.45, 2.3),
-]
-​def _punch(img, n):
-cx, cy, z = _REGIONS[n % len(_REGIONS)]
-w, h = img.size
-cw, ch = int(w / z), int(h / z)
-if cw < 640:
-cw = min(w, 640)
-ch = int(cw * h / w)
-x = int(min(max(cx * w - cw / 2, 0), w - cw))
-y = int(min(max(cy * h - ch / 2, 0), h - ch))
-return img.crop((x, y, x + cw, y + ch))
-​def _bg_mask(img):
-"""255 = subject, 0 = white studio background (flood-filled from edges,
-so white sub-dials inside the watch are preserved)."""
-w, h = img.size
-bw = img.convert("L").point(lambda p: 255 if p > 238 else 0)
-seeds = [
-(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
-(w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
-]
-for s in seeds:
-if bw.getpixel(s) == 255:
-ImageDraw.floodfill(bw, s, 128)
-bg = bw.point(lambda p: 255 if p == 128 else 0)
-return ImageOps.invert(bg).filter(ImageFilter.GaussianBlur(1.2))
-​def _studio_backdrop():
-top, bot = (34, 27, 22), (9, 10, 13)
-g = Image.linear_gradient("L").resize((W, H))
-canvas = Image.composite(
-Image.new("RGB", (W, H), bot), Image.new("RGB", (W, H), top), g
-)
-glow = ImageOps.invert(Image.radial_gradient("L")).resize((W, H))
-glow = glow.point(lambda p: int(p * 0.55))
-return Image.composite(Image.new("RGB", (W, H), (120, 88, 50)), canvas, glow)
-​def _finish(canvas, output):
-g = Image.linear_gradient("L").resize((W, 780)).point(
-lambda p: int(185 * (p / 255)  1.65)
-)
-canvas.paste(Image.new("RGB", (W, 780), (6, 8, 12)), (0, H - 780), g)
-canvas.save(output, "JPEG", quality=95)
-​def _compose_cutout(src, mask):
-bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
-if bbox:
-src, mask = src.crop(bbox), mask.crop(bbox)
-canvas = _studio_backdrop()
-scale = min(W * 0.86 / src.width, 1100 / src.height)
-size = (max(1, int(src.width * scale)), max(1, int(src.height * scale)))
-subj = src.resize(size, Image.Resampling.LANCZOS)
-m = mask.resize(size, Image.Resampling.LANCZOS)
-x = (W - size[0]) // 2
-y = max(230, int(H * 0.40 - size[1] / 2))
-shadow = Image.new("L", (W, H), 0)
-shadow.paste(m.point(lambda p: int(p * 0.55)), (x, y + 30))
-shadow = shadow.filter(ImageFilter.GaussianBlur(40))
-canvas.paste(Image.new("RGB", (W, H), (0, 0, 0)), (0, 0), shadow)
-canvas.paste(subj, (x, y), m)
-return canvas
-​def _fallback_sanitize(text):
-cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
-replacements = {
-"timepiece": "watch",
-"timepieces": "watches",
-"horological": "watch",
-"masterpiece": "standout",
-"delve": "look",
-"testament": "proof",
-"elevate": "push",
-"stunning": "sharp",
-"boasts": "has",
-"unveils": "drops",
-"craftsmanship": "build",
-"iconic": "well-known",
-"legendary": "famous",
-}
-for bad, good in replacements.items():
-cleaned = re.sub(r"\b" + re.escape(bad) + r"\b", good, cleaned, flags=re.I)
-return re.sub(r"\s+", " ", cleaned).strip()
-​------------------------------------------------------------------
-​scripts: viral / convo / meme (with flavors)
-​------------------------------------------------------------------
-​VOICE_A = "en-US-ChristopherNeural"
-VOICE_B = "en-US-BrianNeural"
-VOICE_MEME = "en-US-ChristopherNeural"
-​PLAIN = """
+
+
+def _punch(img, n):
+    cx, cy, z = _REGIONS[n % len(_REGIONS)]
+    w, h = img.size
+    cw, ch = int(w / z), int(h / z)
+    if cw < 640:
+        cw = min(w, 640)
+        ch = int(cw * h / w)
+    x = int(min(max(cx * w - cw / 2, 0), w - cw))
+    y = int(min(max(cy * h - ch / 2, 0), h - ch))
+    return img.crop((x, y, x + cw, y + ch))
+
+
+def _bg_mask(img):
+    """255 = subject, 0 = white studio background (flood-filled from edges,
+    so white sub-dials inside the watch are preserved)."""
+    w, h = img.size
+    bw = img.convert("L").point(lambda p: 255 if p > 238 else 0)
+    seeds = [
+        (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+        (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
+    ]
+    for s in seeds:
+        if bw.getpixel(s) == 255:
+            ImageDraw.floodfill(bw, s, 128)
+    bg = bw.point(lambda p: 255 if p == 128 else 0)
+    return ImageOps.invert(bg).filter(ImageFilter.GaussianBlur(1.2))
+
+
+def _studio_backdrop():
+    top, bot = (34, 27, 22), (9, 10, 13)
+    g = Image.linear_gradient("L").resize((W, H))
+    canvas = Image.composite(
+        Image.new("RGB", (W, H), bot), Image.new("RGB", (W, H), top), g
+    )
+    glow = ImageOps.invert(Image.radial_gradient("L")).resize((W, H))
+    glow = glow.point(lambda p: int(p * 0.55))
+    return Image.composite(Image.new("RGB", (W, H), (120, 88, 50)), canvas, glow)
+
+
+def _finish(canvas, output):
+    g = Image.linear_gradient("L").resize((W, 780)).point(
+        lambda p: int(185 * (p / 255) ** 1.65)
+    )
+    canvas.paste(Image.new("RGB", (W, 780), (6, 8, 12)), (0, H - 780), g)
+    canvas.save(output, "JPEG", quality=95)
+
+
+def _compose_cutout(src, mask):
+    bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
+    if bbox:
+        src, mask = src.crop(bbox), mask.crop(bbox)
+    canvas = _studio_backdrop()
+    scale = min(W * 0.86 / src.width, 1100 / src.height)
+    size = (max(1, int(src.width * scale)), max(1, int(src.height * scale)))
+    subj = src.resize(size, Image.Resampling.LANCZOS)
+    m = mask.resize(size, Image.Resampling.LANCZOS)
+    x = (W - size[0]) // 2
+    y = max(230, int(H * 0.40 - size[1] / 2))
+    shadow = Image.new("L", (W, H), 0)
+    shadow.paste(m.point(lambda p: int(p * 0.55)), (x, y + 30))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(40))
+    canvas.paste(Image.new("RGB", (W, H), (0, 0, 0)), (0, 0), shadow)
+    canvas.paste(subj, (x, y), m)
+    return canvas
+
+
+# ------------------------------------------------------------------
+# scripts: viral / convo / meme (with flavors)
+# ------------------------------------------------------------------
+
+VOICE_A = "en-US-AndrewNeural"
+VOICE_B = "en-US-AriaNeural"
+VOICE_MEME = "en-US-GuyNeural"
+
+PLAIN = """
 WRITE FOR NORMAL PEOPLE who know NOTHING about watches. Zero jargon: if you
 must use a watch term (complication, caliber, reference, bezel, chronograph),
 explain it in plain words or skip it. Never open with a model name or
@@ -160,33 +174,40 @@ Good hooks: "Why does this watch have so many dials?"
 "Wait, this tiny thing costs more than a car?" "Have you ever seen a watch like this?"
 Bad hooks: "Jaeger-LeCoultre launches the Ultra Thin Reverso."
 """
-​FLAVORS = {
-"confused": "A baffled friend trying to understand it: 'bro what even is this', "
-"'I don't get it... wait, actually?'. Funny, honest confusion.",
-"hype": "Over-the-top hype commentator: 'NO WAY', 'that is insane', "
-"everything is the best thing ever, big energy.",
-"roast": "Playful roast of the watch, its price or its design (never of "
-"people), ending with grudging respect.",
-"unhinged": "Chaotic internet brain: absurd comparisons, fast jokes, "
-"random reactions, still built on real article facts.",
+
+FLAVORS = {
+    "confused": "A baffled friend trying to understand it: 'bro what even is this', "
+                "'I don't get it... wait, actually?'. Funny, honest confusion.",
+    "hype": "Over-the-top hype commentator: 'NO WAY', 'that is insane', "
+            "everything is the best thing ever, big energy.",
+    "roast": "Playful roast of the watch, its price or its design (never of "
+             "people), ending with grudging respect.",
+    "unhinged": "Chaotic internet brain: absurd comparisons, fast jokes, "
+                "random reactions, still built on real article facts.",
 }
-​def _resolve_style():
-raw = os.getenv("VOICE_STYLE", "").strip().lower()
-if raw == "shuffle":
-return random.choice(["viral", "meme"])
-if raw in ("", "viral"):
-return "viral"
-if raw in ("convo", "meme", "parable"):
-return raw
-if raw in ("comic", "comic_parable"):
-return "parable"
-return None  # standard / human: leave the original bot behaviour
-​def _pick_flavor():
-raw = os.getenv("MEME_FLAVOR", "").strip().lower()
-return raw if raw in FLAVORS else random.choice(list(FLAVORS))
-​def _style_block(style, flavor):
-if style == "parable":
-return """
+
+
+def _resolve_style():
+    raw = os.getenv("VOICE_STYLE", "").strip().lower()
+    if raw == "shuffle":
+        return random.choice(["viral", "meme"])
+    if raw in ("", "viral"):
+        return "viral"
+    if raw in ("convo", "meme", "parable"):
+        return raw
+    if raw in ("comic", "comic_parable"):
+        return "parable"
+    return None  # standard / human: leave the original bot behaviour
+
+
+def _pick_flavor():
+    raw = os.getenv("MEME_FLAVOR", "").strip().lower()
+    return raw if raw in FLAVORS else random.choice(list(FLAVORS))
+
+
+def _style_block(style, flavor):
+    if style == "parable":
+        return """
 FORMAT: RELATABLE HOROLOGY PARABLE / COMIC STORY, 5 scenes.
 Tell a crisp, human story or contrast (like two collectors with opposite priorities,
 chasing hype vs. peace of mind, or a classic Aesop-style lesson anchored in the article's watch).
@@ -195,51 +216,58 @@ chasing hype vs. peace of mind, or a classic Aesop-style lesson anchored in the 
 3 TURN (12-18 words): introduce the second mindset or surprising truth from the article.
 4 REALIZATION (12-18 words): show the ironic twist or quiet payoff that makes people pause.
 5 MORAL + DEBATE (max 18 words): deliver a punchy one-line takeaway that echoes scene 1,
-then ask viewers a split-opinion question ("Which one are you, or would you still buy it?").
+  then ask viewers a split-opinion question ("Which one are you, or would you still buy it?").
 Keep language conversational, vivid, and grounded strictly in the article's real watch details.
 """
-if style == "convo":
-return """
+    if style == "convo":
+        return """
 FORMAT: A TEXT-CONVERSATION BETWEEN TWO FRIENDS, 5 lines alternating A, B, A, B, A.
 A = curious normal person who knows nothing about watches.
 B = the watch-obsessed friend who explains in plain words.
 1 (A, max 14 words): a genuine reaction or question about what they are
-looking at, e.g. "Wait, what even is this? Why does it have so many dials?"
+  looking at, e.g. "Wait, what even is this? Why does it have so many dials?"
 2 (B, max 20 words): the plain-language answer with the most surprising real
-fact from the article.
+  fact from the article.
 3 (A, max 20 words): a funny, skeptical or amazed reaction,
-e.g. "Okay but who actually needs that?"
+  e.g. "Okay but who actually needs that?"
 4 (B, max 20 words): the twist or best detail most people miss.
 5 (A, max 20 words): a verdict that echoes line 1 and ends with a
-split-opinion question to viewers, e.g. "Fine, I'd wear it. Would you?"
+  split-opinion question to viewers, e.g. "Fine, I'd wear it. Would you?"
 """
-if style == "meme":
-return f"""
+    if style == "meme":
+        return f"""
 FORMAT: SINGLE NARRATOR, MEME ENERGY, 5 scenes. Flavor: {FLAVORS[flavor]}
 1 (max 11 words): the funniest possible hook, a reaction a normal person would have.
 2-4 (10-18 words each): jokes and reactions, each tied to ONE real fact from the article.
-5 (max 18 words): punchline that echoes the hook, then ask viewers a
-split-opinion question ("valid or cooked?").
+5 (18 words): punchline that echoes the hook, then ask viewers a
+  split-opinion question ("valid or cooked?").
 Keep language PG: no slurs, no heavy cursing. Do not invent specs or prices.
 """
-return """
+    return """
 FORMAT: SINGLE NARRATOR, 5 scenes.
 1 HOOK (max 9 words): a surprising claim, tension or question that opens a curiosity gap.
 2 STORY (12-17 words): the most surprising concrete fact in the article.
 3 TWIST (12-17 words): the detail most people miss. Start with "But" or "Here's the part".
 4 PROOF (12-17 words): one more specific detail that makes people want it or argue about it.
 5 PAYOFF + DEBATE (max 18 words): echo the hook to close the loop, then ask
-a split-opinion question such as "Would you wear it, or pass?"
+  a split-opinion question such as "Would you wear it, or pass?"
 """
-​def _script(ns, article, research, topic_query, style, flavor):
-import json
-clean_text = ns["clean_text"]
-limit_scene = ns["limit_scene"]
-sanitize = ns.get("sanitize_human_words") or ns.get("sanitize_watchmaker_words") or _fallback_sanitize
-is_bad = ns["is_boilerplate_or_ad_text"]
-build_q = ns["build_scene_query"]
-​focus = f"Extra focus requested: {topic_query}\n" if topic_query else ""
-prompt = f"""
+
+
+def _default_sanitize(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _script(ns, article, research, topic_query, style, flavor):
+    import json
+    clean_text = ns["clean_text"]
+    limit_scene = ns["limit_scene"]
+    sanitize = ns.get("sanitize_human_words") or _default_sanitize
+    is_bad = ns["is_boilerplate_or_ad_text"]
+    build_q = ns["build_scene_query"]
+
+    focus = f"Extra focus requested: {topic_query}\n" if topic_query else ""
+    prompt = f"""
 You write viral Instagram Reels scripts for a watch page called THE CHRONO ARCHIVE.
 Goal: maximum watch-time, shares, saves and comments. {focus}
 {PLAIN}
@@ -250,291 +278,320 @@ BANNED words: timepiece, horological, masterpiece, delve, testament, elevate,
 stunning, boasts, unveils, craftsmanship, iconic, legendary.
 {_style_block(style, flavor)}
 Also return:
-​hook_text: max 6 words, plain language, shown big on screen in the first 2 seconds.
-​caption_body: two short lines, the last line is a question.
-​per scene: speaker ("A" or "B"; always "A" unless this is a conversation),
-view (front, back, detail, wrist, people, workshop, historical, environment),
-photo_hint (a literal photo of what is said), image_search (exact brand/model/reference).
-​ARTICLE RESEARCH:
+- hook_text: max 6 words, plain language, shown big on screen in the first 2 seconds.
+- caption_body: two short lines, the last line is a question.
+- per scene: speaker ("A" or "B"; always "A" unless this is a conversation),
+  view (front, back, detail, wrist, people, workshop, historical, environment),
+  photo_hint (a literal photo of what is said), image_search (exact brand/model/reference).
+
+ARTICLE RESEARCH:
 {json.dumps(research, ensure_ascii=False)}
-​ARTICLE TITLE: {article['title']}
+
+ARTICLE TITLE: {article['title']}
 ARTICLE TEXT:
 {article['text']}
-​Return ONLY JSON:
+
+Return ONLY JSON:
 {{"title":"","hook_text":"","caption_body":"",
 "scenes":[{{"speaker":"A","voice":"","view":"detail","photo_hint":"","image_search":""}}]}}
 """
-data = ns["gemini_json"](
-prompt, temperature=0.85 if style == "meme" else 0.7, timeout=30)
-if not data or not isinstance(data.get("scenes"), list) 
-or len(data["scenes"]) != 5:
-return None
-​valid = {"front", "back", "detail", "wrist", "people",
-"workshop", "historical", "environment"}
-first_max = 14 if style == "convo" else 11
-for i, sc in enumerate(data["scenes"]):
-voice = limit_scene(sanitize(sc.get("voice", "")),
-max_words=first_max if i == 0 else 22)
-if not voice or is_bad(voice):
-return None
-sc["voice"] = voice
-sc["photo_hint"] = clean_text(sc.get("photo_hint", ""))
-sc["image_search"] = clean_text(sc.get("image_search", ""))
-view = clean_text(sc.get("view", "detail")).lower()
-sc["view"] = view if view in valid else "detail"
-if not sc["image_search"]:
-sc["image_search"] = build_q(article, research, sc)
-spk = str(sc.get("speaker", "")).strip().upper()
-if style != "convo":
-spk = "A"
-elif spk not in ("A", "B"):
-spk = "A" if i % 2 == 0 else "B"
-sc["speaker"] = spk
-​hook_voice = data["scenes"][0]["voice"]
-hook_text = clean_text(data.get("hook_text", "")).upper()
-if not hook_text or len(hook_text.split()) > 7:
-hook_text = " ".join(hook_voice.upper().split()[:6]).rstrip(".,!?")
-data["hook_text"] = hook_text
-data["title"] = clean_text(data.get("title")) or article["title"]
-data["style"] = style
-​body = clean_text(data.get("caption_body", ""))
-src = article.get("source", "")
-data["caption"] = (
-f"{hook_voice}\n\n{body}\n\n"
-"Send this to a friend who is into watches (or isn't, yet).\n"
-"Follow @chrono_archivist for a new watch story every day.\n\n"
-f"Source: {src}\n\n{' '.join(_hashtags(research))}"
-)[:2200]
-return data
-​def _local_script(ns, article, research, style):
-"""No-AI backup that still makes sense: a plain hook, the 3 most
-concrete real sentences from the article, then a debate question."""
-clean_text = ns["clean_text"]
-limit_scene = ns["limit_scene"]
-is_bad = ns["is_boilerplate_or_ad_text"]
-text = ns"clean_article_text")
-brand = clean_text(research.get("brand", ""))
-model = clean_text(research.get("model", ""))
-subject = " ".join(x for x in (brand, model) if x)
-if len(subject) > 40 or not subject:
-subject = ""
-hot = ("first", "only", "never", "rare", "limited", "sold", "record",
-"price", "million", "launch", "new", "cheap", "lightweight")
-scored = []
-for i, sent in enumerate(re.split(r"(?<=[.!?])\s+", text)):
-sent = clean_text(re.sub(r"\s+([.,!?])", r"\1",
-re.sub(r"([^)]*)", "", sent)))
-if not 40 <= len(sent) <= 220 or is_bad(sent):
-continue
-low = " " + sent.lower() + " "
-if any(w in low for w in (" i ", " we ", " our ", " my ")):
-continue
-pts = 2 * bool(re.search(r"\d", sent)) + sum(w in low for w in hot)
-scored.append((-pts, i, sent))
-picks = [x[2] for x in sorted(sorted(scored)[:3], key=lambda t: t[1])]
-while len(picks) < 3:
-picks.append("The details come straight from the published review.")
-picks = [limit_scene(x, max_words=20) for x in picks]
-what = f"the {subject}" if subject else "this watch"
-if style == "convo":
-lines = [f"Wait, what even is {what}?", picks[0],
-"Okay, that's actually kind of interesting.", picks[1],
-"Fine, I'd wear it. Would you?"]
-spk = ["A", "B", "A", "B", "A"]
-elif style == "meme":
-lines = [f"Bro, what even is {what}?", picks[0], picks[1], picks[2],
-"So, valid or cooked?"]
-spk = ["A"] * 5
-elif style == "parable":
-lines = [
-f"Two collectors look at {what}—and see two totally different worlds.",
-picks[0],
-picks[1],
-picks[2],
-"Most chase hype to impress strangers; the smart ones buy what stays. Which side are you on?",
-]
-spk = ["A"] * 5
-else:
-lines = [f"Have you ever seen {what}?", picks[0], picks[1], picks[2],
-"So would you wear it, or pass?"]
-spk = ["A"] * 5
-base = ns["fallback_script"](article, research)
-for i, sc in enumerate(base["scenes"][:5]):
-sc["voice"] = lines[i]
-sc["speaker"] = spk[i]
-hook_text = " ".join(lines[0].upper().split()[:6]).rstrip(".,!?")
-base["hook_text"] = hook_text
-base["style"] = style
-base["caption"] = (
-f"{lines[0]}\n\n{lines[4]}\n\n"
-"Send this to a friend who is into watches (or isn't, yet).\n"
-"Follow @chrono_archivist for a new watch story every day.\n\n"
-f"Source: {article.get('source', '')}\n\n"
-f"{' '.join(_hashtags(research))}"
-)[:2200]
-return base
-​------------------------------------------------------------------
-​install
-​------------------------------------------------------------------
-​def install(ns):
-orig_gen = ns["generate_script"]
-orig_compose = ns["compose_photo"]
-orig_choose = ns["choose_article"]
-orig_ass = ns["write_ass"]
-orig_tts = ns["tts_mp3"]
-orig_backdrop = ns["make_backdrop"]
-​def generate_script(article, research, topic_query="", voice_style=None):
-style = _resolve_style()
-if style is None:
-return orig_gen(article, research, topic_query,
-voice_style or ns.get("VOICE_STYLE", "standard"))
-S.update(seen={}, ass_n=0, tts_n=0, hook="", speakers=[],
-style=style, ep=0, pool=[], bk=0)
-try:
-S["ep"] = len(ns
-​)
-except Exception:
-pass
-flavor = _pick_flavor() if style == "meme" else ""
-data = None
-for attempt in range(4):
-ns["GEMINI_COOLDOWN_UNTIL"] = 0.0
-data = _script(ns, article, research, topic_query, style, flavor)
-if data:
-break
-if attempt < 3:
-ns["log"].warning("Script attempt %d failed, retrying in 20s",
-attempt + 1)
-time.sleep(20)
-if data:
-ns["log"].info("SCRIPT SOURCE: AI (%s)", style)
-else:
-ns["log"].warning("SCRIPT SOURCE: LOCAL BACKUP (AI unavailable)")
-data = _local_script(ns, article, research, style)
-ns["VOICE_STYLE"] = style
-S["hook"] = data.get("hook_text", "")
-S["speakers"] = [sc["speaker"] for sc in data["scenes"]]
-ns["log"].info("STYLE=%s %s", style, flavor)
-return data
-​def tts_mp3(text, output, timings_out=None, voice_style="standard"):
-# Always prioritize the single deep smooth watchmaker voice first; only use other voices if that fails
-deep_first = [VOICE_A, "en-US-ChristopherNeural", "en-US-BrianNeural"]
-old_v, old_r, old_p = ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"]
-ns["EDGE_VOICES"] = list(dict.fromkeys(deep_first + [v for v in old_v if v not in deep_first]))
-ns["TTS_RATE"] = "-2%"
-ns["TTS_PITCH"] = "-5Hz"
-try:
-return orig_tts(text, output, timings_out=timings_out,
-voice_style="human")
-finally:
-ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"] = old_v, old_r, old_p
-​def _do_compose(src, output, variant=0):
-working = ImageOps.exif_transpose(src).convert("RGB")
-try:
-fp = _fp(working)
-n = S["seen"].get(fp, 0)
-S["seen"][fp] = n + 1
-shown = _punch(working, n) if n else working
-small = shown.copy()
-small.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
-mask = _bg_mask(small)
-bg_frac = mask.histogram()[0] / float(max(1, small.width * small.height))
-bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
-subj_area_frac = 0.0
-if bbox:
-subj_area_frac = ((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) / float(max(1, small.width * small.height))
-if 0.22 < bg_frac <= 0.78 and subj_area_frac >= 0.08:
-_finish(_compose_cutout(small, mask), output)
-else:
-orig_compose(shown, output, variant)
-small.close()
-mask.close()
-finally:
-working.close()
-​def compose_photo(source, output, variant=0):
-src = ImageOps.exif_transpose(source).convert("RGB")
-keep = src.copy()
-keep.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-S["pool"] = (S["pool"] + [keep])[-6:]
-_do_compose(src, output, variant)
-​def make_backdrop(path, seed=0):
-# no photo found for a scene: reuse an earlier real photo of this
-# reel (punched in on a new detail) instead of an empty dark card
-if S["pool"]:
-S["bk"] += 1
-_do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
-else:
-orig_backdrop(path, seed)
-​def choose_article(candidates, picked_urls, topic_query=""):
-if not topic_query and len(candidates) > 6:
-ranked = sorted(candidates, key=_viral_bonus, reverse=True)
-pool = ranked[:max(12, len(ranked) // 2)]
-try:
-return orig_choose(pool, picked_urls, topic_query)
-except RuntimeError:
-pass
-return orig_choose(candidates, picked_urls, topic_query)
-​def write_ass(text, duration, output, cues=None):
-orig_ass(text, duration, output, cues=cues)
-S["ass_n"] += 1
-idx = S["ass_n"] - 1
-path = Path(output)
-s = path.read_text(encoding="utf-8")
-orig_s = s
-# conversation: speaker B captions in gold
-if S["style"] == "convo" and idx < len(S["speakers"]) 
-and S["speakers"][idx] == "B":
-s = s.replace("Style: Caption,DejaVu Sans,64,&H00FFFFFF",
-"Style: Caption,DejaVu Sans,64,&H0050C8FF", 1)
-# episode number in the brand line
-if S["ep"]:
-s = s.replace(",0,0,0,,THE CHRONO ARCHIVE",
-f",0,0,0,,THE CHRONO ARCHIVE  \u2022  EP {S['ep']}", 1)
-# big hook text on the first scene
-if idx == 0 and S["hook"]:
-style = (
-"Style: Hook,DejaVu Sans,88,&H0050C8FF,&H0000FFFF,&H000B0D12,"
-"&H96000000,1,0,0,0,100,100,0,0,1,6,3,8,70,70,260,1"
-)
-s = s.replace("\n[Events]", style + "\n\n[Events]", 1)
-lines = textwrap.wrap(S["hook"], 14)[:3]
-end = ns["ass_time"](min(2.6, float(duration)))
-s += (
-f"Dialogue: 1,{ns'ass_time'},{end},Hook,,0,0,0,,"
-"{\fad(120,220)\fscx80\fscy80\t(0,220,\fscx100\fscy100)}"
-+ "\N".join(lines) + "\n"
-)
-if s != orig_s:
-path.write_text(s, encoding="utf-8")
-​class _Demote(logging.Handler):
-"""A model that just hit its quota goes to the back of the line, so
-later calls stop wasting a second on it."""
-def emit(self, record):
-try:
-m = re.search(r"quota/rate limit on (\S+?):", record.getMessage())
-models = ns.get("MODELS")
-if m and isinstance(models, list) and m.group(1) in models:
-models.remove(m.group(1))
-models.append(m.group(1))
-except Exception:
-pass
-​try:
-ns["log"].addHandler(_Demote())
-except Exception:
-pass
-​orig_ddg = ns["ddg_image_search"]
-ddg_cache = {}
-​def ddg_image_search(query, limit=8):
-key = (query, limit)
-if key not in ddg_cache:
-ddg_cache[key] = orig_ddg(query, limit=limit)
-return list(ddg_cache[key])
-​ns["ddg_image_search"] = ddg_image_search
-ns["generate_script"] = generate_script
-ns["tts_mp3"] = tts_mp3
-ns["compose_photo"] = compose_photo
-ns["make_backdrop"] = make_backdrop
-ns["choose_article"] = choose_article
-ns["write_ass"] = write_ass
-ns["TTS_RATE"] = "+5%"
-ns["MAX_JUDGED_PER_SCENE"] = 5  # fewer vision calls = fewer free-tier 429s
+    data = ns["gemini_json"](
+        prompt, temperature=0.85 if style == "meme" else 0.7, timeout=30)
+    if not data or not isinstance(data.get("scenes"), list) \
+            or len(data["scenes"]) != 5:
+        return None
+
+    valid = {"front", "back", "detail", "wrist", "people",
+             "workshop", "historical", "environment"}
+    first_max = 14 if style == "convo" else 11
+    for i, sc in enumerate(data["scenes"]):
+        voice = limit_scene(sanitize(sc.get("voice", "")),
+                            max_words=first_max if i == 0 else 22)
+        if not voice or is_bad(voice):
+            return None
+        sc["voice"] = voice
+        sc["photo_hint"] = clean_text(sc.get("photo_hint", ""))
+        sc["image_search"] = clean_text(sc.get("image_search", ""))
+        view = clean_text(sc.get("view", "detail")).lower()
+        sc["view"] = view if view in valid else "detail"
+        if not sc["image_search"]:
+            sc["image_search"] = build_q(article, research, sc)
+        spk = str(sc.get("speaker", "")).strip().upper()
+        if style != "convo":
+            spk = "A"
+        elif spk not in ("A", "B"):
+            spk = "A" if i % 2 == 0 else "B"
+        sc["speaker"] = spk
+
+    hook_voice = data["scenes"][0]["voice"]
+    hook_text = clean_text(data.get("hook_text", "")).upper()
+    if not hook_text or len(hook_text.split()) > 7:
+        hook_text = " ".join(hook_voice.upper().split()[:6]).rstrip(".,!?")
+    data["hook_text"] = hook_text
+    data["title"] = clean_text(data.get("title")) or article["title"]
+    data["style"] = style
+
+    body = clean_text(data.get("caption_body", ""))
+    src = article.get("source", "")
+    data["caption"] = (
+        f"{hook_voice}\n\n{body}\n\n"
+        "Send this to a friend who is into watches (or isn't, yet).\n"
+        "Follow @chrono_archivist for a new watch story every day.\n\n"
+        f"Source: {src}\n\n{' '.join(_hashtags(research))}"
+    )[:2200]
+    return data
+
+
+def _local_script(ns, article, research, style):
+    """No-AI backup that still makes sense: a plain hook, the 3 most
+    concrete real sentences from the article, then a debate question."""
+    clean_text = ns["clean_text"]
+    limit_scene = ns["limit_scene"]
+    is_bad = ns["is_boilerplate_or_ad_text"]
+    text = ns["clean_article_text"](article.get("text", ""))
+    brand = clean_text(research.get("brand", ""))
+    model = clean_text(research.get("model", ""))
+    subject = " ".join(x for x in (brand, model) if x)
+    if len(subject) > 40 or not subject:
+        subject = ""
+    hot = ("first", "only", "never", "rare", "limited", "sold", "record",
+           "price", "million", "launch", "new", "cheap", "lightweight")
+    scored = []
+    for i, sent in enumerate(re.split(r"(?<=[.!?])\s+", text)):
+        sent = clean_text(re.sub(r"\s+([.,!?])", r"\1",
+                                 re.sub(r"\([^)]*\)", "", sent)))
+        if not 40 <= len(sent) <= 220 or is_bad(sent):
+            continue
+        low = " " + sent.lower() + " "
+        if any(w in low for w in (" i ", " we ", " our ", " my ")):
+            continue
+        pts = 2 * bool(re.search(r"\d", sent)) + sum(w in low for w in hot)
+        scored.append((-pts, i, sent))
+    picks = [x[2] for x in sorted(sorted(scored)[:3], key=lambda t: t[1])]
+    while len(picks) < 3:
+        picks.append("The details come straight from the published review.")
+    picks = [limit_scene(x, max_words=20) for x in picks]
+    what = f"the {subject}" if subject else "this watch"
+    if style == "convo":
+        lines = [f"Wait, what even is {what}?", picks[0],
+                 "Okay, that's actually kind of interesting.", picks[1],
+                 "Fine, I'd wear it. Would you?"]
+        spk = ["A", "B", "A", "B", "A"]
+    elif style == "meme":
+        lines = [f"Bro, what even is {what}?", picks[0], picks[1], picks[2],
+                 "So, valid or cooked?"]
+        spk = ["A"] * 5
+    elif style == "parable":
+        lines = [
+            f"Two collectors look at {what}—and see two totally different worlds.",
+            picks[0],
+            picks[1],
+            picks[2],
+            "Most chase hype to impress strangers; the smart ones buy what stays. Which side are you on?",
+        ]
+        spk = ["A"] * 5
+    else:
+        lines = [f"Have you ever seen {what}?", picks[0], picks[1], picks[2],
+                 "So would you wear it, or pass?"]
+        spk = ["A"] * 5
+    base = ns["fallback_script"](article, research)
+    for i, sc in enumerate(base["scenes"][:5]):
+        sc["voice"] = lines[i]
+        sc["speaker"] = spk[i]
+    hook_text = " ".join(lines[0].upper().split()[:6]).rstrip(".,!?")
+    base["hook_text"] = hook_text
+    base["style"] = style
+    base["caption"] = (
+        f"{lines[0]}\n\n{lines[4]}\n\n"
+        "Send this to a friend who is into watches (or isn't, yet).\n"
+        "Follow @chrono_archivist for a new watch story every day.\n\n"
+        f"Source: {article.get('source', '')}\n\n"
+        f"{' '.join(_hashtags(research))}"
+    )[:2200]
+    return base
+
+
+# ------------------------------------------------------------------
+# install
+# ------------------------------------------------------------------
+
+def install(ns):
+    orig_gen = ns["generate_script"]
+    orig_compose = ns["compose_photo"]
+    orig_choose = ns["choose_article"]
+    orig_ass = ns["write_ass"]
+    orig_tts = ns["tts_mp3"]
+    orig_backdrop = ns["make_backdrop"]
+
+    def generate_script(article, research, topic_query="", voice_style=None):
+        style = _resolve_style()
+        if style is None:
+            return orig_gen(article, research, topic_query,
+                            voice_style or ns.get("VOICE_STYLE", "standard"))
+        S.update(seen={}, ass_n=0, tts_n=0, hook="", speakers=[],
+                 style=style, ep=0, pool=[], bk=0)
+        try:
+            S["ep"] = len(ns["load_used"]())
+        except Exception:
+            pass
+        flavor = _pick_flavor() if style == "meme" else ""
+        data = None
+        for attempt in range(4):
+            ns["GEMINI_COOLDOWN_UNTIL"] = 0.0
+            data = _script(ns, article, research, topic_query, style, flavor)
+            if data:
+                break
+            if attempt < 3:
+                ns["log"].warning("Script attempt %d failed, retrying in 20s",
+                                  attempt + 1)
+                time.sleep(20)
+        if data:
+            ns["log"].info("SCRIPT SOURCE: AI (%s)", style)
+        else:
+            ns["log"].warning("SCRIPT SOURCE: LOCAL BACKUP (AI unavailable)")
+            data = _local_script(ns, article, research, style)
+        ns["VOICE_STYLE"] = style
+        S["hook"] = data.get("hook_text", "")
+        S["speakers"] = [sc["speaker"] for sc in data["scenes"]]
+        ns["log"].info("STYLE=%s %s", style, flavor)
+        return data
+
+    def tts_mp3(text, output, timings_out=None, voice_style="standard"):
+        st = (voice_style or "").lower()
+        if st == "convo":
+            voice = VOICE_A
+            old_v, old_p = ns["EDGE_VOICES"], ns["TTS_PITCH"]
+            ns["EDGE_VOICES"] = [voice] + [v for v in old_v if v != voice]
+            ns["TTS_PITCH"] = "0Hz"
+            try:
+                return orig_tts(text, output, timings_out=timings_out,
+                                voice_style="human")
+            finally:
+                ns["EDGE_VOICES"], ns["TTS_PITCH"] = old_v, old_p
+        if st != "meme":
+            return orig_tts(text, output, timings_out=timings_out,
+                            voice_style=voice_style)
+        # meme: deeper voice, natural pace, no pitch shift (accurate cues)
+        old_v, old_r, old_p = ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"]
+        ns["EDGE_VOICES"] = [VOICE_MEME] + [v for v in old_v if v != VOICE_MEME]
+        ns["TTS_RATE"] = "+0%"
+        ns["TTS_PITCH"] = "0Hz"
+        try:
+            return orig_tts(text, output, timings_out=timings_out,
+                            voice_style="human")
+        finally:
+            ns["EDGE_VOICES"], ns["TTS_RATE"], ns["TTS_PITCH"] = old_v, old_r, old_p
+
+    def _do_compose(src, output, variant=0):
+        fp = _fp(src)
+        n = S["seen"].get(fp, 0)
+        S["seen"][fp] = n + 1
+        shown = _punch(src, n) if n else src
+        small = shown.copy()
+        small.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+        mask = _bg_mask(small)
+        bg_frac = mask.histogram()[0] / float(small.width * small.height)
+        bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
+        subj_area_frac = 0.0
+        if bbox:
+            subj_area_frac = ((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) / float(max(1, small.width * small.height))
+        if 0.22 < bg_frac <= 0.78 and subj_area_frac >= 0.08:
+            _finish(_compose_cutout(small, mask), output)
+        else:
+            orig_compose(shown, output, variant)
+
+    def compose_photo(source, output, variant=0):
+        src = ImageOps.exif_transpose(source).convert("RGB")
+        keep = src.copy()
+        keep.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        S["pool"] = (S["pool"] + [keep])[-6:]
+        _do_compose(src, output, variant)
+
+    def make_backdrop(path, seed=0):
+        # no photo found for a scene: reuse an earlier real photo of this
+        # reel (punched in on a new detail) instead of an empty dark card
+        if S["pool"]:
+            S["bk"] += 1
+            _do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
+        else:
+            orig_backdrop(path, seed)
+
+    def choose_article(candidates, picked_urls, topic_query=""):
+        if not topic_query and len(candidates) > 6:
+            ranked = sorted(candidates, key=_viral_bonus, reverse=True)
+            pool = ranked[:max(12, len(ranked) // 2)]
+            try:
+                return orig_choose(pool, picked_urls, topic_query)
+            except RuntimeError:
+                pass
+        return orig_choose(candidates, picked_urls, topic_query)
+
+    def write_ass(text, duration, output, cues=None):
+        orig_ass(text, duration, output, cues=cues)
+        S["ass_n"] += 1
+        idx = S["ass_n"] - 1
+        path = Path(output)
+        s = path.read_text(encoding="utf-8")
+        orig_s = s
+        # conversation: speaker B captions in gold
+        if S["style"] == "convo" and idx < len(S["speakers"]) \
+                and S["speakers"][idx] == "B":
+            s = s.replace("Style: Caption,DejaVu Sans,64,&H00FFFFFF",
+                          "Style: Caption,DejaVu Sans,64,&H0050C8FF", 1)
+        # episode number in the brand line
+        if S["ep"]:
+            s = s.replace(",0,0,0,,THE CHRONO ARCHIVE",
+                          f",0,0,0,,THE CHRONO ARCHIVE  \u2022  EP {S['ep']}", 1)
+        # big hook text on the first scene
+        if idx == 0 and S["hook"]:
+            style = (
+                "Style: Hook,DejaVu Sans,88,&H0050C8FF,&H0000FFFF,&H000B0D12,"
+                "&H96000000,1,0,0,0,100,100,0,0,1,6,3,8,70,70,260,1"
+            )
+            s = s.replace("\n[Events]", style + "\n\n[Events]", 1)
+            lines = textwrap.wrap(S["hook"], 14)[:3]
+            end = ns["ass_time"](min(2.6, float(duration)))
+            s += (
+                f"Dialogue: 1,{ns['ass_time'](0)},{end},Hook,,0,0,0,,"
+                "{\\fad(120,220)\\fscx80\\fscy80\\t(0,220,\\fscx100\\fscy100)}"
+                + "\\N".join(lines) + "\n"
+            )
+        if s != orig_s:
+            path.write_text(s, encoding="utf-8")
+
+    class _Demote(logging.Handler):
+        """A model that just hit its quota goes to the back of the line, so
+        later calls stop wasting a second on it."""
+        def emit(self, record):
+            try:
+                m = re.search(r"quota/rate limit on (\S+?):", record.getMessage())
+                models = ns.get("MODELS")
+                if m and isinstance(models, list) and m.group(1) in models:
+                    models.remove(m.group(1))
+                    models.append(m.group(1))
+            except Exception:
+                pass
+
+    try:
+        ns["log"].addHandler(_Demote())
+    except Exception:
+        pass
+
+    orig_ddg = ns["ddg_image_search"]
+    ddg_cache = {}
+
+    def ddg_image_search(query, limit=8):
+        key = (query, limit)
+        if key not in ddg_cache:
+            ddg_cache[key] = orig_ddg(query, limit=limit)
+        return list(ddg_cache[key])
+
+    ns["ddg_image_search"] = ddg_image_search
+    ns["generate_script"] = generate_script
+    ns["tts_mp3"] = tts_mp3
+    ns["compose_photo"] = compose_photo
+    ns["make_backdrop"] = make_backdrop
+    ns["choose_article"] = choose_article
+    ns["write_ass"] = write_ass
+    ns["TTS_RATE"] = "+5%"
+    ns["MAX_JUDGED_PER_SCENE"] = 5  # fewer vision calls = fewer free-tier 429s
