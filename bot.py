@@ -1469,31 +1469,34 @@ def tts_mp3(text, out_mp3, voice_style=None, rate=None, pitch=None):
     out_mp3 = Path(out_mp3)
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = prep_spoken_text(text) or "Watch check."
-    use_rate = rate or TTS_RATE
-    use_pitch = pitch or TTS_PITCH
+    use_rate = str(rate if rate is not None else TTS_RATE).strip().strip('"').strip("'")
+    use_pitch = str(pitch if pitch is not None else TTS_PITCH).strip().strip('"').strip("'")
 
     for voice in EDGE_VOICES:
+        cmd = [
+            "edge-tts",
+            "--voice", str(voice),
+            "--text", spoken,
+            "--write-media", str(out_mp3),
+        ]
+        if use_rate:
+            cmd.append(f"--rate={use_rate}")
+        if use_pitch:
+            cmd.append(f"--pitch={use_pitch}")
+
         try:
-            run([
-                "edge-tts",
-                "--voice", voice,
-                "--rate", str(use_rate),
-                "--pitch", str(use_pitch),
-                "--text", spoken,
-                "--write-media", str(out_mp3),
-            ], timeout=60)
+            run(cmd, timeout=60)
             if out_mp3.exists() and out_mp3.stat().st_size > 1500:
                 return out_mp3
         except Exception as exc:
             log.warning("edge-tts failed on %s: %s", voice, exc)
 
-    # Fallback silent bed if TTS CLI is unavailable in local dry runs.
+    # Fallback silent bed if TTS CLI is unavailable or all voices fail.
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
         "-t", "3.0", "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3),
     ], timeout=60)
     return out_mp3
-
 
 def render_scene_clip(image_jpg, audio_mp3, out_mp4, duration_sec):
     out_mp4 = Path(out_mp4)
