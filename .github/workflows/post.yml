@@ -17,10 +17,15 @@ on:
         type: string
         default: ""
       voice_style:
-        description: "viral (default), standard, human or meme"
+        description: "shuffle = random each reel. convo = two friends talking"
         type: choice
-        options: [viral, standard, human, meme]
-        default: viral
+        options: [shuffle, viral, convo, meme, standard, human]
+        default: shuffle
+      meme_flavor:
+        description: "Only used when voice_style is meme (or shuffle picks meme)"
+        type: choice
+        options: [shuffle, confused, hype, roast, unhinged]
+        default: shuffle
       custom_audio:
         description: "Optional repo MP3 path (e.g. audio/take.mp3) or direct MP3 URL"
         type: string
@@ -104,7 +109,8 @@ jobs:
           CONTENT_MODE: ${{ github.event.inputs.content_mode || 'reel' }}
           REEL_COUNT: ${{ github.event.inputs.count || '1' }}
           TOPIC_QUERY: ${{ github.event.inputs.topic_query || '' }}
-          VOICE_STYLE: ${{ github.event.inputs.voice_style || 'viral' }}
+          VOICE_STYLE: ${{ github.event.inputs.voice_style || 'shuffle' }}
+          MEME_FLAVOR: ${{ github.event.inputs.meme_flavor || 'shuffle' }}
           CUSTOM_AUDIO_PATH: ${{ steps.custom_audio_prep.outputs.audio_path || '' }}
           PUBLISH: ${{ github.event.inputs.publish || 'true' }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
