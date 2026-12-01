@@ -11,11 +11,9 @@ import io
 import json
 import json as _ca_json
 import logging
-import math
 import os
 import os as _ca_os
 from pathlib import Path, Path as _ca_Path
-import random
 import random as _ca_rng
 import re
 import re as _ca_re
@@ -25,7 +23,7 @@ import time
 from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 import requests
 import requests as _ca_req
 
@@ -345,6 +343,9 @@ FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
 FALLBACK_TEXT_MODEL = os.getenv("FALLBACK_TEXT_MODEL", "openrouter/free").strip()
 FALLBACK_VISION_MODEL = os.getenv("FALLBACK_VISION_MODEL", FALLBACK_TEXT_MODEL).strip()
 
+SKIP_GEMINI = os.getenv("SKIP_GEMINI", "false").strip().lower() == "true"
+GEMINI_429_COOLDOWN_SEC = float(os.getenv("GEMINI_429_COOLDOWN_SEC", "1800"))
+
 CONTENT_MODE = os.getenv("CONTENT_MODE", "reel").strip().lower()
 PUBLISH = os.getenv("PUBLISH", "true").strip().lower() != "false"
 REEL_COUNT = max(1, min(10, int(os.getenv("REEL_COUNT", "1"))))
@@ -379,8 +380,8 @@ WATCH_DOMAINS = (
 )
 
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
-TTS_RATE = os.getenv("TTS_RATE", "+6%")
-TTS_PITCH = os.getenv("TTS_PITCH", "-1Hz")
+TTS_RATE = os.getenv("TTS_RATE", "+3%")
+TTS_PITCH = os.getenv("TTS_PITCH", "-2Hz")
 MUSIC_GAIN = float(os.getenv("MUSIC_GAIN", "0.18"))
 
 EDGE_VOICES = list(dict.fromkeys([
@@ -667,7 +668,15 @@ def build_caption(title, source_name=""):
 
 
 def _gemini_available():
-    return bool(GEMINI_KEY) and time.monotonic() >= GEMINI_COOLDOWN_UNTIL
+    if SKIP_GEMINI or not GEMINI_KEY:
+        return False
+    return time.monotonic() >= GEMINI_COOLDOWN_UNTIL
+
+
+def _has_real_image_content(rgb_image):
+    stat = ImageStat.Stat(rgb_image.convert("RGB"))
+    # Reject flat/solid/blank cards that lack visual detail.
+    return max(stat.stddev) >= 8.0
 
 
 # ============================================================
@@ -722,7 +731,7 @@ def call_openai_compatible_fallback(prompt, temperature=0.35, timeout=35, images
 
 def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
     global GEMINI_COOLDOWN_UNTIL
-    effective_timeout = min(timeout, 30)
+    effective_timeout = min(timeout, 25)
     parts = [{"text": prompt}]
     if images:
         for image in images:
@@ -730,11 +739,14 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
             image.convert("RGB").save(buf, format="JPEG", quality=85)
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode("ascii")}})
 
-    quota_hits = 0
+    hit_429 = False
     transient_failures = 0
 
     if _gemini_available():
         for model in MODELS:
+            if time.monotonic() < GEMINI_COOLDOWN_UNTIL:
+                hit_429 = True
+                break
             try:
                 response = SESSION.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -748,10 +760,15 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
                 if response.status_code == 404:
                     continue
                 if response.status_code == 429:
-                    quota_hits += 1
+                    hit_429 = True
                     transient_failures += 1
-                    log.warning("Gemini quota/rate limit on %s: %s", model, response.text[:300])
-                    continue
+                    GEMINI_COOLDOWN_UNTIL = time.monotonic() + GEMINI_429_COOLDOWN_SEC
+                    log.warning(
+                        "Gemini quota/rate limit on %s — backing off %.0fs and using fallback.",
+                        model,
+                        GEMINI_429_COOLDOWN_SEC,
+                    )
+                    break
                 if response.status_code in (500, 502, 503, 504):
                     transient_failures += 1
                     continue
@@ -771,10 +788,7 @@ def gemini_json(prompt, temperature=0.35, timeout=30, images=None):
                 transient_failures += 1
                 log.warning("Gemini request failed (%s): %s", model, exc)
 
-        if MODELS and quota_hits >= len(MODELS):
-            GEMINI_COOLDOWN_UNTIL = time.monotonic() + 60.0
-
-    if transient_failures > 0 or not _gemini_available():
+    if hit_429 or transient_failures > 0 or not _gemini_available():
         fallback_result = call_openai_compatible_fallback(prompt, temperature=temperature, timeout=35, images=images)
         if fallback_result is not None:
             return fallback_result
@@ -1395,17 +1409,8 @@ def judge_image_with_gemini(image, article, research, scene):
 
 
 def make_backdrop(out_path, seed=0):
-    """Render a placeholder backdrop and raise BackdropUsedError so no imageless card is treated as real."""
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGB", (WIDTH, HEIGHT), (18, 19, 23))
-    draw = ImageDraw.Draw(img)
-    title_font = load_font(44, bold=True)
-    sub_font = load_font(28, bold=False)
-    draw.text((80, HEIGHT // 2 - 40), "THE CHRONO ARCHIVE", fill=(235, 230, 218), font=title_font)
-    draw.text((80, HEIGHT // 2 + 25), "NO REAL IMAGE FOUND", fill=(165, 155, 145), font=sub_font)
-    img.save(out_path, format="JPEG", quality=88)
-    raise BackdropUsedError(f"Backdrop generated instead of real photo at {out_path}")
+    """Always raise BackdropUsedError so imageless/backdrop scenes never pass as real photos."""
+    raise BackdropUsedError(f"Backdrop blocked for scene output {out_path} (seed={seed})")
 
 
 def download_scene_image(article, research, scene, out_jpg, used_urls, verified_cache, seed=0):
@@ -1425,7 +1430,7 @@ def download_scene_image(article, research, scene, out_jpg, used_urls, verified_
         except Exception:
             continue
         w, h = rgb.size
-        if w < 320 or h < 220:
+        if w < 320 or h < 220 or not _has_real_image_content(rgb):
             continue
 
         digest = hashlib.sha256(raw).hexdigest()
@@ -1440,7 +1445,6 @@ def download_scene_image(article, research, scene, out_jpg, used_urls, verified_
             if not ok:
                 continue
 
-        # Fit/crop into portrait frame cleanly without blank cards.
         fitted = ImageOps.fit(rgb, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
         out_jpg.parent.mkdir(parents=True, exist_ok=True)
         fitted.save(out_jpg, format="JPEG", quality=90)
@@ -1451,7 +1455,7 @@ def download_scene_image(article, research, scene, out_jpg, used_urls, verified_
 
 
 # ============================================================
-# TTS, VIDEO RENDERING & PUBLISH GUARDS
+# TTS, SMOOTH VIDEO RENDERING & PUBLISH GUARDS
 # ============================================================
 
 def _probe_duration(media_path):
@@ -1491,30 +1495,40 @@ def tts_mp3(text, out_mp3, voice_style=None, rate=None, pitch=None):
         except Exception as exc:
             log.warning("edge-tts failed on %s: %s", voice, exc)
 
-    # Fallback silent bed if TTS CLI is unavailable or all voices fail.
     run([
         "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
         "-t", "3.0", "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3),
     ], timeout=60)
     return out_mp3
 
+
 def render_scene_clip(image_jpg, audio_mp3, out_mp4, duration_sec):
+    jpg_path = Path(image_jpg)
+    if not jpg_path.exists() or jpg_path.stat().st_size < 4000:
+        raise MissingSceneImageError(f"Scene image missing before render: {jpg_path}")
+    with Image.open(jpg_path) as check_im:
+        if not _has_real_image_content(check_im):
+            raise MissingSceneImageError(f"Scene image has no real content before render: {jpg_path}")
+
     out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    frames = max(30, int(round(duration_sec * FPS)))
-    zoom_expr = f"min(zoom+0.0012,1.14)"
+    dur = max(2.0, float(duration_sec))
+    ease = f"(0.5-0.5*cos(PI*min(t/{dur:.3f},1)))"
     vf = (
-        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},"
-        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-        "format=yuv420p"
+        f"scale=2160:3840:flags=lanczos,"
+        f"crop=w='iw/(1.0+0.07*{ease})':"
+        f"h='ih/(1.0+0.07*{ease})':"
+        f"x='(iw-ow)/2':"
+        f"y='(ih-oh)/2':exact=1,"
+        f"scale={WIDTH}:{HEIGHT}:flags=lanczos,fps={FPS},format=yuv420p"
     )
     run([
         "ffmpeg", "-y",
-        "-loop", "1", "-i", str(image_jpg),
+        "-loop", "1", "-i", str(jpg_path),
         "-i", str(audio_mp3),
         "-vf", vf,
-        "-t", f"{duration_sec:.2f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-c:a", "aac", "-b:a", "128k",
         "-shortest",
         str(out_mp4),
@@ -1568,9 +1582,25 @@ def concat_clips_with_xfade(clip_paths, out_mp4):
 def mix_music_and_normalize(video_mp4, final_mp4):
     final_mp4 = Path(final_mp4)
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
+    custom_audio = os.getenv("CUSTOM_AUDIO_PATH", "").strip()
+    if custom_audio and Path(custom_audio).exists():
+        run([
+            "ffmpeg", "-y",
+            "-i", str(video_mp4),
+            "-stream_loop", "-1", "-i", custom_audio,
+            "-filter_complex",
+            f"[1:a]volume={MUSIC_GAIN}[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[a_mix];[a_mix]{LOUDNORM}[a_out]",
+            "-map", "0:v", "-map", "[a_out]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(final_mp4),
+        ], timeout=240)
+        return final_mp4
+
     music_files = sorted(MUSIC_DIR.glob("*.mp3")) if MUSIC_DIR.exists() else []
     if music_files:
-        track = random.choice(music_files)
+        track = _ca_rng.choice(music_files)
         run([
             "ffmpeg", "-y",
             "-i", str(video_mp4),
@@ -1596,10 +1626,45 @@ def mix_music_and_normalize(video_mp4, final_mp4):
     return final_mp4
 
 
+def _upload_reel_to_release(reel_path):
+    """Upload the finished reel MP4 to the `latest-reel` GitHub release so Graph API can fetch it."""
+    if not PUBLIC_REEL_BASE_URL or not GH_TOKEN or not REPO:
+        return bool(PUBLIC_REEL_BASE_URL)
+    reel_file = Path(reel_path)
+    release_url = f"https://uploads.github.com/repos/{REPO}/releases"
+    releases_resp = SESSION.get(
+        f"https://api.github.com/repos/{REPO}/releases/tags/latest-reel",
+        headers={"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"},
+        timeout=25,
+    )
+    if not releases_resp.ok:
+        log.warning("Could not fetch latest-reel release for upload: %s", releases_resp.text[:250])
+        return False
+    upload_url_template = releases_resp.json().get("upload_url", "")
+    if not upload_url_template:
+        return False
+    upload_base = upload_url_template.split("{")[0]
+    upload_resp = SESSION.post(
+        f"{upload_base}?name={reel_file.name}",
+        headers={
+            "Authorization": f"Bearer {GH_TOKEN}",
+            "Content-Type": "video/mp4",
+            "Accept": "application/vnd.github+json",
+        },
+        data=reel_file.read_bytes(),
+        timeout=90,
+    )
+    if not upload_resp.ok and upload_resp.status_code != 422:
+        log.warning("Release upload failed for %s: %s", reel_file.name, upload_resp.text[:250])
+        return False
+    return True
+
+
 def publish_reel_to_instagram(reel_path, caption):
     if not IG_USER_ID or not IG_TOKEN or not PUBLIC_REEL_BASE_URL:
         log.warning("Instagram publish skipped: missing IG_USER_ID, IG_TOKEN, or PUBLIC_REEL_BASE_URL.")
         return False
+    _upload_reel_to_release(reel_path)
     video_url = f"{PUBLIC_REEL_BASE_URL}/{Path(reel_path).name}"
     create_resp = SESSION.post(
         f"{GRAPH_API_BASE}/{IG_USER_ID}/media",
@@ -1733,17 +1798,19 @@ def build_single_reel(candidates, picked_urls, batch_idx=0, total_reels=1):
         work_dir = WORK / run_id
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        # Raises MissingSceneImageError / BackdropUsedError if real images are missing or below MIN_REAL_IMAGES.
-        clips = _collect_scene_assets(
-            article, research, script, work_dir, used_image_urls, verified_cache, batch_idx
-        )
+        try:
+            clips = _collect_scene_assets(
+                article, research, script, work_dir, used_image_urls, verified_cache, batch_idx
+            )
+            REELS.mkdir(parents=True, exist_ok=True)
+            joined = work_dir / "joined.mp4"
+            final_mp4 = REELS / f"{run_id}.mp4"
 
-        REELS.mkdir(parents=True, exist_ok=True)
-        joined = work_dir / "joined.mp4"
-        final_mp4 = REELS / f"{run_id}.mp4"
-
-        concat_clips_with_xfade(clips, joined)
-        mix_music_and_normalize(joined, final_mp4)
+            concat_clips_with_xfade(clips, joined)
+            mix_music_and_normalize(joined, final_mp4)
+        except MissingSceneImageError:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            continue
 
         save_used(article["url"], subject=script.get("title", ""), source_name=article.get("source", ""))
         return {
