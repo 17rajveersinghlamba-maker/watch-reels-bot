@@ -3,7 +3,6 @@
 import os
 import random
 import re
-import time
 
 
 MEME_FLAVORS = ("confused", "hype", "roast", "unhinged")
@@ -152,7 +151,6 @@ def install(ns):
         return ns
     ns["_VIRAL_INSTALLED"] = True
 
-    # Keep vision checks lean so batches don't waste calls.
     ns["MAX_JUDGED_PER_SCENE"] = min(int(ns.get("MAX_JUDGED_PER_SCENE", 2)), 2)
 
     orig_generate_script = ns.get("generate_script")
@@ -165,7 +163,6 @@ def install(ns):
         ns["MEME_FLAVOR"] = chosen_flavor
 
         if chosen_style == "meme":
-            # Give Gemini a clean shot using its existing cooldown state (do not reset GEMINI_COOLDOWN_UNTIL).
             if callable(orig_generate_script):
                 meme_focus = (
                     f"{topic_query}\n"
