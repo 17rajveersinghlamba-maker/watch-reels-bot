@@ -777,34 +777,11 @@ def install(ns):
         _do_compose(src, output, variant)
 
     def make_backdrop(path, seed=0):
-        # no photo found for a scene: reuse an earlier real photo of this
-        # reel (punched in on a new detail) instead of an empty dark card
+        # Only punch into already-verified photos from this reel's pool; never pull unverified article images
         if S["pool"]:
             S["bk"] += 1
             _do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
             return
-        art = S.get("article") or {}
-        tried = 0
-        for im in (art.get("images") or []):
-            url = im.get("url", "") if isinstance(im, dict) else ""
-            if not url or tried >= 6:
-                continue
-            tried += 1
-            try:
-                if ns["is_watch_tool_text"](f"{im.get('meta', '')} {url}"):
-                    continue
-                r = ns["SESSION"].get(url, timeout=15)
-                if not r.ok or len(r.content) < 12000:
-                    continue
-                pic = ns["load_image_bytes"](r.content)
-                if not ns["is_usable_photo"](pic):
-                    continue
-                ns["compose_photo"](pic, path, 0)
-                ns["log"].warning("Backdrop rescued with article photo: %s",
-                                  url[:120])
-                return
-            except Exception:
-                continue
         orig_backdrop(path, seed)
 
     def choose_article(candidates, picked_urls, topic_query=""):
@@ -918,37 +895,11 @@ def install(ns):
 
     orig_concat = ns.get("concat_clips_with_xfade")
     if orig_concat:
-        def concat_clips_with_xfade(clips, durations, output):
-            orig_concat(clips, durations, output)
-            # Ensure final reel has a smooth music/audio tail fade-out instead of cutting off abruptly
+        def concat_clips_with_xfade(clips, durations, output, music_track=None):
             try:
-                out_p = Path(output)
-                if not out_p.exists():
-                    return
-                total_d = sum(float(d) for d in (durations or []))
-                if total_d > 1.5:
-                    tmp_out = out_p.with_name("flow_" + out_p.name)
-                    fade_st = max(0.0, total_d - 0.85)
-                    cmd = [
-                        "ffmpeg", "-y", "-i", str(out_p),
-                        "-c:v", "copy",
-                        "-af", f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_st:.3f}:d=0.85",
-                        "-movflags", "+faststart", str(tmp_out),
-                    ]
-                    run_fn = ns.get("run")
-                    if run_fn:
-                        run_fn(cmd, timeout=180)
-                    else:
-                        import subprocess
-                        subprocess.run(cmd, check=True, timeout=180,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if tmp_out.exists() and tmp_out.stat().st_size > 1000:
-                        tmp_out.replace(out_p)
-            except Exception as exc:
-                try:
-                    ns["log"].warning("Final audio flow polish skipped: %s", exc)
-                except Exception:
-                    pass
+                orig_concat(clips, durations, output, music_track=music_track)
+            except TypeError:
+                orig_concat(clips, durations, output)
         ns["concat_clips_with_xfade"] = concat_clips_with_xfade
     ns["ddg_image_search"] = ddg_image_search
     ns["generate_script"] = generate_script
