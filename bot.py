@@ -621,6 +621,30 @@ def load_font(size, bold=False):
     return ImageFont.load_default()
 
 
+WATCH_TOOL_TERMS = (
+    "loupe",
+    "magnifying glass",
+    "magnifier",
+    "eye loupe",
+    "jeweler loupe",
+    "watchmaker tool",
+    "watch tools",
+    "spring bar tool",
+    "caseback opener",
+    "screwdriver set",
+    "bench mat",
+    "movement holder",
+    "bergeon",
+)
+
+
+def is_watch_tool_text(text):
+    normalized = clean_text(text).lower()
+    if not normalized:
+        return False
+    return any(term in normalized for term in WATCH_TOOL_TERMS)
+
+
 def is_blocked_niche_text(text):
     normalized = clean_text(text).lower()
     if not normalized:
@@ -664,7 +688,7 @@ def clean_article_text(text):
         if len(paragraph) < 35:
             continue
 
-        if is_boilerplate_or_ad_text(paragraph):
+        if is_boilerplate_or_ad_text(paragraph) or is_watch_tool_text(paragraph):
             continue
 
         paragraphs.append(paragraph)
@@ -2393,8 +2417,8 @@ def metadata_score(item, article, research, scene):
     if any(
         term in meta or term in url
         for term in BAD_IMAGE_TERMS
-    ):
-        score -= 100
+    ) or is_watch_tool_text(blob):
+        score -= 150
 
     known_brands = (
         "rolex", "cartier", "omega", "tudor",
@@ -2714,6 +2738,7 @@ STRICT PENALTIES:
 - Different brand/model: maximum 10.
 - Generic watch without evidence it is the article's watch: maximum 40.
 - Unrelated narration or scene: maximum 25.
+- Image shows a magnifying glass, loupe, magnifier, or watchmaker tools: maximum 10.
 - Requested person/workshop/history but image is a watch cutout: maximum 35.
 - Blurry, tiny, badly cropped, graphic or watermarked: maximum 35.
 - Never assume a similar-looking watch is the exact model.
@@ -2753,6 +2778,9 @@ Return JSON only:
 
         if not verdict.get("image_quality"):
             score = min(score, 35)
+
+        if is_watch_tool_text(verdict.get("reason", "")):
+            score = min(score, 10)
 
         verdict["score"] = score
 
@@ -2928,33 +2956,7 @@ def download_scene_image(
         )
         return url
 
-    verified_reuse = [
-        (u, info)
-        for u, info in verified_cache.items()
-        if info.get("score", 0) >= VISION_MIN_SCORE
-    ]
-    if verified_reuse:
-        verified_reuse.sort(key=lambda pair: pair[1].get("score", 0), reverse=True)
-        reuse_url, reuse_info = verified_reuse[0]
-        try:
-            resp = SESSION.get(reuse_url, timeout=20)
-            if resp.ok and len(resp.content) >= 12000:
-                compose_photo(
-                    load_image_bytes(resp.content),
-                    output,
-                    variant=seed % 5,
-                )
-                log.warning(
-                    "Reusing verified scene image (score=%d) for scene %d instead of unverified/wrong watch",
-                    reuse_info.get("score", 0),
-                    seed,
-                )
-                return reuse_url
-        except Exception:
-            pass
-
-    # Last-resort image recovery before falling back to an editorial graphic card:
-    # try any raw image in article["images"] that is usable and not blocked
+    # 1. Try any unused article image first so scenes don't repeat unnecessarily
     for art_img in (article.get("images") or []):
         art_url = art_img.get("url", "")
         if not art_url or not is_photo_url(art_url) or art_url in used_urls:
@@ -2963,13 +2965,68 @@ def download_scene_image(
             r = SESSION.get(art_url, timeout=15)
             if r.ok and len(r.content) >= 12000:
                 im = load_image_bytes(r.content)
-                if is_usable_photo(im):
+                if is_usable_photo(im) and not is_watch_tool_text(f"{art_img.get('meta', '')} {art_url}"):
                     compose_photo(im, output, variant=seed % 5)
                     used_urls.add(art_url)
-                    log.warning("Recovered article image for scene %d: %s", seed, art_url[:140])
+                    log.warning("Recovered unused article image for scene %d: %s", seed, art_url[:140])
                     return art_url
         except Exception:
             continue
+
+    # 2. Try any other unused candidate URL from this scene's search results
+    for item in candidates:
+        cand_url = item.get("url", "")
+        if not cand_url or not is_photo_url(cand_url) or cand_url in used_urls:
+            continue
+        if is_watch_tool_text(f"{item.get('meta', '')} {cand_url}"):
+            continue
+        cached_info = verified_cache.get(cand_url)
+        if cached_info and cached_info.get("score", 0) < 40:
+            continue
+        try:
+            r = SESSION.get(cand_url, timeout=15)
+            if r.ok and len(r.content) >= 12000:
+                im = load_image_bytes(r.content)
+                if is_usable_photo(im):
+                    compose_photo(im, output, variant=seed % 5)
+                    used_urls.add(cand_url)
+                    log.warning("Using unused candidate image for scene %d: %s", seed, cand_url[:140])
+                    return cand_url
+        except Exception:
+            continue
+
+    # 3. Only reuse a verified image if NO unused images remain, preferring unused verified ones first
+    unused_verified = [
+        (u, info)
+        for u, info in verified_cache.items()
+        if info.get("score", 0) >= VISION_MIN_SCORE and u not in used_urls
+    ]
+    fallback_verified = [
+        (u, info)
+        for u, info in verified_cache.items()
+        if info.get("score", 0) >= VISION_MIN_SCORE
+    ]
+    reuse_pool = unused_verified or fallback_verified
+    if reuse_pool:
+        reuse_pool.sort(key=lambda pair: pair[1].get("score", 0), reverse=True)
+        reuse_url, reuse_info = reuse_pool[0]
+        try:
+            resp = SESSION.get(reuse_url, timeout=20)
+            if resp.ok and len(resp.content) >= 12000:
+                compose_photo(
+                    load_image_bytes(resp.content),
+                    output,
+                    variant=(seed + len(used_urls)) % 5,
+                )
+                used_urls.add(reuse_url)
+                log.warning(
+                    "Reusing verified scene image (score=%d) for scene %d (no unused images left)",
+                    reuse_info.get("score", 0),
+                    seed,
+                )
+                return reuse_url
+        except Exception:
+            pass
 
     make_backdrop(output, seed)
     return ""
@@ -3062,8 +3119,31 @@ def tts_mp3(text, output, timings_out=None, voice_style="standard"):
     sub_file.unlink(missing_ok=True)
 
     style = (voice_style or VOICE_STYLE or "standard").strip().lower()
-    rate_val = "+16%" if style == "meme" else TTS_RATE
-    pitch_val = "+5Hz" if style == "meme" else TTS_PITCH
+    raw_rate = "+16%" if style == "meme" else TTS_RATE
+    raw_pitch = "+5Hz" if style == "meme" else TTS_PITCH
+
+    def _norm_edge_rate(val):
+        s = str(val or "").strip()
+        if not s or s.lower() in {"0", "0%", "+0%", "-0%"}:
+            return ""
+        if not s.endswith("%"):
+            s = f"{s}%"
+        if s[0] not in "+-":
+            s = f"+{s}"
+        return s
+
+    def _norm_edge_pitch(val):
+        s = str(val or "").strip()
+        if not s or s.lower() in {"0", "0hz", "+0hz", "-0hz"}:
+            return ""
+        if not s.lower().endswith("hz"):
+            s = f"{s}Hz"
+        if s[0] not in "+-":
+            s = f"+{s}"
+        return s
+
+    rate_val = _norm_edge_rate(raw_rate)
+    pitch_val = _norm_edge_pitch(raw_pitch)
 
     voices = []
     if style == "meme":
@@ -3932,6 +4012,9 @@ def choose_article(
             value -= 70
         elif source_name and source_name not in {s.lower() for s in recent_sources[-3:]}:
             value += 40
+
+        if is_watch_tool_text(blob) and not (query and any(t in blob for t in re.findall(r"[a-z0-9]{2,}", query))):
+            value -= 2500
 
         if is_blocked_niche_text(blob):
             if query and query in blob:
