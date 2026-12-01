@@ -2421,23 +2421,29 @@ def ass_time(seconds):
     )
 
 
-def caption_chunks(text, max_words=4):
-    chunks = []
-    current = []
+def caption_chunks(text, max_words=3, max_chars=22):
+    chunks, current = [], []
+    current_len = 0
 
     for word in text.split():
-        current.append(word)
+        word_len = len(word)
+        next_len = current_len + (1 if current else 0) + word_len
 
-        if (
-            len(current) >= max_words
-            or re.search(r"[.,!?;:]$", word)
-        ):
+        if current and (len(current) >= max_words or next_len > max_chars):
+            chunks.append(" ".join(current))
+            current = [word]
+            current_len = word_len
+        else:
+            current.append(word)
+            current_len = next_len
+
+        if re.search(r"[.,!?;:]$", word) and len(current) >= 2:
             chunks.append(" ".join(current))
             current = []
+            current_len = 0
 
     if current:
         chunks.append(" ".join(current))
-
     return chunks or [text]
 
 
@@ -2939,7 +2945,43 @@ def check_instagram_token():
     PUBLISH = False
     return False
 
+USED_TOPICS_FILE = REELS / "used_topics.json"
 
+
+def normalize_topic_key(title="", url=""):
+    slug = urlparse(url).path.strip("/").split("/")[-1]
+    base = f"{slug} {title}".lower()
+    tokens = [
+        t for t in re.findall(r"[a-z0-9]+", base)
+        if t not in {
+            "the", "and", "with", "for", "from", "introducing",
+            "live", "pics", "hands", "on", "watch", "watches",
+            "hodinkee", "articles", "new",
+        }
+        and len(t) > 2
+    ]
+    return " ".join(tokens[:6])
+
+
+def load_used_topics():
+    try:
+        data = json.loads(USED_TOPICS_FILE.read_text(encoding="utf-8"))
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_used_topic(title="", url=""):
+    key = normalize_topic_key(title, url)
+    if not key:
+        return
+    REELS.mkdir(parents=True, exist_ok=True)
+    topics = load_used_topics()
+    topics.add(key)
+    USED_TOPICS_FILE.write_text(
+        json.dumps(sorted(topics)[-500:], indent=2),
+        encoding="utf-8",
+    )
 # ============================================================
 # REEL ORCHESTRATION
 # ============================================================
