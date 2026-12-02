@@ -785,11 +785,24 @@ def install(ns):
         _do_compose(src, output, variant)
 
     def make_backdrop(path, seed=0):
-        # Only punch into already-verified photos from this reel's pool; never pull unverified article images
         if S["pool"]:
             S["bk"] += 1
             _do_compose(S["pool"][S["bk"] % len(S["pool"])], path, 0)
             return
+        art = S.get("article") or {}
+        for img_meta in (art.get("images") or []):
+            u = img_meta.get("url") if isinstance(img_meta, dict) else ""
+            if not u:
+                continue
+            try:
+                resp = ns["SESSION"].get(u, timeout=12)
+                if resp.ok and len(resp.content) >= 12000:
+                    im = ns["load_image_bytes"](resp.content)
+                    if ns["is_usable_photo"](im):
+                        compose_photo(im, path, 0)
+                        return
+            except Exception:
+                continue
         orig_backdrop(path, seed)
 
     def choose_article(candidates, picked_urls, topic_query=""):
