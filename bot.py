@@ -1263,18 +1263,18 @@ def save_used(url, subject="", source_name=""):
         sources.append(clean_src)
     sources = sources[-40:]
 
-    USED_FILE.write_text(
-        json.dumps(
-            {
-                "urls": urls,
-                "subjects": subjects,
-                "sources": sources,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    payload = json.dumps(
+        {
+            "urls": urls,
+            "subjects": subjects,
+            "sources": sources,
+        },
+        indent=2,
+        ensure_ascii=False,
     )
+    tmp_used = USED_FILE.with_suffix(".tmp")
+    tmp_used.write_text(payload, encoding="utf-8")
+    tmp_used.replace(USED_FILE)
 
 
 def _infer_source_name(url, fallback=""):
@@ -2499,6 +2499,8 @@ def is_mostly_white_cutout(image):
 
 
 def load_image_bytes(raw):
+    if not raw or len(raw) < 1024:
+        raise ValueError("Image byte payload too small or empty")
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
         return ImageOps.exif_transpose(image.copy())
@@ -4322,6 +4324,7 @@ def build_single_reel(
                 "image_search": script["scenes"][index].get(
                     "image_search"
                 ),
+                "has_render": (scene_dir / f"scene_{index + 1}.jpg").exists(),
             }
             for index in range(len(script["scenes"]))
         ],
