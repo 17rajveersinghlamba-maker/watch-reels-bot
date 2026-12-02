@@ -539,7 +539,9 @@ def run(cmd, timeout=240, check=True):
 
 
 def clean_text(value):
-    value = html.unescape(str(value or ""))
+    if value is None:
+        return ""
+    value = html.unescape(str(value))
     value = re.sub(r"<[^>]*>", " ", value)
     value = re.sub(r"\s+", " ", value).strip()
     value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
@@ -1196,14 +1198,18 @@ class ArticleParser(HTMLParser):
                 self.paragraphs.append(paragraph)
 
     def handle_data(self, data):
-        if self.blocked():
+        if self.blocked() or data is None:
+            return
+
+        s = str(data)
+        if not s:
             return
 
         if self.in_h1:
-            self.heading.append(data)
+            self.heading.append(s)
 
         if self.in_p:
-            self.paragraph.append(data)
+            self.paragraph.append(s)
 
 
 def _load_history_state():
