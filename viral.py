@@ -112,6 +112,9 @@ def _viral_bonus(candidate):
 
 
 def _fp(img):
+    w, h = img.size
+    if w < 1 or h < 1:
+        return b""
     return bytes(p // 32 for p in img.convert("L").resize((8, 8)).tobytes())
 
 
@@ -123,7 +126,10 @@ _REGIONS = [
 def _punch(img, n):
     cx, cy, z = _REGIONS[n % len(_REGIONS)]
     w, h = img.size
-    cw, ch = int(w / z), int(h / z)
+    if w < 16 or h < 16:
+        return img
+    z = max(1.05, float(z))
+    cw, ch = max(16, int(w / z)), max(16, int(h / z))
     if cw < 640:
         cw = min(w, 640)
         ch = int(cw * h / w)
@@ -169,11 +175,13 @@ def _finish(canvas, output):
 
 def _compose_cutout(src, mask):
     bbox = mask.point(lambda p: 255 if p > 40 else 0).getbbox()
-    if bbox:
+    if bbox and bbox[2] > bbox[0] + 4 and bbox[3] > bbox[1] + 4:
         src, mask = src.crop(bbox), mask.crop(bbox)
     canvas = _studio_backdrop()
-    scale = min(W * 0.86 / src.width, 1100 / src.height)
-    size = (max(1, int(src.width * scale)), max(1, int(src.height * scale)))
+    src_w = max(1, src.width)
+    src_h = max(1, src.height)
+    scale = min(W * 0.86 / src_w, 1100 / src_h)
+    size = (max(1, int(src_w * scale)), max(1, int(src_h * scale)))
     subj = src.resize(size, Image.Resampling.LANCZOS)
     m = mask.resize(size, Image.Resampling.LANCZOS)
     x = (W - size[0]) // 2
@@ -799,6 +807,8 @@ def install(ns):
         S["ass_n"] += 1
         idx = S["ass_n"] - 1
         path = Path(output)
+        if not path.exists():
+            return
         s = path.read_text(encoding="utf-8")
         orig_s = s
         # conversation: speaker B captions in gold
