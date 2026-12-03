@@ -13,8 +13,8 @@ in one by one). It runs when the workflow's content_mode is `grid` (or
 Look: everything is on screen from frame 0 (no fades), like the accounts that
 work. Set env SHOWCASE_POP=1 to get the one-by-one pop-in instead.
 
-Music priority: custom_audio input > your music/ folder > an auto-downloaded
-public-domain/CC0 classical track (archive.org) > the synthesized bed.
+Music priority: custom_audio input > your music/ folder > a famous public-domain
+classical piece (Clair de Lune, Gymnopedie, ... from archive.org) > synth bed.
 Optional: drop white-on-transparent brand logos in logos/<brand-slug>.png
 (e.g. logos/patek-philippe.png) and they replace the text wordmark.
 Optional: topic_query with 6+ comma-separated watches ("Rolex Submariner,
@@ -34,19 +34,19 @@ from pathlib import Path
 from urllib.parse import quote
 
 from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter,
-                 ImageFont, ImageOps)
+                 ImageFont, ImageOps, ImageStat)
 
 W, H = 1080, 1920
 CW = W // 3
-ROWS = [(0, 940), (940, 980)]            # (top y, height) of each row band
+ROWS = [(0, 950), (950, 970)]            # (top y, height) of each row band
 FPS = 30
 TOTAL_SEC = 10.0
 FIRST_POP, POP_STEP, POP_DUR = 0.6, 0.85, 0.38
-WATCH_W = 320
-WATCH_BOX = [(330, 800), (165, 635)]     # watch y-range inside its row band
-LOGO_Y = [270, 105]
-NUM_Y = [842, 688]
-TITLE_Y = 940
+WATCH_W = 330
+WATCH_BOX = [(315, 805), (170, 660)]     # watch y-range inside its row band
+LOGO_Y = [255, 105]
+NUM_Y = [852, 722]
+TITLE_Y = 950
 COND = 0.80                              # condensed look for the title
 
 # ------------------------------------------------------------------
@@ -144,7 +144,11 @@ ATTR_THEMES = [
         ("Vacheron Constantin", "Overseas Blue"), ("Jaeger-LeCoultre", "Reverso Blue"),
         ("IWC", "Portugieser Chronograph Blue"), ("Breitling", "Navitimer Blue"),
         ("Zenith", "Defy Skyline Blue"), ("Grand Seiko", "Blue Dial Spring Drive"),
-        ("Hublot", "Big Bang Blue")]},
+        ("Hublot", "Big Bang Blue"),
+        ("Breguet", "Classique Blue"),
+        ("Piaget", "Altiplano Blue"),
+        ("Richard Mille", "RM Blue"),
+        ("Jacob & Co", "Astronomia Blue")]},
     {"id": "red", "noun": "Red Watch", "plural": "Red Watches", "q": "red dial", "check": True,
      "palettes": ["burgundy"], "pool": [
         ("Rolex", "Oyster Perpetual Coral Red"), ("Audemars Piguet", "Royal Oak Burgundy"),
@@ -159,7 +163,11 @@ ATTR_THEMES = [
         ("Tudor", "Black Bay Bronze"), ("IWC", "Pilot's Watch Brown"),
         ("Jaeger-LeCoultre", "Reverso Brown"), ("Vacheron Constantin", "Patrimony Brown"),
         ("Breitling", "Navitimer Brown"), ("Longines", "Heritage Brown"),
-        ("A. Lange & Söhne", "Saxonia Brown")]},
+        ("A. Lange & Söhne", "Saxonia Brown"),
+        ("Breguet", "Classique Brown"),
+        ("Piaget", "Altiplano Brown"),
+        ("Blancpain", "Villeret Brown"),
+        ("Audemars Piguet", "Royal Oak Brown")]},
     {"id": "gold", "noun": "Gold Watch", "plural": "Gold Watches", "q": "yellow gold", "check": True,
      "palettes": ["gold", "noir"], "pool": [
         ("Rolex", "Day-Date Yellow Gold"), ("Patek Philippe", "Calatrava Yellow Gold"),
@@ -167,7 +175,10 @@ ATTR_THEMES = [
         ("Omega", "Constellation Yellow Gold"), ("Vacheron Constantin", "Patrimony Yellow Gold"),
         ("Jaeger-LeCoultre", "Master Ultra Thin Yellow Gold"), ("Piaget", "Altiplano Yellow Gold"),
         ("Breguet", "Classique Yellow Gold"), ("Hublot", "Big Bang Gold"),
-        ("A. Lange & Söhne", "Lange 1 Yellow Gold")]},
+        ("A. Lange & Söhne", "Lange 1 Yellow Gold"),
+        ("Blancpain", "Villeret Yellow Gold"),
+        ("Panerai", "Luminor Goldtech"),
+        ("Zenith", "Chronomaster Gold")]},
     {"id": "rosegold", "noun": "Rose Gold Watch", "plural": "Rose Gold Watches", "q": "rose gold",
      "check": True, "palettes": ["rose", "brown"], "pool": [
         ("Patek Philippe", "Calatrava Rose Gold"), ("A. Lange & Söhne", "Lange 1 Rose Gold"),
@@ -175,7 +186,8 @@ ATTR_THEMES = [
         ("Audemars Piguet", "Royal Oak Rose Gold"), ("Rolex", "Day-Date Everose Gold"),
         ("Omega", "Constellation Rose Gold"), ("Cartier", "Santos Rose Gold"),
         ("Breguet", "Tradition Rose Gold"), ("IWC", "Portugieser Red Gold"),
-        ("Hublot", "Big Bang King Gold"), ("Piaget", "Altiplano Rose Gold")]},
+        ("Hublot", "Big Bang King Gold"), ("Piaget", "Altiplano Rose Gold"),
+        ("Panerai", "Luminor Goldtech Rose")]},
     {"id": "titanium", "noun": "Titanium Watch", "plural": "Titanium Watches", "q": "titanium",
      "check": True, "palettes": ["noir", "blue"], "pool": [
         ("Rolex", "Yacht-Master RLX Titanium"), ("Omega", "Seamaster Titanium"),
@@ -191,7 +203,9 @@ ATTR_THEMES = [
         ("Tudor", "Black Bay Green"), ("Cartier", "Santos Green"),
         ("Vacheron Constantin", "Overseas Green"), ("IWC", "Pilot's Watch Green"),
         ("Grand Seiko", "Green Dial"), ("Zenith", "Defy Skyline Green"),
-        ("A. Lange & Söhne", "Lange 1 Green"), ("Jaeger-LeCoultre", "Polaris Green")]},
+        ("A. Lange & Söhne", "Lange 1 Green"), ("Jaeger-LeCoultre", "Polaris Green"),
+        ("Piaget", "Polo Green"),
+        ("Blancpain", "Fifty Fathoms Green")]},
     {"id": "black", "noun": "Black Watch", "plural": "Black Watches", "q": "black dial", "check": True,
      "palettes": ["noir"], "pool": [
         ("Rolex", "Daytona Black"), ("Patek Philippe", "Aquanaut Black"),
@@ -199,12 +213,16 @@ ATTR_THEMES = [
         ("Tudor", "Black Bay Black"), ("Cartier", "Tank Black"),
         ("IWC", "Big Pilot Black"), ("Panerai", "Luminor Black"),
         ("Hublot", "Big Bang All Black"), ("Richard Mille", "RM Black Ceramic"),
-        ("Breitling", "Navitimer Black"), ("Jacob & Co", "Astronomia Black")]},
+        ("Breitling", "Navitimer Black"), ("Jacob & Co", "Astronomia Black"),
+        ("Vacheron Constantin", "Overseas Black"),
+        ("Jaeger-LeCoultre", "Reverso Duoface Black"),
+        ("A. Lange & Söhne", "Datograph Black"),
+        ("Breguet", "Classique Black")]},
     {"id": "vintage", "noun": "Vintage Watch", "plural": "Vintage Watches", "q": "vintage", "check": False,
      "palettes": ["brown", "gold"], "pool": [
-        ("Rolex", "Submariner 5513 Vintage"), ("Omega", "Speedmaster 105.012 Vintage"),
+        ("Rolex", "Submariner 5513 Vintage", "H"), ("Omega", "Speedmaster 105.012 Vintage"),
         ("Patek Philippe", "Calatrava 96 Vintage"), ("TAG Heuer", "Heuer Carrera 2447 Vintage"),
-        ("Universal Genève", "Compax Vintage"), ("Cartier", "Tank Louis Vintage"),
+        ("Universal Genève", "Compax Vintage"), ("Cartier", "Tank Louis Vintage", "M"),
         ("Longines", "Vintage Chronograph"), ("Jaeger-LeCoultre", "Memovox Vintage"),
         ("Audemars Piguet", "Royal Oak 5402 Vintage"), ("Vacheron Constantin", "Vintage Chronograph"),
         ("Breitling", "Navitimer Vintage"), ("Zenith", "El Primero Vintage")]},
@@ -219,7 +237,7 @@ ATTR_THEMES = [
 SINGLE_THEMES = [
     {"id": "rolex", "brand": "Rolex", "palettes": ["green", "gold", "noir"], "models": [
         "Submariner", "Daytona", "GMT-Master II", "Datejust", "Day-Date", "Explorer",
-        "Sky-Dweller", "Yacht-Master", "Oyster Perpetual", "Air-King", "Sea-Dweller"]},
+        "Sky-Dweller", "Yacht-Master", "Sea-Dweller"]},
     {"id": "jlc", "brand": "Jaeger-LeCoultre", "palettes": ["blue", "noir", "brown"], "models": [
         "Reverso", "Master Ultra Thin", "Polaris", "Master Control", "Duometre",
         "Reverso Tribute Duoface", "Master Calendar", "Reverso Tribute"]},
@@ -230,7 +248,7 @@ SINGLE_THEMES = [
         "Astronomia", "Epic X", "Opera", "Billionaire", "Twin Turbo", "Brilliant",
         "Palatial", "Bugatti Chiron Tourbillon"]},
     {"id": "omega", "brand": "Omega", "palettes": ["blue", "noir"], "models": [
-        "Speedmaster", "Seamaster 300", "Aqua Terra", "Constellation", "De Ville",
+        "Speedmaster", "Seamaster 300", "Aqua Terra", "Constellation",
         "Planet Ocean", "Railmaster", "Seamaster Diver 300M"]},
     {"id": "patek", "brand": "Patek Philippe", "palettes": ["blue", "noir", "gold"], "models": [
         "Nautilus", "Aquanaut", "Calatrava", "Perpetual Calendar Chronograph",
@@ -247,6 +265,10 @@ SINGLE_THEMES = [
         "Lange 1", "Saxonia", "Datograph", "Zeitwerk", "Odysseus", "1815", "Richard Lange"]},
 ]
 
+HAUTE = {"Patek Philippe", "Audemars Piguet", "Vacheron Constantin", "A. Lange & Söhne",
+         "F.P.Journe", "Breguet", "Blancpain", "Richard Mille", "Jacob & Co", "Piaget",
+         "Jaeger-LeCoultre", "Universal Genève"}
+
 GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soehne",
               "jaeger-lecoultre", "fpjourne", "breguet.com", "rolex.com", "omegawatches",
               "cartier.com", "tudorwatch", "chrono24", "hodinkee", "watchbase",
@@ -255,7 +277,8 @@ GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soeh
               "seikowatches", "hamiltonwatch", "tissotwatches", "timex.com")
 BAD_META = ("logo", "wallpaper", "collection", "comparison", " vs ", "poster",
             "drawing", "sketch", "render", "clipart", "vector", "icon", "wrist",
-            "on hand", "box set", "strap only", "lot of", "group")
+            "on hand", "box set", "strap only", "lot of", "group", "replica", "fake",
+            "clone", "aliexpress", "dhgate", "alibaba", "aaa quality", "1:1")
 
 QUESTIONS = [
     "Which one are you taking home? Drop your number below.",
@@ -447,13 +470,24 @@ def _cutout(img):
         if not bbox:
             return None
         bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        if bw < 0.12 * w or bh < 0.2 * h or not 0.2 < bw / float(bh) < 2.4:
+        if bw < 0.12 * w or bh < 0.2 * h or not 0.28 < bw / float(bh) < 1.25:
             return None
         pad = 3
         box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad),
                min(w, bbox[2] + pad), min(h, bbox[3] + pad))
-        art = im.crop(box).convert("RGBA")
-        art.putalpha(mask.crop(box))
+        sub_im, sub_mask = im.crop(box), mask.crop(box)
+        hard = sub_mask.point(lambda p: 255 if p > 128 else 0)
+        area = hard.histogram()[255]
+        if area < 0.5 * sub_im.width * sub_im.height:      # thin shapes / lettering
+            return None
+        gray = sub_im.convert("L")
+        if ImageStat.Stat(gray, mask=hard).stddev[0] < 35:   # flat graphics, not a watch
+            return None
+        dark = gray.point(lambda p: 255 if p < 235 else 0)
+        if ImageChops.multiply(dark, hard).histogram()[255] < 0.6 * area:   # mostly white = logo
+            return None
+        art = sub_im.convert("RGBA")
+        art.putalpha(sub_mask)
         if art.height < 240:
             return None
         return art
@@ -463,7 +497,7 @@ def _cutout(img):
 
 def _card(img):
     """Last resort when a photo is not a studio shot: rounded photo card."""
-    c = ImageOps.fit(img, (WATCH_W, 470), Image.Resampling.LANCZOS).convert("RGBA")
+    c = ImageOps.fit(img, (WATCH_W, 490), Image.Resampling.LANCZOS).convert("RGBA")
     m = Image.new("L", c.size, 0)
     ImageDraw.Draw(m).rounded_rectangle((0, 0, c.width - 1, c.height - 1), radius=26, fill=255)
     c.putalpha(m)
@@ -557,7 +591,7 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
                 if best_card is None and brand_hit:
                     best_card = (img, fp)
                 continue
-            verdict = _judge(ns, img, slot) if judged < 4 else None
+            verdict = _judge(ns, img, slot) if judged < 6 else None
             if verdict is not None:
                 judged += 1
                 if not _verdict_ok(verdict):
@@ -803,47 +837,69 @@ def _render_pop(ns, base, layers, out):
 
 OPEN_SUBJECTS = ["classical piano", "piano", "string quartet", "orchestral",
                  "nocturne", "chamber music", "cello", "violin"]
+# (archive.org title query, text that must appear in the track name) - famous
+# pieces, filtered to public-domain / CC0 recordings only
+FAMOUS = [("clair de lune", "clair"), ("gymnopedie", "gymnop"),
+          ("moonlight sonata", "moonlight"), ("nocturne op. 9 no. 2", "nocturne"),
+          ("canon in d", "canon"), ("air on the g string", "air on"),
+          ("fur elise", "elise"), ("the four seasons", "season"),
+          ("swan lake", "swan"), ("liebestraum", "liebestraum"),
+          ("arabesque", "arabesque"), ("ave maria", "ave maria"),
+          ("prelude in c", "prelude"), ("la campanella", "campanella")]
+_LICENSE = "licenseurl:(*publicdomain* OR *zero*)"
 
 
-def _download_open_music(ns):
-    """Elegant public-domain / CC0 track from archive.org (no key, no
-    attribution needed). Returns a Path or None."""
-    log = ns["log"]
-    S = ns["SESSION"]
-    try:
-        subj = random.choice(OPEN_SUBJECTS)
-        q = ('mediatype:audio AND licenseurl:(*publicdomain* OR *zero*) '
-             f'AND subject:("{subj}")')
-        r = S.get("https://archive.org/advancedsearch.php",
-                  params={"q": q, "fl[]": "identifier", "sort[]": "downloads desc",
-                          "rows": "60", "page": "1", "output": "json"}, timeout=25)
-        ids = [d["identifier"] for d in r.json()["response"]["docs"]]
-        random.shuffle(ids)
-        for ident in ids[:8]:
-            try:
-                meta = S.get(f"https://archive.org/metadata/{ident}", timeout=25).json()
-                files = [f for f in meta.get("files", [])
-                         if str(f.get("name", "")).lower().endswith(".mp3")
-                         and 1_500_000 <= int(f.get("size") or 0) <= 20_000_000]
-                if not files:
-                    continue
-                f = random.choice(files)
-                rr = S.get(f"https://archive.org/download/{ident}/{quote(f['name'])}", timeout=90)
-                if not rr.ok or len(rr.content) < 1_000_000:
-                    continue
-                out = Path(ns["WORK"]) / "open_music.mp3"
-                out.write_bytes(rr.content)
-                if float(ns["audio_duration"](out)) >= 30:
-                    log.info("SHOWCASE music: archive.org %s (%s)", ident, subj)
-                    return out
-            except Exception as exc:
-                log.warning("Open music item %s failed: %s", ident, exc)
-    except Exception as exc:
-        log.warning("Open music search failed: %s", exc)
+def _archive_track(ns, query, stem=None):
+    log, S = ns["log"], ns["SESSION"]
+    r = S.get("https://archive.org/advancedsearch.php",
+              params={"q": query, "fl[]": "identifier", "sort[]": "downloads desc",
+                      "rows": "40", "page": "1", "output": "json"}, timeout=25)
+    ids = [d["identifier"] for d in r.json()["response"]["docs"]]
+    random.shuffle(ids)
+    for ident in ids[:8]:
+        try:
+            meta = S.get(f"https://archive.org/metadata/{ident}", timeout=25).json()
+            files = [f for f in meta.get("files", [])
+                     if str(f.get("name", "")).lower().endswith(".mp3")
+                     and 1_500_000 <= int(f.get("size") or 0) <= 20_000_000]
+            if stem:
+                files = [f for f in files if stem in
+                         (str(f.get("name", "")) + " " + str(f.get("title", ""))).lower()]
+            if not files:
+                continue
+            f = random.choice(files)
+            rr = S.get(f"https://archive.org/download/{ident}/{quote(f['name'])}", timeout=90)
+            if not rr.ok or len(rr.content) < 1_000_000:
+                continue
+            out = Path(ns["WORK"]) / "open_music.mp3"
+            out.write_bytes(rr.content)
+            if float(ns["audio_duration"](out)) >= 30:
+                log.info("SHOWCASE music: archive.org %s | %s", ident, f.get("name"))
+                return out
+        except Exception as exc:
+            log.warning("Open music item %s failed: %s", ident, exc)
     return None
 
 
+def _download_open_music(ns):
+    """(path, famous) - a recognisable public-domain/CC0 classical piece if
+    possible, else any public-domain classical track, else (None, False)."""
+    try:
+        for title, stem in random.sample(FAMOUS, 5):
+            t = _archive_track(ns, f'title:("{title}") AND mediatype:audio AND {_LICENSE}', stem)
+            if t:
+                return t, True
+        subj = random.choice(OPEN_SUBJECTS)
+        t = _archive_track(ns, f'mediatype:audio AND {_LICENSE} AND subject:("{subj}")')
+        if t:
+            return t, False
+    except Exception as exc:
+        ns["log"].warning("Open music search failed: %s", exc)
+    return None, False
+
+
 def _pick_music(ns):
+    """(track, from_start). Songs start at 0:00 so the recognisable intro plays."""
     custom = (os.getenv("CUSTOM_AUDIO_PATH") or str(ns.get("CUSTOM_AUDIO_PATH") or "")).strip()
     if custom and Path(custom).exists():
         return Path(custom), True
@@ -852,12 +908,12 @@ def _pick_music(ns):
         tracks = [x for x in d.iterdir() if x.is_file() and x.suffix.lower() in
                   {".mp3", ".wav", ".m4a", ".ogg", ".flac"}] if d.exists() else []
         if tracks:
-            return random.choice(tracks), False
+            return random.choice(tracks), True
     except Exception:
         pass
-    t = _download_open_music(ns)
+    t, famous = _download_open_music(ns)
     if t:
-        return t, False
+        return t, famous
     try:
         t = ns["pick_local_music_track"]()
         if t:
@@ -868,14 +924,14 @@ def _pick_music(ns):
 
 
 def _mux_music(ns, silent, out):
-    track, is_custom = _pick_music(ns)
+    track, from_start = _pick_music(ns)
     if not track:
         Path(silent).replace(out)
         ns["log"].warning("SHOWCASE: no music available, posting silent video")
         return
     T = TOTAL_SEC
     off = 0.0
-    if not is_custom:
+    if not from_start:
         try:
             dur = float(ns["audio_duration"](track))
             if dur > T + 4:
@@ -907,6 +963,20 @@ def _mux_music(ns, silent, out):
 def _mk_key(theme, color, slots):
     sig = "|".join(sorted(f"{s['brand']}:{s.get('model', '')}" for s in slots))
     return f"showcase://{theme}/{color or 'mix'}/{hashlib.md5(sig.encode()).hexdigest()[:8]}"
+
+
+def _tier_of(e):
+    return e[2] if len(e) > 2 else ("H" if e[0] in HAUTE else "M")
+
+
+def _pick_tiered(pool):
+    """Six watches from the SAME tier so the ranking is a fair fight."""
+    groups = {t: [e for e in pool if _tier_of(e) == t] for t in ("H", "M")}
+    ok = [t for t, v in groups.items() if len({e[0] for e in v}) >= 6]
+    if ok:
+        t = ok[0] if len(ok) == 1 else ("H" if random.random() < 0.65 else "M")
+        pool = groups[t]
+    return _pick([(e[0], e[1]) for e in pool])
 
 
 def _pick(pool, n=6):
@@ -967,23 +1037,23 @@ def _plan(topic, used):
             theme, title = "godfathers", "6 Godfathers. Only 1 Winner."
         elif kind == "attr":
             t = random.choice(ATTR_THEMES)
-            slots, spares = _pick(t["pool"])
+            slots, spares = _pick_tiered(t["pool"])
             color = t["q"]
             for sl in slots + spares:
                 sl["color"], sl["check"] = color, t["check"]
             palette, theme = random.choice(t["palettes"]), t["id"]
-            title = random.choice([f"6 {t['plural']}. Only 1 Winner.",
-                                   f"Which {t['noun']} Would He Wear?",
-                                   f"Best {t['noun']}? Pick One."])
+            title = random.choice([f"6 {t['plural']}. Which Is Best?",
+                                   f"6 {t['plural']}. Only 1 Winner.",
+                                   f"Best of 6 {t['plural']}. Pick One."])
         else:
             t = random.choice(SINGLE_THEMES)
             models = random.sample(t["models"], len(t["models"]))
             slots = [{"brand": t["brand"], "model": m, "label": m} for m in models[:6]]
             spares = [{"brand": t["brand"], "model": m, "label": m} for m in models[6:10]]
             palette, theme = random.choice(t["palettes"]), t["id"]
-            title = random.choice([f"6 {t['brand']} Watches. Only 1 Winner.",
-                                   f"Which {t['brand']} Would He Wear?",
-                                   f"Best {t['brand']}? Pick One."])
+            title = random.choice([f"6 {t['brand']} Watches. Which Is Best?",
+                                   f"6 {t['brand']} Watches. Only 1 Winner.",
+                                   f"Best of 6 {t['brand']}. Pick One."])
         plan = {"theme": theme, "title": title, "slots": slots, "spares": spares,
                 "palette": palette, "color": color, "key": _mk_key(theme, color, slots)}
         if plan["key"] not in used:
