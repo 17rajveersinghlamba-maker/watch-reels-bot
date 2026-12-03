@@ -455,6 +455,28 @@ def _fetch_image(ns, url):
         return None
 
 
+def _largest_blob(mask, max_labels=250):
+    """Keep only the biggest connected foreground shape (pure PIL, flood fill).
+    Drops stray paper scraps and light patches that are not part of the watch."""
+    m = mask.point(lambda p: 255 if p > 128 else 0)
+    w, h = m.size
+    px = m.load()
+    best_label, best_area, label = None, 0, 2
+    for y in range(h):
+        for x in range(w):
+            if px[x, y] == 255:
+                if label > max_labels:
+                    break
+                ImageDraw.floodfill(m, (x, y), label, thresh=0)
+                area = m.histogram()[label]
+                if area > best_area:
+                    best_label, best_area = label, area
+                label += 1
+    if best_label is None:
+        return m
+    return m.point(lambda p: 255 if p == best_label else 0)
+
+
 def _cutout(img):
     """RGBA watch on transparent background, or None if the photo is not a
     clean light studio shot (flood fill from the edges, so white dials inside
@@ -480,7 +502,9 @@ def _cutout(img):
         if frac_bg < 0.25 or frac_bg > 0.97:
             return None
         mask = ImageOps.invert(bg).filter(ImageFilter.MedianFilter(5))
-        mask = mask.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(1.0))
+        mask = _largest_blob(mask)
+        mask = mask.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MinFilter(3))
+        mask = mask.filter(ImageFilter.GaussianBlur(1.0))
         bbox = mask.point(lambda p: 255 if p > 60 else 0).getbbox()
         if not bbox:
             return None
