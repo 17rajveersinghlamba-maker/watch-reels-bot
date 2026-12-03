@@ -269,6 +269,11 @@ HAUTE = {"Patek Philippe", "Audemars Piguet", "Vacheron Constantin", "A. Lange &
          "F.P.Journe", "Breguet", "Blancpain", "Richard Mille", "Jacob & Co", "Piaget",
          "Jaeger-LeCoultre", "Universal Genève"}
 
+NOT_PRODUCT = ("screenshot", "screen-shot", "screen_shot", "thumbnail", "thumb_",
+               "logo", "banner", "cover", "hero", "og-image", "avatar", "collage",
+               "sprite", "icon", "favicon", "/ads/", "advert", "infographic", "chart",
+               "newsletter", "article", "review", "news")
+
 GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soehne",
               "jaeger-lecoultre", "fpjourne", "breguet.com", "rolex.com", "omegawatches",
               "cartier.com", "tudorwatch", "chrono24", "hodinkee", "watchbase",
@@ -431,8 +436,18 @@ def _fetch_image(ns, url):
         r = ns["SESSION"].get(url, timeout=14)
         if not r.ok or len(r.content) < 8000:
             return None
-        im = ns["load_image_bytes"](r.content).convert("RGB")
+        im = ns["load_image_bytes"](r.content)
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+            flat = Image.new("RGB", im.size, (255, 255, 255))
+            flat.paste(im, mask=im.getchannel("A"))
+            im = flat
+        else:
+            im = im.convert("RGB")
         if min(im.size) < 380 or max(im.size) < 520:
+            return None
+        ratio = im.width / float(im.height)
+        if not 0.6 <= ratio <= 1.6:          # screenshots / banners are wide
             return None
         im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
         return im
@@ -504,7 +519,14 @@ def _card(img):
     return c
 
 
+_JUDGE = {"used": 0, "fails": 0, "dead": False}
+JUDGE_BUDGET = int(os.getenv("SHOWCASE_JUDGE_BUDGET", "12"))
+
+
 def _judge(ns, img, slot):
+    if _JUDGE["dead"] or _JUDGE["used"] >= JUDGE_BUDGET:
+        return None
+    _JUDGE["used"] += 1
     try:
         have_ai = ns["_gemini_available"]() or (ns.get("FALLBACK_API_KEY") and ns.get("FALLBACK_BASE_URL"))
         if not have_ai:
@@ -527,8 +549,15 @@ def _judge(ns, img, slot):
             prompt += (f" Also add \"color_matches\": true if the watch clearly looks "
                        f"{slot['color']}, false if it clearly does not.")
         v = ns["gemini_json"](prompt, temperature=0.1, timeout=30, images=[small])
-        return v if isinstance(v, dict) else None
+        if not isinstance(v, dict) or "score" not in v or "is_watch" not in v:
+            _JUDGE["fails"] += 1
+            if _JUDGE["fails"] >= 3:
+                _JUDGE["dead"] = True
+                ns["log"].warning("SHOWCASE vision check off for this run (quota/errors)")
+            return None
+        return v
     except Exception:
+        _JUDGE["fails"] += 1
         return None
 
 
@@ -543,12 +572,18 @@ def _verdict_ok(v):
             and v.get("color_matches") is not False and score >= 55)
 
 
+def _w(text):
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if text.lower().endswith("watch") else text + " watch"
+
+
 def _queries(slot):
     b, m, c = slot["brand"], slot.get("model", ""), slot.get("color", "")
+    base = f"{b} {m}".strip()
     qs = []
     if c:
-        qs += [f"{b} {m} {c} watch", f"{b} {c} watch white background"]
-    qs += [f"{b} {m} watch white background", f"{b} {m} official photo", f"{b} {m}"]
+        qs += [_w(f"{base} {c}"), _w(f"{b} {c}")]
+    qs += [_w(f"{base} white background"), f"{base} official photo", base]
     seen, out = set(), []
     for q in qs:
         q = re.sub(r"\s+", " ", q).strip()
@@ -576,6 +611,8 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
                 break
             blob = (str(c.get("meta", "")) + " " + c["url"]).lower()
             if _wrong_brand(blob, slot["brand"]):
+                continue
+            if any(t in blob for t in NOT_PRODUCT):
                 continue
             seen_urls.add(c["url"])
             tried += 1
@@ -1110,6 +1147,7 @@ def _build(ns, plan, idx, total):
 
 def run_showcase(ns):
     log = ns["log"]
+    _JUDGE.update(used=0, fails=0, dead=False)
     Path(ns["WORK"]).mkdir(parents=True, exist_ok=True)
     Path(ns["REELS"]).mkdir(parents=True, exist_ok=True)
     ns["check_instagram_token"]()
