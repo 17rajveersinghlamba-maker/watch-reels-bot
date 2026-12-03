@@ -274,6 +274,8 @@ NOT_PRODUCT = ("screenshot", "screen-shot", "screen_shot", "thumbnail", "thumb_"
                "sprite", "icon", "favicon", "/ads/", "advert", "infographic", "chart",
                "newsletter", "article", "review", "news")
 
+TRUSTED = os.getenv("SHOWCASE_TRUSTED_SITE", "thewatchpages.com").strip().lower()
+
 GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soehne",
               "jaeger-lecoultre", "fpjourne", "breguet.com", "rolex.com", "omegawatches",
               "cartier.com", "tudorwatch", "chrono24", "hodinkee", "watchbase",
@@ -389,7 +391,9 @@ def _bing(ns, query, limit=30):
                 continue
             t = re.search(r'"t":"(.*?)"', chunk)
             title = t.group(1) if t else ""
-            out.append({"url": m.group(1), "meta": (title + " " + m.group(1)).lower(),
+            pu = re.search(r'"purl":"(https?://[^"]+)"', chunk)
+            out.append({"url": m.group(1),
+                        "meta": (title + " " + m.group(1) + " " + (pu.group(1) if pu else "")).lower(),
                         "search_query": query})
     except Exception as exc:
         ns["log"].warning("Bing image search failed (%s): %s", query, exc)
@@ -623,6 +627,31 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
     keys = _keys(slot["brand"])
     best_card = None
     judged = 0
+    if TRUSTED:
+        base = f"{slot['brand']} {slot.get('model', '')}".strip()
+        for q in (f"site:{TRUSTED} {base}", f"site:{TRUSTED} {slot['brand']} {slot.get('color', '')}"):
+            if time.time() > end:
+                break
+            log.info("SHOWCASE %s | trusted search: %s", slot["brand"], q)
+            cands = [c for c in _gather(ns, q)
+                     if c.get("url") and c["url"] not in seen_urls
+                     and TRUSTED in (str(c.get("meta", "")) + " " + c["url"]).lower()]
+            cands.sort(key=lambda c: _score(c, slot), reverse=True)
+            for c in cands[:8]:
+                blob = (str(c.get("meta", "")) + " " + c["url"]).lower()
+                if _wrong_brand(blob, slot["brand"]) or any(t in blob for t in NOT_PRODUCT):
+                    continue
+                seen_urls.add(c["url"])
+                img = _fetch_image(ns, c["url"])
+                if img is None:
+                    continue
+                fp = _fp(img)
+                art = _cutout(img)
+                if fp in seen_fps or art is None:
+                    continue
+                seen_fps.add(fp)
+                log.info("SHOWCASE %s | picked (trusted) %s", slot["brand"], c["url"][:120])
+                return {"art": art, "card": None, "kind": "cutout"}
     for qi, q in enumerate(_queries(slot), 1):
         if time.time() > end:
             break
