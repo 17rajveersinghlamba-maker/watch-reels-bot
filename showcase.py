@@ -400,13 +400,24 @@ def _bing(ns, query, limit=30):
     return out
 
 
+_DDG = {"slow": 0}
+
+
 def _gather(ns, query):
     items, seen = [], set()
     sources = []
-    try:
-        sources.append(ns["ddg_image_search"](query, limit=12) or [])
-    except Exception as exc:
-        ns["log"].warning("DDG image search failed (%s): %s", query, exc)
+    if _DDG["slow"] < 2:
+        t0 = time.time()
+        try:
+            res = ns["ddg_image_search"](query, limit=12) or []
+            sources.append(res)
+            if not res and time.time() - t0 > 12:
+                _DDG["slow"] += 1
+                if _DDG["slow"] >= 2:
+                    ns["log"].warning("SHOWCASE DuckDuckGo timing out, using Bing only for this run")
+        except Exception as exc:
+            _DDG["slow"] += 1
+            ns["log"].warning("DDG image search failed (%s): %s", query, exc)
     sources.append(_bing(ns, query))
     for src in sources:
         for it in src:
@@ -415,6 +426,66 @@ def _gather(ns, query):
                 seen.add(u)
                 items.append(it)
     return items
+
+
+SITE_SEARCHES = ["https://www.{h}/?s={q}", "https://www.{h}/search?q={q}",
+                 "https://www.{h}/search/?q={q}", "https://www.{h}/search?query={q}"]
+_SITE = {"tpl": None, "dead": False}
+
+
+def _site_images(ns, slot):
+    """Search the trusted site itself, open the best matching watch pages and
+    return their product photos. Fails fast; never raises."""
+    if not TRUSTED or _SITE["dead"]:
+        return []
+    S, log = ns["SESSION"], ns["log"]
+    base = f"{slot['brand']} {slot.get('model', '')}".strip()
+    toks = [t for t in re.findall(r"[a-z0-9]{3,}", base.lower())
+            if t not in {"watch", "gold", "blue", "black", "green", "dial"}]
+    tpls = [_SITE["tpl"]] if _SITE["tpl"] else SITE_SEARCHES
+    html_txt = ""
+    for tpl in tpls:
+        try:
+            url = tpl.format(h=TRUSTED, q=quote(base))
+            r = S.get(url, timeout=8)
+            if r.ok and "/watches/" in r.text:
+                _SITE["tpl"], html_txt = tpl, r.text
+                break
+        except Exception:
+            continue
+    if not html_txt:
+        if not _SITE["tpl"]:
+            _SITE["dead"] = True
+            log.warning("SHOWCASE %s search pages not usable, using image search only", TRUSTED)
+        return []
+    links = []
+    for m in re.finditer(r'href=["\']((?:https?://[^"\']*?)?/watches/[^"\'#?]+)', html_txt):
+        u = m.group(1)
+        u = u if u.startswith("http") else f"https://www.{TRUSTED}{u}"
+        if u not in links:
+            links.append(u)
+    keys = _keys(slot["brand"])
+
+    def rank(u):
+        slug = u.lower()
+        return (any(k.replace(" ", "-") in slug for k in keys),
+                sum(t in slug for t in toks))
+    links.sort(key=rank, reverse=True)
+    out = []
+    for u in links[:4]:
+        if not rank(u)[0]:
+            continue
+        try:
+            pg = S.get(u, timeout=10)
+            if not pg.ok:
+                continue
+            imgs = re.findall(r'<meta[^>]+og:image[^>]+content=["\']([^"\']+)', pg.text)
+            imgs += re.findall(r'(https://cdn\.' + re.escape(TRUSTED) + r'/app/uploads/[^"\'\s)]+\.(?:jpe?g|png|webp))', pg.text)
+            for im in dict.fromkeys(imgs):
+                out.append({"url": im, "meta": (u + " " + im).lower(), "search_query": "site"})
+        except Exception:
+            continue
+    return out
 
 
 def _score(item, slot):
@@ -629,13 +700,16 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
     judged = 0
     if TRUSTED:
         base = f"{slot['brand']} {slot.get('model', '')}".strip()
-        for q in (f"site:{TRUSTED} {base}", f"site:{TRUSTED} {slot['brand']} {slot.get('color', '')}"):
+        for q in ("DIRECT", f"site:{TRUSTED} {base}", f"site:{TRUSTED} {slot['brand']} {slot.get('color', '')}"):
             if time.time() > end:
                 break
             log.info("SHOWCASE %s | trusted search: %s", slot["brand"], q)
-            cands = [c for c in _gather(ns, q)
-                     if c.get("url") and c["url"] not in seen_urls
-                     and TRUSTED in (str(c.get("meta", "")) + " " + c["url"]).lower()]
+            if q == "DIRECT":
+                cands = [c for c in _site_images(ns, slot) if c["url"] not in seen_urls]
+            else:
+                cands = [c for c in _gather(ns, q)
+                         if c.get("url") and c["url"] not in seen_urls
+                         and TRUSTED in (str(c.get("meta", "")) + " " + c["url"]).lower()]
             cands.sort(key=lambda c: _score(c, slot), reverse=True)
             for c in cands[:8]:
                 blob = (str(c.get("meta", "")) + " " + c["url"]).lower()
@@ -1201,6 +1275,8 @@ def _build(ns, plan, idx, total):
 def run_showcase(ns):
     log = ns["log"]
     _JUDGE.update(used=0, fails=0, dead=False)
+    _DDG["slow"] = 0
+    _SITE.update(tpl=None, dead=False)
     Path(ns["WORK"]).mkdir(parents=True, exist_ok=True)
     Path(ns["REELS"]).mkdir(parents=True, exist_ok=True)
     ns["check_instagram_token"]()
