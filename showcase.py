@@ -282,7 +282,7 @@ GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soeh
               "ablogtowatch", "monochrome-watches", "fratellowatches", "wornandwound",
               "swisswatchexpo", "watchesofswitzerland", "iwc.com", "grand-seiko",
               "seikowatches", "hamiltonwatch", "tissotwatches", "timex.com")
-BAD_META = ("side view", "angled", "profile view", "three quarter", "3/4", "lifestyle", "logo", "wallpaper", "collection", "comparison", " vs ", "poster",
+BAD_META = ("side view", "caseback", "case back", "case-back", "back view", "back-view", "rear view", "rear-view", "movement", "exhibition", "profile", "angled", "profile view", "three quarter", "3/4", "lifestyle", "logo", "wallpaper", "collection", "comparison", " vs ", "poster",
             "drawing", "sketch", "render", "clipart", "vector", "icon", "wrist",
             "on hand", "box set", "strap only", "lot of", "group", "replica", "fake",
             "clone", "aliexpress", "dhgate", "alibaba", "aaa quality", "1:1")
@@ -642,7 +642,7 @@ def _cutout(img):
         if not bbox:
             return None
         bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        if bw < 0.12 * w or bh < 0.2 * h or not 0.28 < bw / float(bh) < 1.25:
+        if bw < 0.12 * w or bh < 0.2 * h or not 0.42 < bw / float(bh) < 1.25:
             return None
         pad = 3
         box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad),
@@ -658,6 +658,11 @@ def _cutout(img):
         dark = gray.point(lambda p: 255 if p < 235 else 0)
         if ImageChops.multiply(dark, hard).histogram()[255] < 0.6 * area:   # mostly white = logo
             return None
+        ring = ImageChops.subtract(hard, hard.filter(ImageFilter.MinFilter(9)))
+        ring_n = ring.histogram()[255]
+        if ring_n and ImageChops.multiply(gray.point(lambda p: 255 if p > 228 else 0),
+                                          ring).histogram()[255] > 0.25 * ring_n:
+            return None                                      # leftover white background on the edge
         art = sub_im.convert("RGBA")
         art.putalpha(sub_mask)
         if art.height < 240:
@@ -695,8 +700,9 @@ def _judge(ns, img, slot):
             "You screen photos for a watch ranking graphic. Wanted: one "
             f"{want} wristwatch, product-photo style.\n"
             "Return JSON only: {\"is_watch\":true,\"single_watch\":true,"
-            "\"clean_photo\":true,\"brand_matches\":true,\"score\":0}\n"
+            "\"clean_photo\":true,\"front_view\":true,\"brand_matches\":true,\"score\":0}\n"
             "is_watch=false for tools, logos, boxes, people, drawings. "
+            "front_view=true only if the dial faces the camera straight on, not from the side, back, angled or strap-only. "
             "single_watch=false if several watches. clean_photo=false for "
             "watermarks, text overlays, collages. brand_matches=true only if "
             "you recognise it (or its dial text) as that brand, null if "
@@ -706,7 +712,8 @@ def _judge(ns, img, slot):
             prompt += (f" Also add \"color_matches\": true if the watch clearly looks "
                        f"{slot['color']}, false if it clearly does not.")
         v = ns["gemini_json"](prompt, temperature=0.1, timeout=30, images=[small])
-        if not isinstance(v, dict) or "score" not in v or "is_watch" not in v:
+        empty = isinstance(v, dict) and v.get("is_watch") is False and not int(v.get("score") or 0)
+        if not isinstance(v, dict) or "score" not in v or "is_watch" not in v or empty:
             _JUDGE["fails"] += 1
             if _JUDGE["fails"] >= 3:
                 _JUDGE["dead"] = True
@@ -724,6 +731,7 @@ def _verdict_ok(v):
     except Exception:
         score = 0
     return (v.get("is_watch") is True and v.get("single_watch") is not False
+            and v.get("front_view") is True and v.get("brand_matches") is True
             and v.get("clean_photo") is not False
             and v.get("brand_matches") is not False
             and v.get("color_matches") is not False and score >= 55)
@@ -782,6 +790,11 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
                 art = _cutout(img)
                 if fp in seen_fps or art is None:
                     continue
+                verdict = _judge(ns, img, slot)
+                if verdict is None or not _verdict_ok(verdict):
+                    log.info("SHOWCASE %s | trusted photo not confirmed: %s", slot["brand"],
+                             str(verdict)[:160])
+                    continue
                 seen_fps.add(fp)
                 log.info("SHOWCASE %s | picked (trusted) %s", slot["brand"], c["url"][:120])
                 return {"art": art, "card": None, "kind": "cutout"}
@@ -823,12 +836,12 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
                     log.info("SHOWCASE %s | rejected by vision: %s", slot["brand"],
                              str(verdict)[:160])
                     continue
-            elif not brand_hit:
-                continue
+            else:
+                continue                 # no vision verdict: never pick an unverified photo
             seen_fps.add(fp)
             log.info("SHOWCASE %s | picked %s", slot["brand"], c["url"][:120])
             return {"art": art, "card": None, "kind": "cutout"}
-    return {"art": None, "card": best_card, "kind": "none"}
+    return {"art": None, "card": None, "kind": "none"}
 
 
 def _assemble(ns, plan):
@@ -927,7 +940,9 @@ def _layer(item, n, row, ink, root):
     y0, y1 = WATCH_BOX[row]
     bh = y1 - y0
     art = item["art"]
-    s = min(WATCH_W / art.width, bh / art.height)
+    target = 0.55 * WATCH_W * bh
+    s = min(((target / float(art.width * art.height)) ** 0.5),
+            WATCH_W / art.width, bh / art.height)
     art = art.resize((max(1, int(art.width * s)), max(1, int(art.height * s))),
                      Image.Resampling.LANCZOS)
     px, py = (CW - art.width) // 2, y0 + (bh - art.height) // 2
