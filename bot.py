@@ -4428,7 +4428,7 @@ def main():
             and IG_TOKEN
         ):
             time.sleep(8)
-
+import showcase; showcase.install(globals())
 import viral; viral.install(globals())
 if __name__ == "__main__":
     main()
