@@ -282,7 +282,7 @@ GOOD_HOSTS = ("patek.com", "audemarspiguet", "vacheron-constantin", "alange-soeh
               "ablogtowatch", "monochrome-watches", "fratellowatches", "wornandwound",
               "swisswatchexpo", "watchesofswitzerland", "iwc.com", "grand-seiko",
               "seikowatches", "hamiltonwatch", "tissotwatches", "timex.com")
-BAD_META = ("logo", "wallpaper", "collection", "comparison", " vs ", "poster",
+BAD_META = ("side view", "angled", "profile view", "three quarter", "3/4", "lifestyle", "logo", "wallpaper", "collection", "comparison", " vs ", "poster",
             "drawing", "sketch", "render", "clipart", "vector", "icon", "wrist",
             "on hand", "box set", "strap only", "lot of", "group", "replica", "fake",
             "clone", "aliexpress", "dhgate", "alibaba", "aaa quality", "1:1")
@@ -334,6 +334,32 @@ def _keys(brand):
         return info["keys"]
     toks = [t for t in re.findall(r"[a-z0-9]{4,}", brand.lower())]
     return toks or [brand.lower()]
+
+
+_GENERIC = {"watch", "watches", "gold", "steel", "blue", "black", "green", "red", "brown",
+            "dial", "rose", "yellow", "titanium", "vintage", "white", "and", "the", "date",
+            "master", "chronograph", "automatic"}
+
+
+def _model_toks(model):
+    return [t for t in re.findall(r"[a-z0-9]{3,}", str(model).lower()) if t not in _GENERIC]
+
+
+def _identity_ok(blob, slot):
+    """Brand must appear; the model's name must appear; a SIBLING model's name
+    (another slot of the same brand) must not appear without ours."""
+    if not any(k in blob for k in _keys(slot["brand"])):
+        return False
+    own = slot.get("model", "")
+    mt = _model_toks(own)
+    if mt and not any(t in blob for t in mt):
+        return False
+    own_l = str(own).lower()
+    for other in slot.get("others", []):
+        ol = str(other).lower()
+        if ol and ol != own_l and ol in blob and own_l not in blob:
+            return False
+    return True
 
 
 def _wrong_brand(blob, brand):
@@ -552,6 +578,38 @@ def _largest_blob(mask, max_labels=250):
     return m.point(lambda p: 255 if p == best_label else 0)
 
 
+def _straighten(art):
+    """Rotate so the strap axis is vertical (skip round, strapless shapes)."""
+    import math
+    try:
+        m = art.getchannel("A").resize((100, max(1, int(100 * art.height / art.width))))
+        w, h = m.size
+        px = m.load()
+        pts = [(x, y) for y in range(h) for x in range(w) if px[x, y] > 128]
+        if len(pts) < 200:
+            return art
+        n = float(len(pts))
+        cx = sum(x for x, _ in pts) / n
+        cy = sum(y for _, y in pts) / n
+        sxx = sum((x - cx) ** 2 for x, _ in pts) / n
+        syy = sum((y - cy) ** 2 for _, y in pts) / n
+        sxy = sum((x - cx) * (y - cy) for x, y in pts) / n
+        tr, det = sxx + syy, sxx * syy - sxy * sxy
+        disc = math.sqrt(max(0.0, tr * tr / 4 - det))
+        l1, l2 = tr / 2 + disc, max(1e-6, tr / 2 - disc)
+        if l1 / l2 < 1.3:
+            return art
+        ang = 0.5 * math.degrees(math.atan2(2 * sxy, sxx - syy))   # major axis angle from +x
+        tilt = ang - 90 if ang > 0 else ang + 90                    # deviation from vertical
+        if abs(tilt) < 2.0 or abs(tilt) > 25:
+            return art
+        out = art.rotate(tilt, resample=Image.Resampling.BICUBIC, expand=True)
+        bb = out.getchannel("A").point(lambda p: 255 if p > 20 else 0).getbbox()
+        return out.crop(bb) if bb else art
+    except Exception:
+        return art
+
+
 def _cutout(img):
     """RGBA watch on transparent background, or None if the photo is not a
     clean light studio shot (flood fill from the edges, so white dials inside
@@ -604,7 +662,7 @@ def _cutout(img):
         art.putalpha(sub_mask)
         if art.height < 240:
             return None
-        return art
+        return _straighten(art)
     except Exception:
         return None
 
@@ -713,7 +771,8 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
             cands.sort(key=lambda c: _score(c, slot), reverse=True)
             for c in cands[:8]:
                 blob = (str(c.get("meta", "")) + " " + c["url"]).lower()
-                if _wrong_brand(blob, slot["brand"]) or any(t in blob for t in NOT_PRODUCT):
+                if (_wrong_brand(blob, slot["brand"]) or any(t in blob for t in NOT_PRODUCT)
+                        or not _identity_ok(blob, slot)):
                     continue
                 seen_urls.add(c["url"])
                 img = _fetch_image(ns, c["url"])
@@ -750,6 +809,8 @@ def _fill_slot(ns, slot, seen_urls, seen_fps, budget=100):
             if fp in seen_fps:
                 continue
             brand_hit = any(k in blob for k in keys)
+            if not _identity_ok(blob, slot):
+                continue
             art = _cutout(img)
             if art is None:
                 if best_card is None and brand_hit:
@@ -1212,8 +1273,8 @@ def _plan(topic, used):
         else:
             t = random.choice(SINGLE_THEMES)
             models = random.sample(t["models"], len(t["models"]))
-            slots = [{"brand": t["brand"], "model": m, "label": m} for m in models[:6]]
-            spares = [{"brand": t["brand"], "model": m, "label": m} for m in models[6:10]]
+            slots = [{"brand": t["brand"], "model": m, "label": m, "others": t["models"]} for m in models[:6]]
+            spares = [{"brand": t["brand"], "model": m, "label": m, "others": t["models"]} for m in models[6:10]]
             palette, theme = random.choice(t["palettes"]), t["id"]
             title = random.choice([f"6 {t['brand']} Watches. Which Is Best?",
                                    f"6 {t['brand']} Watches. Only 1 Winner.",
