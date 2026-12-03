@@ -62,7 +62,8 @@
     "showcase://green/green dial/6d590bfe",
     "showcase://blue/blue dial/5c9c2f70",
     "showcase://rolex/mix/f942882b",
-    "showcase://rosegold/rose gold/f95c2d93"
+    "showcase://rosegold/rose gold/f95c2d93",
+    "showcase://rolex/mix/ded0866e"
   ],
   "subjects": [
     "Casio CMK-100 Matte finish dial with wide bezel, large rounded numerals, and a date window.",
@@ -167,6 +168,7 @@
     "Baltic Stepgraph Pebble Natural stone dials available in Lapis Lazuli, Red Tiger Eye, Bloodstone, and Labradorite"
   ],
   "sources": [
+    "Worn & Wound",
     "Monochrome",
     "Monochrome",
     "Monochrome",
@@ -205,7 +207,6 @@
     "Fratello",
     "Fratello",
     "Fratello",
-    "Fratello",
-    "Worn & Wound"
+    "Fratello"
   ]
 }
