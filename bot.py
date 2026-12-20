@@ -4430,5 +4430,6 @@ def main():
             time.sleep(8)
 import showcase; showcase.install(globals())
 import viral; viral.install(globals())
+import follow; follow.install(globals())
 if __name__ == "__main__":
     main()
