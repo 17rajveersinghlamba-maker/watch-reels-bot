@@ -1,0 +1,121 @@
+name: Car posts (from Car-Render-Studio)
+
+# Posts the oldest video from the "car-queue" release (uploaded by the Mac),
+# then deletes it. Toronto times: about 10am, 3pm, 8pm.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7 15 * * *"
+    - cron: "7 20 * * *"
+    - cron: "7 1 * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: chrono-archive
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Pick the next car video
+        id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NAME=$(gh release view car-queue --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep '\.mp4$' | sort | head -1 || true)
+          if [ -z "$NAME" ]; then
+            echo "Queue is empty, nothing to post."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p queue
+          gh release download car-queue --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir queue --clobber
+          gh release download car-queue --repo "$GITHUB_REPOSITORY" --pattern "${NAME%.mp4}.txt" --dir queue --clobber || true
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "Posting $NAME"
+
+      - name: Install packages
+        if: steps.next.outputs.skip != '1'
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          python -m pip install --upgrade pip
+          pip install --upgrade requests pillow edge-tts gtts
+
+      - name: Prepare public URL host
+        if: steps.next.outputs.skip != '1'
+        id: ig_prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create latest-reel --repo "$GITHUB_REPOSITORY" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
+          echo "base_url=https://github.com/$GITHUB_REPOSITORY/releases/download/latest-reel" >> "$GITHUB_OUTPUT"
+
+      - name: Post to Instagram (The Chrono Archive)
+        if: steps.next.outputs.skip != '1'
+        env:
+          CONTENT_MODE: queue
+          REEL_COUNT: "1"
+          PUBLISH: "true"
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_TOKEN }}
+          GRAPH_API_BASE: "https://graph.facebook.com/v27.0"
+          PUBLIC_REEL_BASE_URL: ${{ steps.ig_prep.outputs.base_url }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python -u bot.py
+
+      - name: Remove the posted video from the queue
+        if: success() && steps.next.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.next.outputs.name }}
+        run: |
+          gh release delete-asset car-queue "$NAME" --repo "$GITHUB_REPOSITORY" -y || true
+          gh release delete-asset car-queue "${NAME%.mp4}.txt" --repo "$GITHUB_REPOSITORY" -y || true
+
+      - name: Remember what was posted
+        if: success() && steps.next.outputs.skip != '1'
+        run: |
+          git config user.name "chrono-bot"
+          git config user.email "chrono-bot@users.noreply.github.com"
+          if [ -f reels/used_articles.json ]; then
+            cp reels/used_articles.json /tmp/used_new.json
+            git checkout -- reels/used_articles.json 2>/dev/null || true
+            git pull --rebase --autostash origin main || true
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          def load(p):
+              if not p.exists():
+                  return {"urls": [], "subjects": [], "sources": []}
+              d = json.loads(p.read_text(encoding="utf-8"))
+              if isinstance(d, list):
+                  return {"urls": [str(x) for x in d if x], "subjects": [], "sources": []}
+              return {"urls": d.get("urls", []), "subjects": d.get("subjects", []), "sources": d.get("sources", [])}
+          dest = Path("reels/used_articles.json")
+          a, b = load(dest), load(Path("/tmp/used_new.json"))
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          dest.write_text(json.dumps({"urls": list(dict.fromkeys(a["urls"] + b["urls"]))[-400:],
+                                      "subjects": list(dict.fromkeys(a["subjects"] + b["subjects"]))[-100:],
+                                      "sources": a["sources"][-40:]}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          PY
+            git add -f reels/used_articles.json
+            if ! git diff --cached --quiet; then
+              git commit -m "car posts: remember posted video"
+              for i in 1 2 3; do git push origin main && break; git pull --rebase --autostash origin main || true; done
+            fi
+          fi
