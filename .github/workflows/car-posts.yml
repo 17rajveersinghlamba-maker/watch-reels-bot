@@ -1,12 +1,16 @@
 name: Car posts (from Car-Render-Studio)
 
-# Posts the oldest video from the "car-queue" release (uploaded by the Mac)
-# to The Chrono Archive, then deletes it. 6 a day, Toronto times: ~9am, 12pm, 3pm, 6pm, 9pm, 12am.
+# Posts videos from the "car-queue" release (uploaded by the Mac/ROG) to the Instagram page, then deletes them.
+# Started by the Mac the moment a video finishes (posts EVERYTHING in the queue), plus a few timers as a backup.
 on:
   workflow_dispatch:
+    inputs:
+      all:
+        description: "Post every video in the queue (not just one)"
+        default: "true"
   schedule:
-    - cron: "7 14,17,20,23 * * *"
-    - cron: "7 2,5 * * *"
+    - cron: "7 14,20 * * *"
+    - cron: "7 2 * * *"
 
 permissions:
   contents: write
@@ -18,44 +22,27 @@ concurrency:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 300
     steps:
-      - name: Pick the next car video
-        id: next
+      - name: Post the queued videos to Instagram
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          NAME=$(gh release view car-queue --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep '\.mp4$' | sort | head -1 || true)
-          if [ -z "$NAME" ]; then
-            echo "Queue is empty, nothing to post."
-            echo "skip=1" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          mkdir -p queue
-          gh release download car-queue --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir queue --clobber
-          gh release download car-queue --repo "$GITHUB_REPOSITORY" --pattern "${NAME%.mp4}.txt" --dir queue --clobber || true
-          gh release create latest-reel --repo "$GITHUB_REPOSITORY" --title "Latest Reel" --notes "Automated Reel asset host" 2>/dev/null || true
-          gh release upload latest-reel "queue/$NAME" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "Posting $NAME"
-
-      - name: Post the Reel to Instagram
-        if: steps.next.outputs.skip != '1'
-        env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
-          NAME: ${{ steps.next.outputs.name }}
           GRAPH: "https://graph.facebook.com/v27.0"
+          ALL: ${{ github.event_name == 'schedule' && 'true' || inputs.all }}
         run: |
           python3 - <<'PY'
-          import json, os, time, urllib.error, urllib.parse, urllib.request
-          name, repo = os.environ["NAME"], os.environ["GITHUB_REPOSITORY"]
+          import json, os, subprocess, time, urllib.error, urllib.parse, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
           uid, tok, graph = os.environ["IG_USER_ID"].strip(), os.environ["IG_TOKEN"].strip().strip('"'), os.environ["GRAPH"]
           if not uid or not tok:
               raise SystemExit("IG_USER_ID / IG_TOKEN secrets are missing")
-          cap_file = "queue/" + name[:-4] + ".txt"
-          caption = open(cap_file, encoding="utf-8").read().strip()[:2200] if os.path.exists(cap_file) else ""
-          video_url = f"https://github.com/{repo}/releases/download/latest-reel/{urllib.parse.quote(name)}"
+          post_all = os.environ.get("ALL", "true").lower() == "true"
+
+          def gh(*a, check=True):
+              return subprocess.run(["gh", *a, "--repo", repo], capture_output=True, text=True, check=check).stdout
+
           def call(method, path, **params):
               params["access_token"] = tok
               data = urllib.parse.urlencode(params).encode()
@@ -66,30 +53,54 @@ jobs:
                   with urllib.request.urlopen(req, timeout=120) as r:
                       return json.load(r)
               except urllib.error.HTTPError as e:
-                  raise SystemExit(f"Instagram API error {e.code}: {e.read().decode()[:500]}")
-          c = call("POST", f"{uid}/media", media_type="REELS", video_url=video_url, caption=caption, share_to_feed="true")
-          cid = c["id"]
-          print("container", cid)
-          for i in range(60):
-              st = call("GET", cid, fields="status_code,status").get("status_code")
-              print("status", st)
-              if st == "FINISHED":
-                  break
-              if st in ("ERROR", "EXPIRED"):
-                  raise SystemExit("Instagram could not process the video")
-              time.sleep(10)
-          else:
-              raise SystemExit("Instagram took too long to process the video")
-          pub = call("POST", f"{uid}/media_publish", creation_id=cid)
-          print("PUBLISHED", pub)
-          PY
+                  raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode()[:400]}")
 
-      - name: Remove the posted video from the queue
-        if: success() && steps.next.outputs.skip != '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NAME: ${{ steps.next.outputs.name }}
-        run: |
-          gh release delete-asset car-queue "$NAME" --repo "$GITHUB_REPOSITORY" -y || true
-          gh release delete-asset car-queue "${NAME%.mp4}.txt" --repo "$GITHUB_REPOSITORY" -y || true
-          gh release delete-asset latest-reel "$NAME" --repo "$GITHUB_REPOSITORY" -y || true
+          gh("release", "create", "latest-reel", "--title", "Latest Reel", "--notes", "Automated Reel asset host", check=False)
+          posted, failed, tried = 0, 0, set()
+          while True:
+              names = json.loads(gh("release", "view", "car-queue", "--json", "assets", check=False) or '{"assets": []}')["assets"]
+              vids = sorted(a["name"] for a in names if a["name"].endswith(".mp4") and a["name"] not in tried)
+              if not vids:
+                  print("Queue is empty.")
+                  break
+              name = vids[0]
+              tried.add(name)
+              print(f"--- Posting {name} ({len(vids)} in queue)")
+              os.makedirs("queue", exist_ok=True)
+              try:
+                  gh("release", "download", "car-queue", "--pattern", name, "--dir", "queue", "--clobber")
+                  gh("release", "download", "car-queue", "--pattern", name[:-4] + ".txt", "--dir", "queue", "--clobber", check=False)
+                  gh("release", "upload", "latest-reel", "queue/" + name, "--clobber")
+                  cap_file = "queue/" + name[:-4] + ".txt"
+                  caption = open(cap_file, encoding="utf-8").read().strip()[:2200] if os.path.exists(cap_file) else ""
+                  url = f"https://github.com/{repo}/releases/download/latest-reel/{urllib.parse.quote(name)}"
+                  cid = call("POST", f"{uid}/media", media_type="REELS", video_url=url, caption=caption, share_to_feed="true")["id"]
+                  for i in range(60):
+                      st = call("GET", cid, fields="status_code").get("status_code")
+                      if st == "FINISHED":
+                          break
+                      if st in ("ERROR", "EXPIRED"):
+                          raise RuntimeError("Instagram could not process the video")
+                      time.sleep(10)
+                  else:
+                      raise RuntimeError("Instagram took too long")
+                  print("PUBLISHED", call("POST", f"{uid}/media_publish", creation_id=cid))
+                  posted += 1
+              except Exception as e:
+                  print("FAILED", name, e)
+                  failed += 1
+                  if "limit" in str(e).lower() or failed >= 3:
+                      print("Stopping for now; the rest stay in the queue for the next run.")
+                      break
+                  continue
+              finally:
+                  gh("release", "delete-asset", "latest-reel", name, "-y", check=False)
+              gh("release", "delete-asset", "car-queue", name, "-y", check=False)
+              gh("release", "delete-asset", "car-queue", name[:-4] + ".txt", "-y", check=False)
+              if not post_all:
+                  break
+              time.sleep(20)
+          print(f"Done: {posted} posted, {failed} failed")
+          if posted == 0 and failed:
+              raise SystemExit(1)
+          PY
