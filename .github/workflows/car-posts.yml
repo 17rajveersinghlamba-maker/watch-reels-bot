@@ -1,13 +1,12 @@
 name: Car posts (from Car-Render-Studio)
 
 # Posts the oldest video from the "car-queue" release (uploaded by the Mac)
-# to The Chrono Archive, then deletes it. Toronto times: about 10am, 3pm, 8pm.
+# to The Chrono Archive, then deletes it. 6 a day, Toronto times: ~9am, 12pm, 3pm, 6pm, 9pm, 12am.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7 15 * * *"
-    - cron: "7 20 * * *"
-    - cron: "7 1 * * *"
+    - cron: "7 14,17,20,23 * * *"
+    - cron: "7 2,5 * * *"
 
 permissions:
   contents: write
