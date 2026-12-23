@@ -140,6 +140,9 @@ XMAS = re.compile(r"christmas|santa|xmas|jingle|noel|let it snow|polar express|n
 CALM = re.compile(r"funny|shorts|lullaby|kids|nursery|prank|laugh|meditat|original audio|motivat|quote|speech|podcast|piano|ballad", re.I)
 HYPE = re.compile(r"phonk|funk|montagem|tiki|drift|doomsday|remix|bass|slowed|sped up", re.I)
 
+PHONK = re.compile(r"phonk|funk|montagem|oma\b.*doomsday|doomsday.*\boma\b", re.I)
+NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|krishna|god\b|suffering|tribu|[\u4e00-\u9fff]", re.I)
+
 
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
@@ -154,7 +157,8 @@ def weight(t):
     if stock:                                                # library music nobody knows
         return 0
     if not trend:                                            # searched phonk/funk: fine as variety when it's a real song
-        return 0.8 if HYPE.search(t["title"]) and t["type"] == "music" else 0
+        ok = t["type"] == "original_sound" and PHONK.search(t["title"]) and not NOPE.search(t["title"]) and 20000 <= (t.get("ms") or 0) <= 180000
+        return 0.9 if ok else 0
     w = 3.0 / (1 + t["rank"] / 15) * min(1.3, 0.4 + t.get("punch", 1.5) / 3)
     if t["type"] == "original_sound":
         w *= 0.6
@@ -162,7 +166,7 @@ def weight(t):
 
 
 picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) > 0),
-               key=lambda x: -x["weight"])[:30]
+               key=lambda x: -x["weight"])[:60]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
        "sample": raw_sample, "picks": picks, "tracks": tracks}
 name = "search.json" if QUERY else "trending.json"
