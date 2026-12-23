@@ -135,8 +135,36 @@ for typ, q in plan:
             except Exception as e:
                 t["beat_error"] = type(e).__name__
         tracks.append(t)
+XMAS = re.compile(r"christmas|santa|xmas|jingle|noel|let it snow|polar express|nut ?cracker|december|winter|wonderful time|mistletoe|"
+                  r"reindeer|snow|holiday|grinch|rudolph|sleigh|\bcarols?\b|frosty|merry|new year|\belf\b|chimney|gift", re.I)
+CALM = re.compile(r"funny|shorts|lullaby|kids|nursery|prank|laugh|meditat|original audio|motivat|quote|speech|podcast|piano|ballad", re.I)
+HYPE = re.compile(r"phonk|funk|montagem|tiki|drift|doomsday|remix|bass|slowed|sped up", re.I)
+
+
+def weight(t):
+    """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
+    name = f"{t['title']} {t['artist']}"
+    if XMAS.search(name) or CALM.search(t["title"]) or t.get("genre") in ("Holiday", "Classical", "Children's Music", "Christian", "Easy Listening"):
+        return 0
+    if not t.get("bpm") and not HYPE.search(name):
+        return 0
+    if (t.get("ms") or 0) < 12500:
+        return 0
+    trend, stock = t["from"] == "trending", t["type"] == "music" and "beats" in t
+    if stock:                                                # library music nobody knows
+        return 0
+    if not trend:                                            # searched phonk/funk: fine as variety when it's a real song
+        return 0.8 if HYPE.search(t["title"]) and t["type"] == "music" else 0
+    w = 3.0 / (1 + t["rank"] / 15) * min(1.3, 0.4 + t.get("punch", 1.5) / 3)
+    if t["type"] == "original_sound":
+        w *= 0.6
+    return round(w * (1.8 if HYPE.search(name) else 1.0), 3)
+
+
+picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) > 0),
+               key=lambda x: -x["weight"])[:30]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
-       "sample": raw_sample, "tracks": tracks}
+       "sample": raw_sample, "picks": picks, "tracks": tracks}
 name = "search.json" if QUERY else "trending.json"
 
 
