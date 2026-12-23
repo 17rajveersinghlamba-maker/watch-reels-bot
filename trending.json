@@ -12253,5 +12253,187 @@
     21.696
    ]
   }
+ ],
+ "picks": [
+  {
+   "id": "1504185981592554",
+   "title": "The End Of The World (From “Avengers: Doomsday”)",
+   "artist": "SIENNA SPIRO",
+   "weight": 4.29
+  },
+  {
+   "id": "675991622951253",
+   "title": "Back In Black",
+   "artist": "AC/DC",
+   "weight": 2.744
+  },
+  {
+   "id": "3834193213473810",
+   "title": "Challa - Spotify Singles",
+   "artist": "Gurdas Maan, Diljit Dosanjh, Ikky",
+   "weight": 2.659
+  },
+  {
+   "id": "2032648740786857",
+   "title": "SOMETHING LOVELY",
+   "artist": "Zuze",
+   "weight": 2.413
+  },
+  {
+   "id": "2367251460775263",
+   "title": "Phantom Ferrari",
+   "artist": "Sidhu Moose Wala, Intense",
+   "weight": 2.093
+  },
+  {
+   "id": "357937420580685",
+   "title": "Set Adrift On Memory Bliss",
+   "artist": "P.M. Dawn",
+   "weight": 2.044
+  },
+  {
+   "id": "9232213250155726",
+   "title": "Turn The Lights Off (Album Version)",
+   "artist": "KATO, Jon",
+   "weight": 1.828
+  },
+  {
+   "id": "1724757909231222",
+   "title": "Avengers: Doomsday Theme",
+   "artist": "Vagda Music",
+   "weight": 1.794
+  },
+  {
+   "id": "1504242608251433",
+   "title": "Mine",
+   "artist": "Dulla, Toxic",
+   "weight": 1.54
+  },
+  {
+   "id": "1413760490630553",
+   "title": "paper moon static",
+   "artist": "kourish",
+   "weight": 1.484
+  },
+  {
+   "id": "1797401317974710",
+   "title": "Straight Up",
+   "artist": "Karan Aujla, Mxrci",
+   "weight": 1.451
+  },
+  {
+   "id": "1583297841767233",
+   "title": "Overboard (feat. Jessica Jarrell)",
+   "artist": "Justin Bieber",
+   "weight": 1.44
+  },
+  {
+   "id": "8026510554048989",
+   "title": "billie eilish - chihiro (gravagerz remix)",
+   "artist": "gravagerz",
+   "weight": 1.319
+  },
+  {
+   "id": "787830420964887",
+   "title": "Seet Lehar",
+   "artist": "Filmy, Riyaazi",
+   "weight": 1.21
+  },
+  {
+   "id": "2351845098887972",
+   "title": "Kangana Tera Ni",
+   "artist": "Abeer Arora",
+   "weight": 1.159
+  },
+  {
+   "id": "963038759730365",
+   "title": "Eyes Without a Face (Instrumental)",
+   "artist": "Comme Un Coeur",
+   "weight": 1.125
+  },
+  {
+   "id": "1118346672572270",
+   "title": "YEDA YUNG",
+   "artist": "YUNG DSA, Year Down",
+   "weight": 1.115
+  },
+  {
+   "id": "3132622323696161",
+   "title": "I Know What You Want x Madison Calley",
+   "artist": "madisoncalley",
+   "weight": 1.042
+  },
+  {
+   "id": "835938957875597",
+   "title": "STILL DRE (SHILOHS VERSION)",
+   "artist": "shilohrodriguez",
+   "weight": 0.815
+  },
+  {
+   "id": "1695904877896386",
+   "title": "MEET ME HALFWAY X I FOLLOW RIVERS (ALTÉGO MIX)",
+   "artist": "altego_music",
+   "weight": 0.716
+  },
+  {
+   "id": "3629624960687524",
+   "title": "Soulmate x Amélie x Interstellar x Passacaglia",
+   "artist": "andreavanzo_composer",
+   "weight": 0.711
+  },
+  {
+   "id": "26597599079898297",
+   "title": "Lala Miyagi - Chief Keef x M.IA mix",
+   "artist": "lalamiyagi",
+   "weight": 0.685
+  },
+  {
+   "id": "879178747518812",
+   "title": "Sparks by Evan Jacobson",
+   "artist": "evanjacobson",
+   "weight": 0.666
+  },
+  {
+   "id": "310095620054573",
+   "title": "All This And Heaven Too",
+   "artist": "Jackie Gleason",
+   "weight": 0.659
+  },
+  {
+   "id": "35471216759159857",
+   "title": "DROP IT LIKE ITS HOT x STAYIN ALIVE (ALTÉGO MIX)",
+   "artist": "altego_music",
+   "weight": 0.619
+  },
+  {
+   "id": "26328089280158460",
+   "title": "who is me (unreleased)",
+   "artist": "elleking",
+   "weight": 0.604
+  },
+  {
+   "id": "194904993233050",
+   "title": "Musicaltunnel",
+   "artist": "musicaltunnel",
+   "weight": 0.584
+  },
+  {
+   "id": "1557001441730708",
+   "title": "M83 Outro",
+   "artist": "alexcisse",
+   "weight": 0.534
+  },
+  {
+   "id": "1514554259140045",
+   "title": "Espresso x Birds of a Feather x Levitating",
+   "artist": "carneyval",
+   "weight": 0.53
+  },
+  {
+   "id": "1133883188649895",
+   "title": "Sounder- She Doesn’t Mind X Danza Kuduro",
+   "artist": "world.of.sounder",
+   "weight": 0.484
+  }
  ]
 }
