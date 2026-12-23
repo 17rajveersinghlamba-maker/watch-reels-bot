@@ -1,6 +1,6 @@
 """Asks Instagram's official Audio API which sounds are trending, works out each one's beat, and saves a small list
 (ids, names, beat times). No music is stored: clips are read in memory to find the beat, then dropped."""
-import base64, json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 import numpy as np
 import imageio_ffmpeg
@@ -30,8 +30,11 @@ def get(path, **p):
 def beats(url, seconds=22.0):
     sr, hop, n = 22050, 256, 1024
     raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read()
-    pcm = subprocess.run([FF, "-v", "error", "-i", "pipe:0", "-t", str(seconds + 2), "-ac", "1", "-ar", str(sr),
-                          "-f", "f32le", "-"], input=raw, capture_output=True).stdout
+    with tempfile.NamedTemporaryFile(suffix=".m4a") as f:
+        f.write(raw)
+        f.flush()
+        pcm = subprocess.run([FF, "-v", "error", "-i", f.name, "-t", str(seconds + 2), "-ac", "1", "-ar", str(sr),
+                              "-f", "f32le", "-"], capture_output=True).stdout
     x = np.frombuffer(pcm, np.float32)
     if len(x) < sr * 5:
         return None
@@ -56,11 +59,27 @@ def beats(url, seconds=22.0):
             "beats": [round(float(b), 3) for b in bt if 0.1 < b < seconds]}
 
 
+def norm(t):
+    return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+
+
+def itunes(title, artist):
+    """Real hits come without a file, so read the tempo and energy off Apple's public 30 s preview."""
+    core = re.sub(r"[(\[].*?[)\]]", "", title).split(" - ")[0].strip()
+    q = urllib.parse.urlencode({"term": f"{core} {artist.split(',')[0]}", "entity": "song", "limit": 5})
+    d = json.load(urllib.request.urlopen("https://itunes.apple.com/search?" + q, timeout=30))
+    a0 = norm(artist.split(",")[0])
+    for x in d.get("results", []):
+        if a0 and a0 in norm(x.get("artistName")) and norm(core)[:12] in norm(x.get("trackName")) and x.get("previewUrl"):
+            return {"genre": x.get("primaryGenreName"), **(beats(x["previewUrl"]) or {})}
+    return None
+
+
 tracks, seen = [], set()
 if QUERY:
     plan = [("music", QUERY), ("original_sound", QUERY)]
 else:
-    plan = [("music", ""), ("original_sound", ""), ("music", "phonk"), ("music", "car edit"), ("music", "drift phonk")]
+    plan = [("music", ""), ("original_sound", ""), ("music", "phonk")]
 raw_sample = None
 for typ, q in plan:
     d = get("ig_audio", audio_type=typ, user_id=UID, **({"search_query": q} if q else {}))
@@ -69,8 +88,15 @@ for typ, q in plan:
         rows = rows.get("audio") or rows.get("data") or []
     if rows and raw_sample is None:
         raw_sample = {k: (v if not str(v).startswith("http") else "<url>") for k, v in rows[0].items()}
-    notes.append(f"{typ} '{q}': {len(rows)} sounds, keys {list(d)[:5]}")
-    for rank, a in enumerate(rows[:25]):
+    for _ in range(3 if not q else 0):                       # a few more pages of what's trending
+        pg = d.get("paging") or {}
+        cur = (pg.get("cursors") or {}).get("after") or pg.get("after")
+        if not cur:
+            break
+        d = get("ig_audio", audio_type=typ, user_id=UID, after=cur)
+        rows += d.get("audio") or []
+    notes.append(f"{typ} '{q}': {len(rows)} sounds")
+    for rank, a in enumerate(rows[:100]):
         aid = str(a.get("audio_id") or a.get("id") or "")
         if not aid or aid in seen:
             continue
@@ -83,6 +109,15 @@ for typ, q in plan:
                 b = beats(u)
                 if b:
                     t.update(b)
+            except Exception as e:
+                t["beat_error"] = type(e).__name__
+        elif typ == "music":
+            try:
+                b = itunes(t["title"], t["artist"])
+                if b:
+                    b.pop("beats", None)                     # the preview isn't the song's start: tempo only
+                    t.update(b)
+                time.sleep(3)                                # Apple allows about 20 lookups a minute
             except Exception as e:
                 t["beat_error"] = type(e).__name__
         tracks.append(t)
