@@ -144,7 +144,7 @@ HYPE = re.compile(r"phonk|funk|montagem|tiki|drift|doomsday|remix|bass|slowed|sp
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
     name = f"{t['title']} {t['artist']}"
-    if XMAS.search(name) or CALM.search(t["title"]) or t.get("genre") in ("Holiday", "Classical", "Children's Music", "Christian", "Easy Listening"):
+    if XMAS.search(name) or "christmas" in (t.get("genre") or "").lower() or CALM.search(t["title"]) or t.get("genre") in ("Holiday", "Classical", "Children's Music", "Christian", "Easy Listening"):
         return 0
     if not t.get("bpm") and not HYPE.search(name):
         return 0
