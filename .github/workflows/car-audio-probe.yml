@@ -1,0 +1,24 @@
+name: Audio probe (temporary, publishes nothing)
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          GRAPH: "https://graph.facebook.com/v27.0"
+        run: |
+          sudo apt-get install -y -q ffmpeg >/dev/null 2>&1 || true
+          ffmpeg -v error -y -f lavfi -i testsrc2=s=1080x1920:r=30 -f lavfi -i anullsrc=r=44100:cl=stereo -t 8 -c:v libx264 -pix_fmt yuv420p -c:a aac probe_clip.mp4
+          gh release upload latest-reel probe_clip.mp4 --clobber
+          export TEST_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/latest-reel/probe_clip.mp4"
+          python3 car_tools/probe.py
+          gh release delete-asset latest-reel probe_clip.mp4 -y
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/contents/probe.json?ref=car-audio" -q .sha 2>/dev/null | grep -E '^[0-9a-f]{40}$' || true)
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/probe.json" -f message=probe -f branch=car-audio -f content="$(base64 -w0 probe.json)" ${SHA:+-f sha=$SHA} >/dev/null
