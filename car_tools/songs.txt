@@ -1,0 +1,11 @@
+# Sounds Rajveer wants on the car videos. One per line: search words | word that must be in the title
+tiki funk | tiki
+tiki tiki | tiki
+montagem tiki | tiki
+doomsday | doomsday
+avengers doomsday | doomsday
+funk phonk | funk
+brazilian funk | funk
+montagem | montagem
+phonk edit | phonk
+slowed phonk | phonk
