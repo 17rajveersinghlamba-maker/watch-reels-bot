@@ -1,0 +1,33 @@
+name: Trending sounds (for Car-Render-Studio)
+
+# Once a day (and when the studio asks) gets Instagram's own list of trending sounds through Meta's Audio API.
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "Song or artist to look up (empty = what's trending)"
+        default: ""
+  schedule:
+    - cron: "37 11 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  sounds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy imageio-ffmpeg
+      - name: Get trending sounds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          GRAPH: "https://graph.facebook.com/v27.0"
+          QUERY: ${{ inputs.query }}
+        run: python3 car_tools/trending.py
