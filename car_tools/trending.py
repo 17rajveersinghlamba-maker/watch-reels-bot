@@ -80,7 +80,16 @@ if QUERY:
     plan = [("music", QUERY), ("original_sound", QUERY)]
 else:
     plan = [("music", ""), ("original_sound", ""), ("music", "phonk")]
+    wish = []                                                # songs.txt: "search words | word the title must contain"
+    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "songs.txt"), encoding="utf-8"):
+        if line.strip() and not line.startswith("#"):
+            wish.append([x.strip() for x in line.split("|")])
 raw_sample = None
+must = {}
+if not QUERY:
+    for w in wish:
+        must[w[0]] = norm(w[-1])
+        plan += [("music", w[0]), ("original_sound", w[0])]
 for typ, q in plan:
     d = get("ig_audio", audio_type=typ, user_id=UID, **({"search_query": q} if q else {}))
     rows = d.get("audio") or d.get("data") or []
@@ -98,11 +107,16 @@ for typ, q in plan:
     notes.append(f"{typ} '{q}': {len(rows)} sounds")
     for rank, a in enumerate(rows[:100]):
         aid = str(a.get("audio_id") or a.get("id") or "")
-        if not aid or aid in seen:
+        if not aid or (q in must and must[q] not in norm(a.get("title"))):
+            continue
+        if aid in seen:
+            for t in tracks:                                 # already found as trending: just mark it as wanted
+                if t["id"] == aid and q in must:
+                    t["wish"] = q
             continue
         seen.add(aid)
         t = {"id": aid, "title": a.get("title") or "", "artist": a.get("display_artist") or a.get("ig_username") or "",
-             "type": typ, "from": q or "trending", "rank": rank, "ms": a.get("duration_in_ms")}
+             "type": typ, "from": q or "trending", "rank": rank, **({"wish": q} if q in must else {}), "ms": a.get("duration_in_ms")}
         u = a.get("download_url")
         if u:
             try:
