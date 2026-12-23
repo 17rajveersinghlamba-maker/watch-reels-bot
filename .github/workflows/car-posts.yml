@@ -56,6 +56,23 @@ jobs:
                   raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode()[:400]}")
 
           gh("release", "create", "latest-reel", "--title", "Latest Reel", "--notes", "Automated Reel asset host", check=False)
+          def gh_api(path, *a):
+              return subprocess.run(["gh", "api", f"repos/{repo}/{path}", *a], capture_output=True, text=True, check=True).stdout
+
+          def note(entry):                                     # small history: which sound each post used
+              import base64
+              try:
+                  cur = json.loads(gh_api("contents/posted_sounds.json?ref=car-audio"))
+                  hist, sha = json.loads(base64.b64decode(cur["content"])), ["-f", "sha=" + cur["sha"]]
+              except Exception:
+                  hist, sha = [], []
+              if entry:
+                  body = base64.b64encode(json.dumps((hist + [entry])[-80:], indent=1).encode()).decode()
+                  gh_api("contents/posted_sounds.json", "-X", "PUT", "-f", "message=sound used", "-f", "branch=car-audio",
+                         "-f", "content=" + body, *sha)
+              return hist
+
+          recent = [h.get("sound") for h in note(None)][-10:]
           posted, failed, tried = 0, 0, set()
           while True:
               names = json.loads(gh("release", "view", "car-queue", "--json", "assets", check=False) or '{"assets": []}')["assets"]
@@ -79,17 +96,37 @@ jobs:
                       caption, ids = caption.rsplit("##AUDIO:", 1)
                       caption, sounds = caption.strip(), [x.strip() for x in ids.split(",") if x.strip().isdigit()]
                   url = f"https://github.com/{repo}/releases/download/latest-reel/{urllib.parse.quote(name)}"
+                  vol = 100
+                  if not sounds and "_car_" in name:            # facts: trending sound quietly under the voice
+                      try:
+                          import base64, random
+                          t = json.loads(base64.b64decode(json.loads(gh_api("contents/trending.json?ref=car-audio"))["content"]))
+                          pool = [x for x in t.get("picks", []) if x["id"] not in recent]
+                          while pool and len(sounds) < 3:
+                              x = random.choices(pool, [y["weight"] for y in pool])[0]
+                              pool.remove(x)
+                              sounds.append(x["id"])
+                          vol, soft = 14, True
+                      except Exception as e:
+                          print("  no trending sound this time:", e)
+                  else:
+                      soft = False
                   base = dict(media_type="REELS", video_url=url, caption=caption, share_to_feed="true")
+                  attached = False
                   if sounds:
                       cid = None
                       for snd in sounds:
                           try:
                               cid = call("POST", f"{uid}/media", **base, audio_configuration=json.dumps(
-                                  {"audio_id": snd, "audio_volume": 100, "video_volume": 1}))["id"]
+                                  {"audio_id": snd, "audio_volume": vol, "video_volume": 100 if soft else 1}))["id"]
                               print("  sound attached:", snd)
+                              recent.append(snd)
+                              attached = True
                               break
                           except RuntimeError as e:
                               print("  sound", snd, "refused:", e)
+                      if not cid and soft:                  # facts still go out with just the voice
+                          cid = call("POST", f"{uid}/media", **base)["id"]
                       if not cid:
                           raise RuntimeError("no trending sound could be attached (edit kept in the queue, not posted silent)")
                   else:
@@ -103,7 +140,13 @@ jobs:
                       time.sleep(10)
                   else:
                       raise RuntimeError("Instagram took too long")
-                  print("PUBLISHED", call("POST", f"{uid}/media_publish", creation_id=cid))
+                  pub = call("POST", f"{uid}/media_publish", creation_id=cid)
+                  print("PUBLISHED", pub)
+                  try:
+                      link = call("GET", pub["id"], fields="permalink").get("permalink")
+                      note({"video": name, "sound": recent[-1] if sounds and attached else None, "link": link})
+                  except Exception as e:
+                      print("  (history not saved)", e)
                   posted += 1
               except Exception as e:
                   print("FAILED", name, e)
