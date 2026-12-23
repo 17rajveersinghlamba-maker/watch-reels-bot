@@ -74,8 +74,26 @@ jobs:
                   gh("release", "upload", "latest-reel", "queue/" + name, "--clobber")
                   cap_file = "queue/" + name[:-4] + ".txt"
                   caption = open(cap_file, encoding="utf-8").read().strip()[:2200] if os.path.exists(cap_file) else ""
+                  sounds = []                                  # edits: last line "##AUDIO:id,id,..." = trending sound + backups
+                  if "##AUDIO:" in caption:
+                      caption, ids = caption.rsplit("##AUDIO:", 1)
+                      caption, sounds = caption.strip(), [x.strip() for x in ids.split(",") if x.strip().isdigit()]
                   url = f"https://github.com/{repo}/releases/download/latest-reel/{urllib.parse.quote(name)}"
-                  cid = call("POST", f"{uid}/media", media_type="REELS", video_url=url, caption=caption, share_to_feed="true")["id"]
+                  base = dict(media_type="REELS", video_url=url, caption=caption, share_to_feed="true")
+                  if sounds:
+                      cid = None
+                      for snd in sounds:
+                          try:
+                              cid = call("POST", f"{uid}/media", **base, audio_configuration=json.dumps(
+                                  {"audio_id": snd, "audio_volume": 100, "video_volume": 1}))["id"]
+                              print("  sound attached:", snd)
+                              break
+                          except RuntimeError as e:
+                              print("  sound", snd, "refused:", e)
+                      if not cid:
+                          raise RuntimeError("no trending sound could be attached (edit kept in the queue, not posted silent)")
+                  else:
+                      cid = call("POST", f"{uid}/media", **base)["id"]
                   for i in range(60):
                       st = call("GET", cid, fields="status_code").get("status_code")
                       if st == "FINISHED":
