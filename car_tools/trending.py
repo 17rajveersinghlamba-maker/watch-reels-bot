@@ -165,7 +165,7 @@ def weight(t):
     return round(w * (1.8 if HYPE.search(name) else 1.0), 3)
 
 
-picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) > 0),
+picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) >= 0.5),
                key=lambda x: -x["weight"])[:60]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
        "sample": raw_sample, "picks": picks, "tracks": tracks}
