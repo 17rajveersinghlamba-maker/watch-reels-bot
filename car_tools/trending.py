@@ -75,12 +75,51 @@ def itunes(title, artist):
     return None
 
 
+DESI = re.compile(r"punjab|hindi|bollywood|desi\b|bhangra|tamil|telugu|marathi|bhojpuri|haryanvi|gurdas|diljit|aujla|moose ?wala|sidhu|dhillon|shubh|badshah|"
+                  r"arijit|honey singh|dosanjh|jatt|kaur|singh|maan\b|ikky|mxrci|challa|kangana|tera\b|teri\b|mera\b|meri\b|dil\b|ishq|pyaar|yaar|seet lehar|filmy|"
+                  r"riyaazi|abeer|dulla|navin|jaha|nazar|mawali|vinchu|khushboo|b praak|jass|guru randhawa|imran khan|atif|rahat|nusrat|qawwali|kirtan|arabic|khan\b|"
+                  r"[\u0600-\u06ff\u0900-\u0dff\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", re.I)
+ARTISTS = ["Don Toliver", "Kendrick Lamar", "Travis Scott", "Drake", "The Weeknd", "Playboi Carti", "Future", "Metro Boomin"]
+
+
+def artist_hits():
+    """The artists Rajveer asked for, taking turns, their most played songs first."""
+    rows = []
+    for a in ARTISTS:
+        try:
+            d = json.load(urllib.request.urlopen("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+                {"term": a, "entity": "song", "attribute": "artistTerm", "limit": 14}), timeout=30))
+            rows.append([(x.get("trackName", ""), x.get("artistName", "")) for x in d.get("results", []) if a.lower() in x.get("artistName", "").lower()])
+        except Exception as e:
+            notes.append(f"artist {a}: {type(e).__name__}")
+    out, seen_t = [], set()
+    for i in range(14):
+        for r in rows:
+            if i < len(r):
+                k = norm(re.sub(r"[(\[].*", "", r[i][0]))
+                if k and k not in seen_t:
+                    seen_t.add(k)
+                    out.append(r[i])
+    return out
+
+
+def us_artists():
+    """Everyone on Apple's US charts right now. A trending sound has to be by one of them."""
+    names = set()
+    for g in (18, 14, 17, 21, 20, 15, 7):
+        try:
+            d = json.load(urllib.request.urlopen(f"https://itunes.apple.com/us/rss/topsongs/limit=100/genre={g}/json", timeout=30))
+            for e in d["feed"].get("entry", []):
+                names |= {norm(x) for x in re.split(r",|&| feat\.? | x ", e["im:artist"]["label"])}
+        except Exception as e:
+            notes.append(f"chart {g}: {type(e).__name__}")
+    return {n for n in names if len(n) > 2}
+
+
 GENRES = {"rap": 18, "hip hop": 18, "hiphop": 18, "trap": 18, "drill": 18, "rock": 21, "pop": 14, "dance": 17, "edm": 17, "house": 17,
           "electronic": 7, "techno": 7, "rnb": 15, "r&b": 15, "country": 6, "latin": 12, "reggaeton": 12, "alternative": 20, "indie": 20,
           "metal": 1153}
 TERMS = {"phonk": ["phonk", "brazilian phonk", "drift phonk"], "funk": ["brazilian phonk", "funk phonk", "montagem"],
-         "punjabi": ["karan aujla", "sidhu moose wala", "diljit dosanjh", "ap dhillon", "shubh"],
-         "hindi": ["arijit singh", "badshah", "king maan meri jaan"], "bollywood": ["arijit singh", "pritam", "badshah"],
          "synthwave": ["synthwave", "kavinsky", "the midnight"], "dubstep": ["dubstep", "skrillex"],
          "old school": ["2pac", "dr dre", "notorious big"], "jersey club": ["jersey club"]}
 
@@ -124,7 +163,7 @@ def genre_tracks(hits, want=16):
             for a in (get("ig_audio", audio_type=typ, user_id=UID, search_query=f"{core} {who}").get("audio") or [])[:10]:
                 nm, by, ms = norm(a.get("title")), norm(a.get("display_artist")), a.get("duration_in_ms") or 0
                 good = (nm.startswith(core) and who in by) if typ == "music" else (core in nm and who in nm and len(core) > 2 and len(who) > 1)
-                if good and 12500 <= ms <= 420000 and not bad.search(a.get("title") or ""):
+                if good and not DESI.search((a.get("title") or "") + " " + (a.get("display_artist") or a.get("ig_username") or "")) and 12500 <= ms <= 420000 and not bad.search(a.get("title") or ""):
                     best = {"id": str(a["audio_id"]), "title": a.get("title") or title, "artist": artist, "type": typ,
                             "from": "genre", "rank": rank, "ms": ms, "song": title}
                     try:
@@ -245,6 +284,10 @@ NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|k
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
     name = f"{t['title']} {t['artist']}"
+    if t.get("mine"):                                        # picked for this page: English hip hop / pop + Brazilian phonk
+        return 1.2
+    if DESI.search(name) or not any(a in norm(name) for a in CHART):
+        return 0
     if XMAS.search(name) or "christmas" in (t.get("genre") or "").lower() or CALM.search(t["title"]) or t.get("genre") in ("Holiday", "Classical", "Children's Music", "Christian", "Easy Listening"):
         return 0
     if not t.get("bpm") and not HYPE.search(name):
@@ -263,6 +306,16 @@ def weight(t):
     return round(w * (1.8 if HYPE.search(name) else 1.0), 3)
 
 
+CHART = us_artists() if not QUERY else {"-"}
+if not QUERY:
+    have = {t["id"] for t in tracks}
+    for label, hs, want in (("artists", artist_hits(), 16), ("phonk", genre_hits("phonk"), 9), ("pop", genre_hits("pop"), 6)):
+        got = genre_tracks([h for h in hs if not DESI.search(" ".join(h))], want)
+        notes.append(f"{label}: {len(got)}")
+        for t in got:
+            if t["id"] not in have:
+                have.add(t["id"])
+                tracks.append(dict(t, mine=label))
 picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) >= 0.5),
                key=lambda x: -x["weight"])[:60]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
