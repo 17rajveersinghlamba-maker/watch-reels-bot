@@ -97,7 +97,7 @@ def genre_hits(q):
         out = [(e["im:name"]["label"], e["im:artist"]["label"]) for e in d["feed"].get("entry", [])]
     for term in t or []:
         d = json.load(urllib.request.urlopen("https://itunes.apple.com/search?" + urllib.parse.urlencode(
-            {"term": term, "entity": "song", "limit": 60 // len(t)}), timeout=30))
+            {"term": term, "entity": "song", "limit": 40}), timeout=30))
         out.append([(x.get("trackName", ""), x.get("artistName", "")) for x in d.get("results", [])])
     if t:                                                    # take turns between the search terms
         out = [r[i] for i in range(60) for r in out if i < len(r)]
@@ -107,7 +107,7 @@ def genre_hits(q):
         if k and k not in seen_t and not XMAS.search(a):
             seen_t.add(k)
             res.append((a, b))
-    return res[:32]
+    return res[:45]
 
 
 def genre_tracks(hits, want=16):
@@ -123,7 +123,7 @@ def genre_tracks(hits, want=16):
         for typ in ("music", "original_sound"):
             for a in (get("ig_audio", audio_type=typ, user_id=UID, search_query=f"{core} {who}").get("audio") or [])[:10]:
                 nm, by, ms = norm(a.get("title")), norm(a.get("display_artist")), a.get("duration_in_ms") or 0
-                good = (nm.startswith(core) and who in by) if typ == "music" else (core in nm and who in nm and len(core) > 2)
+                good = (nm.startswith(core) and who in by) if typ == "music" else (core in nm and who in nm and len(core) > 2 and len(who) > 1)
                 if good and 12500 <= ms <= 420000 and not bad.search(a.get("title") or ""):
                     best = {"id": str(a["audio_id"]), "title": a.get("title") or title, "artist": artist, "type": typ,
                             "from": "genre", "rank": rank, "ms": ms, "song": title}
