@@ -78,6 +78,23 @@ def itunes(title, artist):
 tracks, seen = [], set()
 if QUERY:
     plan = [("music", QUERY), ("original_sound", QUERY)]
+    real = []                                                # Apple's search fixes typos and turns an album into its songs
+    words = QUERY.split()
+    for q in dict.fromkeys([QUERY, " ".join(words[1:]) if len(words) > 2 else QUERY]):
+        try:
+            d = json.load(urllib.request.urlopen("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+                {"term": q, "entity": "song", "limit": 12}), timeout=30))
+            real += [(x.get("trackName", ""), x.get("artistName", ""), x.get("collectionName", "")) for x in d.get("results", [])]
+        except Exception as e:
+            notes.append("itunes: " + type(e).__name__)
+        if real:
+            break
+    for t, a, _ in real[:4]:
+        plan += [("music", f"{t} {a}")]
+    if real:
+        plan += [("original_sound", f"{real[0][0]} {real[0][1]}"), ("music", real[0][1])]
+    if len(words) > 2:
+        plan += [("original_sound", " ".join(words[1:]))]
 else:
     plan = [("music", ""), ("original_sound", ""), ("music", "phonk")]
     wish = []                                                # songs.txt: "search words | word the title must contain"
@@ -105,7 +122,7 @@ for typ, q in plan:
         d = get("ig_audio", audio_type=typ, user_id=UID, after=cur)
         rows += d.get("audio") or []
     notes.append(f"{typ} '{q}': {len(rows)} sounds")
-    for rank, a in enumerate(rows[:100]):
+    for rank, a in enumerate(rows[:8 if QUERY else 100]):
         aid = str(a.get("audio_id") or a.get("id") or "")
         if not aid or (q in must and must[q] not in norm(a.get("title"))):
             continue
@@ -131,7 +148,7 @@ for typ, q in plan:
                 if b:
                     b.pop("beats", None)                     # the preview isn't the song's start: tempo only
                     t.update(b)
-                time.sleep(3)                                # Apple allows about 20 lookups a minute
+                time.sleep(0.3 if QUERY else 3)                                # Apple allows about 20 lookups a minute
             except Exception as e:
                 t["beat_error"] = type(e).__name__
         tracks.append(t)
@@ -140,7 +157,7 @@ XMAS = re.compile(r"christmas|santa|xmas|jingle|noel|let it snow|polar express|n
 CALM = re.compile(r"funny|shorts|lullaby|kids|nursery|prank|laugh|meditat|original audio|motivat|quote|speech|podcast|piano|ballad", re.I)
 HYPE = re.compile(r"phonk|funk|montagem|tiki|drift|doomsday|remix|bass|slowed|sped up", re.I)
 
-PHONK = re.compile(r"phonk|funk|montagem|oma\b.*doomsday|doomsday.*\boma\b", re.I)
+PHONK = re.compile(r"brodyaga funk|funk do brazil|montagem feira|slava phonk|goat ?\(brazilian|oma\b.*doomsday|doomsday.*\boma\b", re.I)      # known ones only, no random mashups
 NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|krishna|god\b|suffering|tribu|[\u4e00-\u9fff]", re.I)
 
 
@@ -168,7 +185,7 @@ def weight(t):
 picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) >= 0.5),
                key=lambda x: -x["weight"])[:60]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
-       "sample": raw_sample, "picks": picks, "tracks": tracks}
+       "sample": raw_sample, "picks": picks, "real": [list(x) for x in (real if QUERY else [])], "tracks": tracks}
 name = "search.json" if QUERY else "trending.json"
 
 
