@@ -75,6 +75,83 @@ def itunes(title, artist):
     return None
 
 
+GENRES = {"rap": 18, "hip hop": 18, "hiphop": 18, "trap": 18, "drill": 18, "rock": 21, "pop": 14, "dance": 17, "edm": 17, "house": 17,
+          "electronic": 7, "techno": 7, "rnb": 15, "r&b": 15, "country": 6, "latin": 12, "reggaeton": 12, "alternative": 20, "indie": 20,
+          "metal": 1153}
+TERMS = {"phonk": ["phonk", "brazilian phonk", "drift phonk"], "funk": ["brazilian phonk", "funk phonk", "montagem"],
+         "punjabi": ["karan aujla", "sidhu moose wala", "diljit dosanjh", "ap dhillon", "shubh"],
+         "hindi": ["arijit singh", "badshah", "king maan meri jaan"], "bollywood": ["arijit singh", "pritam", "badshah"],
+         "synthwave": ["synthwave", "kavinsky", "the midnight"], "dubstep": ["dubstep", "skrillex"],
+         "old school": ["2pac", "dr dre", "notorious big"], "jersey club": ["jersey club"]}
+
+
+def genre_hits(q):
+    """Songs people really listen to in that genre (Apple's charts / search), as (title, artist)."""
+    n, out = norm(q), []
+    g = next((v for k, v in GENRES.items() if norm(k) in n), None)
+    t = next((v for k, v in TERMS.items() if k in n), None)
+    if t is None and g is None:
+        return []
+    if t is None:
+        d = json.load(urllib.request.urlopen(f"https://itunes.apple.com/us/rss/topsongs/limit=60/genre={g}/json", timeout=30))
+        out = [(e["im:name"]["label"], e["im:artist"]["label"]) for e in d["feed"].get("entry", [])]
+    for term in t or []:
+        d = json.load(urllib.request.urlopen("https://itunes.apple.com/search?" + urllib.parse.urlencode(
+            {"term": term, "entity": "song", "limit": 60 // len(t)}), timeout=30))
+        out.append([(x.get("trackName", ""), x.get("artistName", "")) for x in d.get("results", [])])
+    if t:                                                    # take turns between the search terms
+        out = [r[i] for i in range(60) for r in out if i < len(r)]
+    seen_t, res = set(), []
+    for a, b in out:
+        k = norm(re.sub(r"[(\[].*", "", a))
+        if k and k not in seen_t and not XMAS.search(a):
+            seen_t.add(k)
+            res.append((a, b))
+    return res[:32]
+
+
+def genre_tracks(hits, want=16):
+    """Each hit as a sound Instagram allows: the official one, else an upload titled with that song and artist."""
+    bad = re.compile(r"\b(drops?|review|reaction|interview|podcast|news|ranking|tutorial|cover|karaoke|lyrics? meaning|playlist|guitar|piano)\b", re.I)
+    out = []
+    for rank, (title, artist) in enumerate(hits):
+        if len(out) >= want:
+            break
+        core = norm(re.sub(r"[(\[].*", "", title).split(" - ")[0])
+        who = norm(re.split(r",|&| x | feat", artist)[0])
+        best = None
+        for typ in ("music", "original_sound"):
+            for a in (get("ig_audio", audio_type=typ, user_id=UID, search_query=f"{core} {who}").get("audio") or [])[:10]:
+                nm, by, ms = norm(a.get("title")), norm(a.get("display_artist")), a.get("duration_in_ms") or 0
+                good = (nm.startswith(core) and who in by) if typ == "music" else (core in nm and who in nm and len(core) > 2)
+                if good and 12500 <= ms <= 420000 and not bad.search(a.get("title") or ""):
+                    best = {"id": str(a["audio_id"]), "title": a.get("title") or title, "artist": artist, "type": typ,
+                            "from": "genre", "rank": rank, "ms": ms, "song": title}
+                    try:
+                        b = beats(a["download_url"]) if a.get("download_url") else itunes(title, artist)
+                        b = b or itunes(title, artist) or {}
+                        if not a.get("download_url"):
+                            b.pop("beats", None)
+                        best.update(b)
+                    except Exception as e:
+                        best["beat_error"] = type(e).__name__
+                    if best.get("bpm"):
+                        break
+                    best = None
+            if best:
+                break
+        if best:
+            out.append(best)
+    return out
+
+
+XMAS = re.compile(r"christmas|santa|xmas|jingle|snow|holiday|merry|sleigh|rudolph|mistletoe|winter", re.I)
+hits = []
+if QUERY:
+    try:
+        hits = genre_hits(QUERY)
+    except Exception as e:
+        notes.append("genre list failed: " + type(e).__name__)
 tracks, seen = [], set()
 if QUERY:
     plan = [("music", QUERY), ("original_sound", QUERY)]
@@ -102,6 +179,10 @@ else:
         if line.strip() and not line.startswith("#"):
             wish.append([x.strip() for x in line.split("|")])
 raw_sample = None
+if hits:
+    plan, real = [], []
+    tracks = genre_tracks(hits)
+    notes.append(f"genre '{QUERY}': {len(hits)} hits, {len(tracks)} usable")
 must = {}
 if not QUERY:
     for w in wish:
@@ -185,7 +266,7 @@ def weight(t):
 picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) >= 0.5),
                key=lambda x: -x["weight"])[:60]
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
-       "sample": raw_sample, "picks": picks, "real": [list(x) for x in (real if QUERY else [])], "tracks": tracks}
+       "sample": raw_sample, "picks": picks, "genre": bool(hits), "real": [list(x) for x in (real if QUERY else [])], "tracks": tracks}
 name = "search.json" if QUERY else "trending.json"
 
 
