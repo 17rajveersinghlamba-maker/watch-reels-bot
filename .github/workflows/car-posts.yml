@@ -96,7 +96,11 @@ jobs:
                       caption, ids = caption.rsplit("##AUDIO:", 1)
                       caption, sounds = caption.strip(), [x.strip() for x in ids.split(",") if x.strip().isdigit()]
                   url = f"https://github.com/{repo}/releases/download/latest-reel/{urllib.parse.quote(name)}"
-                  vol = 100
+                  vol, soft = 100, False
+                  if "##UNDER:" in caption:                     # facts with a song you picked: quiet, under the voice
+                      caption, ids = caption.rsplit("##UNDER:", 1)
+                      caption, sounds = caption.strip(), [x.strip() for x in ids.split(",") if x.strip().isdigit()]
+                      vol, soft = 14, True
                   if not sounds and "_car_" in name:            # facts: trending sound quietly under the voice
                       try:
                           import base64, random
@@ -109,8 +113,6 @@ jobs:
                           vol, soft = 14, True
                       except Exception as e:
                           print("  no trending sound this time:", e)
-                  else:
-                      soft = False
                   base = dict(media_type="REELS", video_url=url, caption=caption, share_to_feed="true")
                   attached = False
                   if sounds:
