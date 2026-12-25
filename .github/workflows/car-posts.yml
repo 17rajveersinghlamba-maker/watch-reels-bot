@@ -102,7 +102,7 @@ jobs:
           while True:
               names = json.loads(gh("release", "view", "car-queue", "--json", "assets", check=False) or '{"assets": []}')["assets"]
               vids = sorted(a["name"] for a in names if a["name"].endswith(".mp4") and a["name"] not in tried
-                            and "_car_brz_" not in a["name"])          # broken BRZ render, never post
+                            and "_car_brz_" not in a["name"] and a.get("size", 10**6) > 200000)          # broken BRZ render, never post
               if not vids:
                   print("Queue is empty.")
                   break
