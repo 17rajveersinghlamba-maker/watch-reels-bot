@@ -67,12 +67,37 @@ jobs:
               except Exception:
                   hist, sha = [], []
               if entry:
-                  body = base64.b64encode(json.dumps((hist + [entry])[-80:], indent=1).encode()).decode()
+                  body = base64.b64encode(json.dumps((hist + [entry])[-200:], indent=1).encode()).decode()
                   gh_api("contents/posted_sounds.json", "-X", "PUT", "-f", "message=sound used", "-f", "branch=car-audio",
                          "-f", "content=" + body, *sha)
               return hist
 
-          recent = [h.get("sound") for h in note(None)][-10:]
+          def mp4_secs(path):                                   # length of the video, straight from its header
+              import struct
+              b = open(path, "rb").read()
+              i = b.find(b"mvhd")
+              if i < 0:
+                  return 20.0
+              if b[i + 4] == 1:
+                  scale, dur = struct.unpack(">IQ", b[i + 24:i + 36])
+              else:
+                  scale, dur = struct.unpack(">II", b[i + 16:i + 24])
+              return dur / max(1, scale)
+
+          def song_list():
+              import base64
+              try:
+                  return json.loads(gh_api("contents/trending.json?ref=car-audio", "-H", "Accept: application/vnd.github.raw"))
+              except Exception as e:
+                  print("  sound list not readable:", e)
+                  return {}
+
+          songs = song_list()
+          key_of = {t["id"]: t.get("key") or t["id"] for t in songs.get("tracks", [])}
+          recent = [h.get("key") or key_of.get(h.get("sound")) or h.get("sound") for h in note(None) if h.get("sound")]   # every song used, oldest first
+          def last_used(sid):                                   # -1 = never, higher = more recent
+              k = key_of.get(sid, sid)
+              return max((i for i, x in enumerate(recent) if x == k), default=-1)
           posted, failed, tried = 0, 0, set()
           while True:
               names = json.loads(gh("release", "view", "car-queue", "--json", "assets", check=False) or '{"assets": []}')["assets"]
@@ -102,19 +127,17 @@ jobs:
                       caption, sounds = caption.strip(), [x.strip() for x in ids.split(",") if x.strip().isdigit()]
                       vol, soft = 14, True
                   if not sounds and "_car_" in name:            # facts: trending sound quietly under the voice
-                      try:
-                          import base64, random
-                          t = json.loads(base64.b64decode(json.loads(gh_api("contents/trending.json?ref=car-audio"))["content"]))
-                          pool = [x for x in t.get("picks", []) if x["id"] not in recent]
-                          while pool and len(sounds) < 3:
-                              x = random.choices(pool, [y["weight"] for y in pool])[0]
-                              pool.remove(x)
-                              sounds.append(x["id"])
-                          vol, soft = 14, True
-                      except Exception as e:
-                          print("  no trending sound this time:", e)
+                      import random
+                      need = mp4_secs("queue/" + name) + 0.3
+                      pool = [x for x in songs.get("picks", []) if x.get("good_for", 0) >= need]      # plays to the end of the video
+                      fresh = [x for x in pool if last_used(x["id"]) < 0]
+                      random.shuffle(fresh)
+                      old = sorted((x for x in pool if last_used(x["id"]) >= 0), key=lambda x: last_used(x["id"]))
+                      sounds = [x["id"] for x in (fresh + old)[:4]]      # never used first, then the one used longest ago
+                      print(f"  video {need:.0f}s, {len(pool)} songs long enough, {len(fresh)} never used")
+                      vol, soft = 14, True
                   base = dict(media_type="REELS", video_url=url, caption=caption, share_to_feed="true")
-                  attached = False
+                  attached, used_id = False, None
                   if sounds:
                       cid = None
                       for snd in sounds:
@@ -122,7 +145,8 @@ jobs:
                               cid = call("POST", f"{uid}/media", **base, audio_configuration=json.dumps(
                                   {"audio_id": snd, "audio_volume": vol, "video_volume": 100 if soft else 1}))["id"]
                               print("  sound attached:", snd)
-                              recent.append(snd)
+                              recent.append(key_of.get(snd, snd))
+                              used_id = snd
                               attached = True
                               break
                           except RuntimeError as e:
@@ -146,7 +170,7 @@ jobs:
                   print("PUBLISHED", pub)
                   try:
                       link = call("GET", pub["id"], fields="permalink").get("permalink")
-                      note({"video": name, "sound": recent[-1] if sounds and attached else None, "link": link})
+                      note({"video": name, "sound": used_id if attached else None, "key": recent[-1] if attached else None, "link": link})
                   except Exception as e:
                       print("  (history not saved)", e)
                   posted += 1
