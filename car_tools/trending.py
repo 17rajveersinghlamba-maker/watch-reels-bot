@@ -189,7 +189,8 @@ tested = {"checked": 0, "late": 0, "short": 0}
 def genre_tracks(hits, want=16):
     """For each hit, listen to the uploads Instagram has and keep the best one that starts right away and doesn't cut out."""
     bad = re.compile(r"\b(drops?|review|reaction|interview|podcast|news|ranking|tutorial|cover|karaoke|lyrics? meaning|playlist|guitar|piano|"
-                     r"live|acoustic|concert|snippet|intro|story|explained|behind)\b", re.I)
+                     r"live|acoustic|concert|snippet|intro|story|explained|behind|version|indian|latin|bachata|salsa|arabic|punjabi|hindi|desi|takes?|"
+                     r"mash|mashup|instrumental|but it s|but it.s|violin|orchestra|choir|sings?|singing|parody|type beat|bizno)\b", re.I)
     out = []
     for rank, (title, artist) in enumerate(hits):
         if len(out) >= want:
@@ -325,7 +326,7 @@ NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|k
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
     name = f"{t['title']} {t['artist']}"
-    if not t.get("good_for"):                                # official songs have no file to listen to: use a checked upload instead
+    if not t.get("good_for") or t["type"] == "music":                                # official songs have no file to listen to: use a checked upload instead
         return 0
     if t.get("good_for") and not t.get("bpm"):
         return 0
@@ -356,7 +357,7 @@ if not QUERY:
     have = {t["id"] for t in tracks}
     hot = [(t["title"], t["artist"]) for t in tracks if t["from"] == "trending" and t["type"] == "music" and any(a in norm(t["artist"]) for a in CHART)
            and not XMAS.search(t["title"] + " " + t["artist"] + " " + (t.get("genre") or "")) and not CALM.search(t["title"])][:20]
-    for label, hs, want in (("trending", hot, 12), ("artists", artist_hits(), 26), ("phonk", genre_hits("phonk"), 14), ("rap", genre_hits("rap"), 10), ("pop", genre_hits("pop"), 8)):
+    for label, hs, want in (("trending", hot, 12), ("artists", artist_hits(), 30), ("phonk", genre_hits("phonk") + genre_hits("brazilian funk"), 16), ("rap", genre_hits("rap"), 10), ("pop", genre_hits("pop"), 8)):
         got = genre_tracks([h for h in hs if not DESI.search(" ".join(h))], want)
         notes.append(f"{label}: {len(got)}")
         for t in got:
