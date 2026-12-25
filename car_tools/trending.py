@@ -27,17 +27,51 @@ def get(path, **p):
         return {}
 
 
+def steady(x, sr):
+    """When the real song kicks in, and how long it plays from 0:00 without a gap.
+    Talking, skits and soft intros have no bass, so the bass gives them away."""
+    w = sr // 2
+    n = len(x) // w
+    if n < 6:
+        return 99.0, 0.0
+    rms, low = [], []
+    for i in range(n):
+        y = x[i * w:(i + 1) * w]
+        sp = np.abs(np.fft.rfft(y * np.hanning(w))) ** 2
+        rms.append(float(np.sqrt(np.mean(y ** 2))))
+        low.append(float(np.sqrt(sp[int(35 * w / sr):int(170 * w / sr)].sum())))
+    rms, low = np.array(rms), np.array(low)
+    top_r, top_b = np.percentile(rms, 70) + 1e-9, np.percentile(low, 70) + 1e-9
+    start = 99.0
+    for i in range(n - 3):
+        if rms[i:i + 4].mean() >= 0.55 * top_r and low[i:i + 4].mean() >= 0.38 * top_b and rms[i] >= 0.3 * top_r:
+            start = i * 0.5
+            break
+    good, quiet = n, 0
+    for i in range(n):
+        quiet = quiet + 1 if rms[i] < 0.22 * top_r else 0
+        if quiet >= 2:
+            good = i - 1
+            break
+    return start, good * 0.5
+
+
 def beats(url, seconds=22.0):
     sr, hop, n = 22050, 256, 1024
     raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read()
     with tempfile.NamedTemporaryFile(suffix=".m4a") as f:
         f.write(raw)
         f.flush()
-        pcm = subprocess.run([FF, "-v", "error", "-i", f.name, "-t", str(seconds + 2), "-ac", "1", "-ar", str(sr),
+        pcm = subprocess.run([FF, "-v", "error", "-i", f.name, "-t", "42", "-ac", "1", "-ar", str(sr),
                               "-f", "f32le", "-"], capture_output=True).stdout
     x = np.frombuffer(pcm, np.float32)
     if len(x) < sr * 5:
         return None
+    start, good = steady(x, sr)
+    info = {"starts": start, "good_for": good}
+    if start > 0.5 or good < 13:                             # talking / slow intro first, or it cuts out: not usable
+        return info
+    x = x[:int(sr * (seconds + 2))]
     fr = np.lib.stride_tricks.sliding_window_view(x, n)[::hop] * np.hanning(n)
     mag = np.log1p(10 * np.abs(np.fft.rfft(fr, axis=1)))
     fl = np.maximum(0, np.diff(mag, axis=0)).sum(1)
@@ -55,7 +89,7 @@ def beats(url, seconds=22.0):
     per = fps * 60 / bpm
     bt = [(ph + i * per) / fps + hop / sr + 0.03 for i in range(int(len(fl) / per) + 1)]
     e = np.array([np.sqrt(np.mean(x[int(i * sr / 2):int((i + 1) * sr / 2)] ** 2) + 1e-9) for i in range(int(len(x) / sr * 2))])
-    return {"bpm": round(float(bpm), 1), "punch": round(float(sc), 2), "loud": round(float(e[:24].mean()), 3),
+    return {**info, "bpm": round(float(bpm), 1), "punch": round(float(sc), 2), "loud": round(float(e[:24].mean()), 3),
             "beats": [round(float(b), 3) for b in bt if 0.1 < b < seconds]}
 
 
@@ -149,35 +183,42 @@ def genre_hits(q):
     return res[:45]
 
 
+tested = {"checked": 0, "late": 0, "short": 0}
+
+
 def genre_tracks(hits, want=16):
-    """Each hit as a sound Instagram allows: the official one, else an upload titled with that song and artist."""
-    bad = re.compile(r"\b(drops?|review|reaction|interview|podcast|news|ranking|tutorial|cover|karaoke|lyrics? meaning|playlist|guitar|piano)\b", re.I)
+    """For each hit, listen to the uploads Instagram has and keep the best one that starts right away and doesn't cut out."""
+    bad = re.compile(r"\b(drops?|review|reaction|interview|podcast|news|ranking|tutorial|cover|karaoke|lyrics? meaning|playlist|guitar|piano|"
+                     r"live|acoustic|concert|snippet|intro|story|explained|behind)\b", re.I)
     out = []
     for rank, (title, artist) in enumerate(hits):
         if len(out) >= want:
             break
         core = norm(re.sub(r"[(\[].*", "", title).split(" - ")[0])
         who = norm(re.split(r",|&| x | feat", artist)[0])
-        best = None
-        for typ in ("music", "original_sound"):
-            for a in (get("ig_audio", audio_type=typ, user_id=UID, search_query=f"{core} {who}").get("audio") or [])[:10]:
-                nm, by, ms = norm(a.get("title")), norm(a.get("display_artist")), a.get("duration_in_ms") or 0
-                good = (nm.startswith(core) and who in by) if typ == "music" else (core in nm and who in nm and len(core) > 2 and len(who) > 1)
-                if good and not DESI.search((a.get("title") or "") + " " + (a.get("display_artist") or a.get("ig_username") or "")) and 12500 <= ms <= 420000 and not bad.search(a.get("title") or ""):
-                    best = {"id": str(a["audio_id"]), "title": a.get("title") or title, "artist": artist, "type": typ,
-                            "from": "genre", "rank": rank, "ms": ms, "song": title}
-                    try:
-                        b = beats(a["download_url"]) if a.get("download_url") else itunes(title, artist)
-                        b = b or itunes(title, artist) or {}
-                        if not a.get("download_url"):
-                            b.pop("beats", None)
-                        best.update(b)
-                    except Exception as e:
-                        best["beat_error"] = type(e).__name__
-                    if best.get("bpm"):
-                        break
-                    best = None
-            if best:
+        if len(core) < 3 or len(who) < 2:
+            continue
+        best, tries = None, 0
+        for a in (get("ig_audio", audio_type="original_sound", user_id=UID, search_query=f"{core} {who}").get("audio") or [])[:12]:
+            nm, ms, u = norm(a.get("title")), a.get("duration_in_ms") or 0, a.get("download_url")
+            by = (a.get("title") or "") + " " + (a.get("display_artist") or a.get("ig_username") or "")
+            if not u or core not in nm or who not in nm or ms < 13000 or bad.search(a.get("title") or "") or DESI.search(by) or tries >= 6:
+                continue
+            tries += 1
+            tested["checked"] += 1
+            try:
+                b = beats(u) or {}
+            except Exception:
+                continue
+            if not b.get("bpm"):
+                tested["late" if b.get("starts", 0) > 0.5 else "short"] += 1
+                continue
+            c = {"id": str(a["audio_id"]), "title": a.get("title") or title, "artist": artist, "type": "original_sound", "from": "genre",
+                 "rank": rank, "ms": ms, "song": title, "key": core, **b}
+            c["fit"] = min(b["good_for"], 26) / 26 + min(b["punch"], 3) / 6
+            if best is None or c["fit"] > best["fit"]:
+                best = c
+            if best["fit"] > 1.35:
                 break
         if best:
             out.append(best)
@@ -281,9 +322,16 @@ PHONK = re.compile(r"brodyaga funk|funk do brazil|montagem feira|slava phonk|goa
 NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|krishna|god\b|suffering|tribu|[\u4e00-\u9fff]", re.I)
 
 
+SAFE = re.compile(r"back in black.*ac/?dc|set adrift on memory bliss", re.I)
+
+
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
     name = f"{t['title']} {t['artist']}"
+    if not t.get("good_for") and not SAFE.search(name):      # can't check how it starts: skip it, except two known good ones
+        return 0
+    if t.get("good_for") and not t.get("bpm"):
+        return 0
     if t.get("mine"):                                        # picked for this page: English hip hop / pop + Brazilian phonk
         return 1.2
     if DESI.search(name) or not any(a in norm(name) for a in CHART):
@@ -309,15 +357,22 @@ def weight(t):
 CHART = us_artists() if not QUERY else {"-"}
 if not QUERY:
     have = {t["id"] for t in tracks}
-    for label, hs, want in (("artists", artist_hits(), 16), ("phonk", genre_hits("phonk"), 9), ("pop", genre_hits("pop"), 6)):
+    for label, hs, want in (("artists", artist_hits(), 26), ("phonk", genre_hits("phonk"), 14), ("rap", genre_hits("rap"), 10), ("pop", genre_hits("pop"), 8)):
         got = genre_tracks([h for h in hs if not DESI.search(" ".join(h))], want)
         notes.append(f"{label}: {len(got)}")
         for t in got:
             if t["id"] not in have:
                 have.add(t["id"])
                 tracks.append(dict(t, mine=label))
-picks = sorted(({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": weight(t)} for t in tracks if weight(t) >= 0.5),
-               key=lambda x: -x["weight"])[:60]
+for t in tracks:
+    t.setdefault("key", norm(re.sub(r"[(\[].*", "", t["title"]).split(" - ")[0]))
+picks, keys = [], set()
+for t in sorted(tracks, key=lambda t: -weight(t)):           # one version per song
+    if weight(t) >= 0.5 and t["key"] not in keys:
+        keys.add(t["key"])
+        picks.append({"id": t["id"], "title": t["title"], "artist": t["artist"], "weight": min(1.5, weight(t)), "key": t["key"],
+                      "good_for": t.get("good_for") or 60})
+notes.append(f"listened to {tested['checked']}: {tested['late']} started late, {tested['short']} cut out")
 out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "query": QUERY, "notes": notes,
        "sample": raw_sample, "picks": picks, "genre": bool(hits), "real": [list(x) for x in (real if QUERY else [])], "tracks": tracks}
 name = "search.json" if QUERY else "trending.json"
