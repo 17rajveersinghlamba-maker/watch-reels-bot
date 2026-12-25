@@ -94,10 +94,10 @@ jobs:
 
           songs = song_list()
           key_of = {t["id"]: t.get("key") or t["id"] for t in songs.get("tracks", [])}
-          recent = [h.get("key") or key_of.get(h.get("sound")) or h.get("sound") for h in note(None) if h.get("sound")]   # every song used, oldest first
+          recent = [(h["sound"], h.get("key") or key_of.get(h["sound"])) for h in note(None) if h.get("sound")]   # every song used, oldest first
           def last_used(sid):                                   # -1 = never, higher = more recent
               k = key_of.get(sid, sid)
-              return max((i for i, x in enumerate(recent) if x == k), default=-1)
+              return max((i for i, x in enumerate(recent) if x[0] == sid or x[1] == k), default=-1)
           posted, failed, tried = 0, 0, set()
           while True:
               names = json.loads(gh("release", "view", "car-queue", "--json", "assets", check=False) or '{"assets": []}')["assets"]
@@ -145,7 +145,7 @@ jobs:
                               cid = call("POST", f"{uid}/media", **base, audio_configuration=json.dumps(
                                   {"audio_id": snd, "audio_volume": vol, "video_volume": 100 if soft else 1}))["id"]
                               print("  sound attached:", snd)
-                              recent.append(key_of.get(snd, snd))
+                              recent.append((snd, key_of.get(snd, snd)))
                               used_id = snd
                               attached = True
                               break
@@ -170,7 +170,7 @@ jobs:
                   print("PUBLISHED", pub)
                   try:
                       link = call("GET", pub["id"], fields="permalink").get("permalink")
-                      note({"video": name, "sound": used_id if attached else None, "key": recent[-1] if attached else None, "link": link})
+                      note({"video": name, "sound": used_id if attached else None, "key": recent[-1][1] if attached else None, "link": link})
                   except Exception as e:
                       print("  (history not saved)", e)
                   posted += 1
