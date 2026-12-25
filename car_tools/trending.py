@@ -322,13 +322,10 @@ PHONK = re.compile(r"brodyaga funk|funk do brazil|montagem feira|slava phonk|goa
 NOPE = re.compile(r"playlist|meme|humor|lula|mahadev|shiv|bhandara|allah|jesus|krishna|god\b|suffering|tribu|[\u4e00-\u9fff]", re.I)
 
 
-SAFE = re.compile(r"back in black.*ac/?dc|set adrift on memory bliss", re.I)
-
-
 def weight(t):
     """Top of Instagram's trending list first; hype (phonk/funk) gets a push; Christmas and calm songs are out."""
     name = f"{t['title']} {t['artist']}"
-    if not t.get("good_for") and not SAFE.search(name):      # can't check how it starts: skip it, except two known good ones
+    if not t.get("good_for"):                                # official songs have no file to listen to: use a checked upload instead
         return 0
     if t.get("good_for") and not t.get("bpm"):
         return 0
@@ -357,7 +354,9 @@ def weight(t):
 CHART = us_artists() if not QUERY else {"-"}
 if not QUERY:
     have = {t["id"] for t in tracks}
-    for label, hs, want in (("artists", artist_hits(), 26), ("phonk", genre_hits("phonk"), 14), ("rap", genre_hits("rap"), 10), ("pop", genre_hits("pop"), 8)):
+    hot = [(t["title"], t["artist"]) for t in tracks if t["from"] == "trending" and t["type"] == "music" and any(a in norm(t["artist"]) for a in CHART)
+           and not XMAS.search(t["title"] + " " + t["artist"] + " " + (t.get("genre") or "")) and not CALM.search(t["title"])][:20]
+    for label, hs, want in (("trending", hot, 12), ("artists", artist_hits(), 26), ("phonk", genre_hits("phonk"), 14), ("rap", genre_hits("rap"), 10), ("pop", genre_hits("pop"), 8)):
         got = genre_tracks([h for h in hs if not DESI.search(" ".join(h))], want)
         notes.append(f"{label}: {len(got)}")
         for t in got:
@@ -365,7 +364,7 @@ if not QUERY:
                 have.add(t["id"])
                 tracks.append(dict(t, mine=label))
 for t in tracks:
-    t.setdefault("key", norm(re.sub(r"[(\[].*", "", t["title"]).split(" - ")[0]))
+    t.setdefault("key", norm(re.sub(r"[(\[].*", "", t["title"])))
 picks, keys = [], set()
 for t in sorted(tracks, key=lambda t: -weight(t)):           # one version per song
     if weight(t) >= 0.5 and t["key"] not in keys:
